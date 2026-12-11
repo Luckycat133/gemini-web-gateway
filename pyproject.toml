@@ -1,0 +1,41 @@
+[project]
+name = "gemini-web-gateway"
+version = "0.1.0"
+description = "Local Anthropic + OpenAI HTTP API gateway over Gemini Web"
+requires-python = ">=3.11"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+dependencies = [
+    "gemini-web-core>=0.1.0",
+    "starlette>=0.27,<2",
+    "uvicorn>=0.31.1,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.27",
+    "pytest>=8.0.0",
+    "ruff>=0.16.0,<1",
+]
+
+[project.scripts]
+gemini-web-gateway = "gemini_web_gateway.cli:main"
+
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["gemini_web_gateway*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
