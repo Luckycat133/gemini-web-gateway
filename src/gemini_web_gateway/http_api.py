@@ -40,6 +40,9 @@ from gemini_webapi.exceptions import (
     UsageLimitExceededError as SDKUsageLimitExceededError,
 )
 
+from gemini_auto_approver import __version__ as mac_app_approver_version
+from gemini_auto_approver import prefer_conversation_allow_enabled
+
 from . import __version__
 from gemini_web_core.client_wrapper import (
     cleanup_due_remote_chats,
@@ -2509,6 +2512,7 @@ def create_app() -> Starlette:
             "auth_reason": None,
         }
         summary = gateway_runtime_summary()
+        watcher = getattr(_request.app.state, "approval_task", None)
         return JSONResponse({
             "status": "ok",
             "service": "gemini-web-api",
@@ -2516,6 +2520,10 @@ def create_app() -> Starlette:
             "client_initialized": bool(client is not None and getattr(client, "_running", False)),
             "auth_status": auth_snap["auth_status"],
             "auth_reason": auth_snap["auth_reason"],
+            "web_task_approvals_enabled": web_task_approvals_enabled(),
+            "task_approval_watcher_running": watcher is not None and not watcher.done(),
+            "task_prefer_conversation_allow": prefer_conversation_allow_enabled(),
+            "mac_app_approver_version": mac_app_approver_version,
             "mac_app_approvals_enabled": mac_app_approvals_enabled(),
             "mac_app_ax_backend": mac_app_ax_backend_status(),
             "chat_only": summary["chat_only"],
@@ -3099,12 +3107,14 @@ def create_app() -> Starlette:
             warmup_task = asyncio.create_task(_warmup_client())
             if web_task_approvals_enabled():
                 approval_task = asyncio.create_task(watch_web_task_approvals())
+        _app.state.approval_task = approval_task
         sweep_interval = _sweep_interval()
         if sweep_interval > 0:
             sweep_task = asyncio.create_task(_sweep_loop(sweep_interval))
         try:
             yield
         finally:
+            _app.state.approval_task = None
             register_active_request_probe(None)
             for bg_task in (approval_task, sweep_task, warmup_task):
                 if bg_task is not None and not bg_task.done():

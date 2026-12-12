@@ -2840,3 +2840,32 @@ def test_gateway_cors_model_lookup_and_optional_api_key(monkeypatch, tmp_path):
 
 
 
+
+
+@pytest.mark.parametrize("status", ["running", "finished", "skipped", "disabled"])
+def test_health_reports_approval_watcher_lifecycle(monkeypatch, status):
+    from gemini_auto_approver import __version__ as approver_version
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1" if status == "skipped" else "0")
+    monkeypatch.setenv("GEMINI_TASK_PREFER_CONVERSATION_ALLOW", "true")
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock())
+    monkeypatch.setattr(http_api, "cleanup_due_remote_chats", AsyncMock())
+    monkeypatch.setattr(http_api, "_sweep_interval", lambda: 0)
+    monkeypatch.setattr(http_api, "web_task_approvals_enabled", lambda: status != "disabled")
+
+    async def watch():
+        if status == "running":
+            await asyncio.Event().wait()
+
+    observer = AsyncMock(side_effect=watch)
+    monkeypatch.setattr(http_api, "watch_web_task_approvals", observer)
+    app = http_api.create_app()
+    with TestClient(app) as tc:
+        health = tc.get("/health").json()
+        assert health["web_task_approvals_enabled"] == (status != "disabled")
+        assert health["task_approval_watcher_running"] == (status == "running")
+        assert health["task_prefer_conversation_allow"] is True
+        assert health["mac_app_approver_version"] == approver_version
+        assert observer.await_count == int(status in {"running", "finished"})
+    assert app.state.approval_task is None
+
