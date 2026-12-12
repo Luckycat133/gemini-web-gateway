@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import json
 import logging
+import math
 import mimetypes
 import os
 from pathlib import Path
@@ -51,13 +52,21 @@ from gemini_web_core.client_wrapper import (
 )
 from gemini_web_core.constants import is_generation_failure_reply, is_research_refusal_reply
 from gemini_web_core.domain.results import DomainErrorCode, classify_exception
+from gemini_web_core.domain import CleanupObservation, CleanupState
+from gemini_web_core.infrastructure.account_identity import current_account_key
+from gemini_web_core.remote_chat_cleanup_manager import default_cleanup_guard
+from gemini_web_core.session_manager import SessionState
 from gemini_web_core.services.cleanup_scope import observe_cleanup_frames
 from gemini_web_core.services.process_session_transport import (
+    ProcessSessionAttachmentError,
+    ProcessSessionAttachmentScopeChanged,
+    ProcessSessionUncertainError,
     extract_process_session_continuation,
     is_process_session_metadata,
     process_session_enabled,
     process_session_models,
     stream_process_session,
+    supports_process_session_files,
 )
 from gemini_web_core.services.quota import fetch_initialized_quota_summary
 from gemini_web_core.services.resilience import try_auto_refresh_auth
@@ -79,25 +88,21 @@ _STICKY_IDLE_TTL_SECONDS = 600.0
 _STICKY_MAX_CHECKPOINTS_PER_CHAT = 4
 _DEFAULT_MAX_CONCURRENCY = 2
 _DEFAULT_MAX_QUEUE = 8
-_DEFAULT_QUEUE_TIMEOUT_SECONDS = 120.0
+_DEFAULT_QUEUE_TIMEOUT_SECONDS = 0.0
 _SERIALIZED_STREAM_MODELS = frozenset({"neon", "carbon"})
 _SWEEP_INTERVAL_SECONDS = 30.0
 _MEDIA_MAX_AGE_SECONDS = 86400.0
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
 _DEFAULT_CONTEXT_FILE_BYTES = 96000
 _DEFAULT_INLINE_PROMPT_MAX_BYTES = 180000
-_RETRY_COMPACT_PROMPT_MAX_BYTES = 130000
 _CODE_1095_BACKOFF_SECONDS = (2.0,)
 _CODE_1095_PACE_SECONDS = 4.0
 _CODE_1095_COOLDOWN_SECONDS = 20.0
 _PS_FAILURE_THRESHOLD = 2
 _PS_COOLDOWN_SECONDS = 120.0
-_PS_FIRST_CONTENT_TIMEOUT_HYDROGEN = 35.0
-_PS_FIRST_CONTENT_TIMEOUT_PRO = 45.0
 _DEFAULT_PS_MAX_PROMPT_BYTES = 160000
 _LATEST_INLINE_MAX_BYTES = 12000
 _PROVISIONAL_BUFFER_MAX_CHARS = 160
-_MAX_REFUSAL_RETRIES = 2
 _CANNED_REFUSAL_REPLIES = frozenset({
     "由于程序代码的局限，我没法办到。",
     "由于程序代码的局限，我没法办到",
@@ -197,6 +202,47 @@ class _PreparedMessage:
     attachments: tuple[tuple[bytes, str], ...] = ()
 
 
+@dataclass
+class _HttpChatCleanupLease:
+    store: StickyChatStore
+    owner: str | None
+    cids: set[str] = field(default_factory=set)
+    closed: bool = False
+
+    def pin(self, cid: str) -> None:
+        if self.closed:
+            return
+        if cid not in self.cids:
+            self.store._pin_cid(self.owner, cid)
+            self.cids.add(cid)
+
+    def retain(self, cid: str) -> None:
+        if self.closed:
+            return
+        self.pin(cid)
+        self.store._uncertain_cids.add((self.owner, cid))
+
+    async def release(self, *, cleanup: list[str] | tuple[str, ...] = ()) -> None:
+        if self.closed:
+            return
+        for cid in cleanup:
+            self.pin(cid)
+        self.closed = True
+        self.store._pending_cid_cleanup.update((self.owner, cid) for cid in cleanup)
+        await self.release_cids(list(self.cids))
+
+    async def release_cids(self, cids: list[str], *, cleanup: bool = False) -> None:
+        if cleanup:
+            self.store._pending_cid_cleanup.update((self.owner, cid) for cid in cids)
+        targets = []
+        for cid in set(cids) & self.cids:
+            self.cids.remove(cid)
+            if self.store._unpin_cid(self.owner, cid):
+                targets.append(cid)
+        if targets:
+            await _cleanup_chat_ids(targets, retry_delay=1.5, owner_account=self.owner)
+
+
 class StickyChatStore:
     """Bounded LRU store mapping conversation prefixes to active Gemini ChatSession metadata."""
 
@@ -211,12 +257,85 @@ class StickyChatStore:
         self._idle_ttl_seconds = idle_ttl_seconds
         self._max_checkpoints_per_chat = max(1, max_checkpoints_per_chat)
         self._entries: OrderedDict[tuple[Any, ...], _StickyEntry] = OrderedDict()
+        self._uncertain_requests: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+        self._request_locks: dict[tuple[Any, ...], tuple[asyncio.Lock, int]] = {}
+        self._cid_pins: dict[tuple[str | None, str], tuple[SessionState, int]] = {}
+        self._uncertain_cids: set[tuple[str | None, str]] = set()
+        self._pending_cid_cleanup: set[tuple[str | None, str]] = set()
         self._cid_counts: dict[str, int] = {}
         self._cid_keys: dict[str, list[tuple[Any, ...]]] = {}
         self._cid_locks: dict[str, asyncio.Lock] = {}
         self._hits = 0
         self._misses = 0
         self._guard = asyncio.Lock()
+
+    def cleanup_lease(self) -> _HttpChatCleanupLease:
+        return _HttpChatCleanupLease(self, current_account_key())
+
+    def _cid_protected(self, cid: str) -> bool:
+        return any(key[1] == cid for key in self._cid_pins)
+
+    def require_verified_previous_turn(self, owner: str | None, cid: str | None) -> None:
+        if cid and (owner, cid) in self._uncertain_cids:
+            raise ProcessSessionUncertainError("The original Chat turn has no verified outcome.")
+        if cid and (owner, cid) in self._pending_cid_cleanup:
+            raise ProcessSessionUncertainError("The queued Chat conversation was retired before dispatch.")
+
+    def _pin_cid(self, owner: str | None, cid: str) -> None:
+        key = (owner, cid)
+        state, users = self._cid_pins.get(key, (None, 0))
+        if state is None:
+            state = SessionState(session=None, upstream_chat_id=cid, account_key=owner, unverified_chat_ids={cid})
+        self._cid_pins[key] = (state, users + 1)
+        self._cid_locks.setdefault(cid, asyncio.Lock())
+        try:
+            observation = schedule_remote_chat_cleanup(
+                cid, retain_chat=True, source="http_api:active", _owner_account=owner,
+            )
+            # Offline adapters may omit the receipt. A real receipt must prove
+            # retention; an already claimed deletion cannot safely be reused.
+            if observation is not None and (
+                not isinstance(observation, CleanupObservation) or observation.state != CleanupState.RETAINED
+                or observation.upstream_chat_id != cid
+            ):
+                raise ProcessSessionUncertainError("The Chat conversation could not be protected from cleanup.")
+        except Exception as error:
+            self._uncertain_cids.add(key)
+            self._cid_pins[key] = (state, users)
+            if isinstance(error, ProcessSessionUncertainError):
+                raise
+            raise ProcessSessionUncertainError("The Chat conversation cleanup protection could not be verified.") from error
+
+    def _unpin_cid(self, owner: str | None, cid: str) -> bool:
+        key = (owner, cid)
+        state, users = self._cid_pins[key]
+        if users > 1:
+            self._cid_pins[key] = (state, users - 1)
+            return False
+        if key in self._uncertain_cids:
+            self._cid_pins[key] = (state, 0)
+            return False
+        self._cid_pins.pop(key)
+        if self._cid_protected(cid):
+            return False
+        if cid not in self._cid_counts:
+            self._cid_locks.pop(cid, None)
+        cleanup = key in self._pending_cid_cleanup
+        self._pending_cid_cleanup.discard(key)
+        if cleanup:
+            # Deferred deletion invalidates every checkpoint, including ones
+            # recorded after retirement while another reference held the CID.
+            for entry_key in self._cid_keys.pop(cid, []):
+                self._entries.pop(entry_key, None)
+            self._cid_counts.pop(cid, None)
+            self._cid_locks.pop(cid, None)
+        with suppress(Exception):
+            schedule_remote_chat_cleanup(
+                cid, retain_chat=False, delete_after_seconds=0 if cleanup else max(0, int(self._idle_ttl_seconds)),
+                source="http_api:cleanup_retry" if cleanup else "http_api:sticky",
+                reschedule_pending=True, _owner_account=owner,
+            )
+        return cleanup
 
     def lock_for(self, chat_id: str | None) -> asyncio.Lock:
         if not chat_id:
@@ -260,18 +379,26 @@ class StickyChatStore:
         thinking_level: str,
         system_hash: str,
         fingerprints: list[str],
+        cleanup_lease: _HttpChatCleanupLease | None = None,
     ) -> tuple[int, tuple[str, ...], str | None] | None:
         expired_cids: list[str] = []
         matched: tuple[int, tuple[str, ...], str | None] | None = None
         async with self._guard:
+            uncertain = self._uncertain_requests.get((model, thinking_level, system_hash, tuple(fingerprints)))
+            if uncertain is not None:
+                raise ProcessSessionUncertainError(uncertain)
             expired_cids.extend(self._prune_expired_locked())
             for split_idx in range(len(fingerprints) - 1, 0, -1):
                 key = (model, thinking_level, system_hash, tuple(fingerprints[:split_idx]))
                 entry = self._entries.get(key)
                 if entry is not None:
+                    owner = cleanup_lease.owner if cleanup_lease is not None else current_account_key()
+                    self.require_verified_previous_turn(owner, entry.chat_id)
                     entry.updated_at = time.monotonic()
                     self._entries.move_to_end(key)
                     matched = (split_idx, entry.metadata, entry.chat_id)
+                    if entry.chat_id and cleanup_lease is not None:
+                        cleanup_lease.pin(entry.chat_id)
                     break
             if matched is not None:
                 self._hits += 1
@@ -279,6 +406,42 @@ class StickyChatStore:
                 self._misses += 1
         await _cleanup_chat_ids(expired_cids)
         return matched
+
+    async def retain_uncertain_request(
+        self, *, model: str, thinking_level: str, system_hash: str,
+        fingerprints: list[str], error: str,
+    ) -> None:
+        """Fence automatic client retries of a turn without a verified outcome."""
+        key = (model, thinking_level, system_hash, tuple(fingerprints))
+        async with self._guard:
+            self._uncertain_requests[key] = error
+            self._uncertain_requests.move_to_end(key)
+            while len(self._uncertain_requests) > self._max_sessions:
+                self._uncertain_requests.popitem(last=False)
+
+    @asynccontextmanager
+    async def request_scope(
+        self, *, model: str, thinking_level: str, system_hash: str, fingerprints: list[str],
+    ) -> AsyncIterator[None]:
+        """Serialize identical payloads and recheck their outcome after waiting."""
+        key = (model, thinking_level, system_hash, tuple(fingerprints))
+        async with self._guard:
+            lock, users = self._request_locks.get(key, (asyncio.Lock(), 0))
+            self._request_locks[key] = (lock, users + 1)
+        try:
+            async with lock:
+                async with self._guard:
+                    uncertain = self._uncertain_requests.get(key)
+                    if uncertain is not None:
+                        raise ProcessSessionUncertainError(uncertain)
+                yield
+        finally:
+            async with self._guard:
+                _, users = self._request_locks[key]
+                if users == 1:
+                    self._request_locks.pop(key)
+                else:
+                    self._request_locks[key] = (lock, users - 1)
 
     async def record(
         self,
@@ -311,10 +474,14 @@ class StickyChatStore:
                     if old_entry is not None and old_entry.chat_id:
                         self._decrement_cid_locked(old_entry.chat_id, evict_cids)
             while len(self._entries) > self._max_sessions:
-                oldest_key, oldest = self._entries.popitem(last=False)
+                oldest_key = next((candidate for candidate, entry in self._entries.items()
+                                   if not entry.chat_id or not self._cid_protected(entry.chat_id)), None)
+                if oldest_key is None:
+                    break
+                oldest = self._entries.pop(oldest_key)
                 if oldest.chat_id:
                     self._remove_key_tracking_locked(oldest_key, oldest.chat_id, evict_cids)
-        if cid:
+        if cid and not self._cid_protected(cid):
             with suppress(Exception):
                 schedule_remote_chat_cleanup(
                     cid,
@@ -333,21 +500,29 @@ class StickyChatStore:
             for key in self._cid_keys.pop(cid, []):
                 self._entries.pop(key, None)
             self._cid_counts.pop(cid, None)
-            self._cid_locks.pop(cid, None)
-        await _cleanup_chat_ids([cid], retry_delay=1.5)
+            if not self._cid_protected(cid):
+                self._cid_locks.pop(cid, None)
+            else:
+                self._pending_cid_cleanup.update(key for key in self._cid_pins if key[1] == cid)
+        if not self._cid_protected(cid):
+            await _cleanup_chat_ids([cid], retry_delay=1.5)
 
     async def close(self) -> None:
         async with self._guard:
-            all_cids = list(self._cid_counts.keys())
-            self._entries.clear()
-            self._cid_counts.clear()
-            self._cid_keys.clear()
-            self._cid_locks.clear()
+            all_cids = [cid for cid in self._cid_counts if not self._cid_protected(cid)]
+            self._entries = OrderedDict((key, entry) for key, entry in self._entries.items()
+                                        if entry.chat_id and self._cid_protected(entry.chat_id))
+            self._uncertain_requests.clear()
+            for cid in all_cids:
+                self._cid_counts.pop(cid, None)
+                self._cid_keys.pop(cid, None)
+                self._cid_locks.pop(cid, None)
         await _cleanup_chat_ids(all_cids)
 
     def _prune_expired_locked(self) -> list[str]:
         cutoff = time.monotonic() - self._idle_ttl_seconds
-        stale_keys = [k for k, v in self._entries.items() if v.updated_at < cutoff]
+        stale_keys = [k for k, v in self._entries.items() if v.updated_at < cutoff
+                      and not (v.chat_id and self._cid_protected(v.chat_id))]
         to_delete: list[str] = []
         for key in stale_keys:
             entry = self._entries.pop(key)
@@ -369,7 +544,8 @@ class StickyChatStore:
         if count <= 0:
             self._cid_counts.pop(cid, None)
             self._cid_keys.pop(cid, None)
-            self._cid_locks.pop(cid, None)
+            if not self._cid_protected(cid):
+                self._cid_locks.pop(cid, None)
             out.append(cid)
         else:
             self._cid_counts[cid] = count
@@ -410,6 +586,8 @@ def gateway_runtime_summary() -> dict[str, Any]:
     """Return active non-secret gateway configuration for /health and CLI startup banner."""
     return {
         "temporary_chat": _temporary_chat_enabled(),
+        "chat_only": True,
+        "automatic_transport_fallback": False,
         "process_session_models": sorted(process_session_models()) if process_session_enabled() else [],
         "process_session_max_prompt_bytes": _ps_max_prompt_bytes(),
         "auth_required": bool(_gateway_api_keys()),
@@ -429,7 +607,8 @@ def _can_use_process_session(
     """Use /v1/processSession for eligible non-Task Gemini 4 Chat turns on real initialized clients."""
     if not process_session_enabled():
         return False
-    if model not in process_session_models() or thinking_level not in {"low", "medium", "high"} or file_paths:
+    if (model not in process_session_models() or thinking_level not in {"low", "medium", "high"}
+            or not supports_process_session_files(file_paths)):
         return False
     max_bytes = _ps_max_prompt_bytes()
     if max_bytes > 0 and prompt_bytes > max_bytes:
@@ -461,10 +640,21 @@ def _resolve_temporary_chat(request: Request, *, one_shot: bool) -> bool:
     return bool(one_shot or _temporary_chat_enabled())
 
 
-async def _cleanup_chat_ids(cids: list[str], *, retry_delay: float = 0.0) -> None:
+async def _cleanup_chat_ids(
+    cids: list[str], *, retry_delay: float = 0.0, owner_account: str | None = None,
+) -> None:
     targets = [cid for cid in dict.fromkeys(cids) if cid]
     if not targets:
         return
+    owner = owner_account or current_account_key()
+
+    def protected(cid: str) -> bool:
+        if current_account_key() != owner:
+            return True
+        try:
+            return default_cleanup_guard(cid, account_key=owner)
+        except Exception:
+            return True
 
     async def _get_live_client() -> Any:
         with suppress(Exception):
@@ -475,21 +665,31 @@ async def _cleanup_chat_ids(cids: list[str], *, retry_delay: float = 0.0) -> Non
         return None
 
     async def _delete_one(cid: str) -> None:
+        if protected(cid):
+            return
         deleted = False
         live_client = await _get_live_client()
-        # no_hang_scope() (slot 49=40) registers neon/carbon chats in the Tasks tab even when
-        # temporary=True; remove Task metadata before deleting the chat so nothing lingers in Tasks.
+        # Legacy HTTP no-hang turns may have Task metadata even with temporary=True.
+        # Clean only this owned target before deleting its conversation.
+        if protected(cid):
+            return
         if live_client is not None and getattr(live_client, "client", None) is not None:
             with suppress(Exception):
                 await _delete_task_metadata(live_client, cid)
+        if protected(cid):
+            return
         with suppress(Exception):
             deleted = bool(await delete_remote_chat(cid))
         if not deleted and retry_delay > 0:
             await asyncio.sleep(retry_delay)
             live_client = await _get_live_client()
+            if protected(cid):
+                return
             if live_client is not None and getattr(live_client, "client", None) is not None:
                 with suppress(Exception):
                     await _delete_task_metadata(live_client, cid)
+            if protected(cid):
+                return
             with suppress(Exception):
                 deleted = bool(await delete_remote_chat(cid))
         if not deleted:
@@ -524,16 +724,17 @@ def _prune_stale_media(media_dir: Path, max_age_seconds: float = _MEDIA_MAX_AGE_
 
 
 def _upstream_timeout(thinking_level: str = "medium", model: str = "hydrogen") -> float:
+    """Leave generation uncapped unless an explicit positive budget is configured."""
     raw = os.environ.get("GEMINI_API_UPSTREAM_TIMEOUT", "").strip()
     if not raw:
-        base = 45.0
+        return 0.0
     else:
         try:
             parsed = float(raw)
         except ValueError:
-            base = 45.0
+            return 0.0
         else:
-            if parsed <= 0:
+            if not math.isfinite(parsed) or parsed <= 0:
                 return 0.0
             base = parsed
     if model == "carbon":
@@ -664,73 +865,16 @@ def _inline_prompt_max_bytes() -> int:
     return max(16000, parsed)
 
 
-def _truncate_utf8_middle(text: str, max_bytes: int) -> str:
-    raw = text.encode("utf-8")
-    if len(raw) <= max_bytes:
-        return text
-    marker = "\n[... truncated to fit Gemini Web inline limit ...]\n"
-    avail = max(256, max_bytes - len(marker.encode("utf-8")))
-    head_bytes = avail // 2
-    tail_bytes = avail - head_bytes
-    head = raw[:head_bytes].decode("utf-8", errors="ignore")
-    tail = raw[-tail_bytes:].decode("utf-8", errors="ignore")
-    return f"{head}{marker}{tail}"
-
-
-def _fit_inline_prompt(
-    effective_system: str,
-    messages: list[_PreparedMessage],
-    *,
-    max_bytes: int,
-    delta_only: bool = False,
-) -> str:
-    """Keep prompt inline within Google's safe byte budget (avoiding 1095 on neon/carbon)."""
-    full = _serialize_delta_prompt(messages) if delta_only else _serialize_fresh_prompt(effective_system, messages)
-    if len(full.encode("utf-8")) <= max_bytes:
-        return full
-    if delta_only:
-        return _truncate_utf8_middle(full, max_bytes)
-
-    sys_budget = max_bytes // 2
-    kept_system = _truncate_utf8_middle(effective_system, sys_budget) if effective_system else ""
-    base_len = len(_serialize_fresh_prompt(kept_system, []).encode("utf-8")) + 256
-    remaining = max(4096, max_bytes - base_len)
-
-    kept_reversed: list[_PreparedMessage] = []
-    used = 0
-    for msg in reversed(messages):
-        msg_bytes = len(msg.text.encode("utf-8")) + 48
-        if kept_reversed and used + msg_bytes > remaining:
-            break
-        if not kept_reversed and msg_bytes > remaining:
-            trimmed = _truncate_utf8_middle(msg.text, max(1024, remaining - 64))
-            kept_reversed.append(
-                _PreparedMessage(role=msg.role, fingerprint=msg.fingerprint, text=trimmed, attachments=msg.attachments)
-            )
-            used += len(trimmed.encode("utf-8")) + 48
-            break
-        kept_reversed.append(msg)
-        used += msg_bytes
-
-    kept_messages = list(reversed(kept_reversed))
-    omitted = len(messages) - len(kept_messages)
-    if omitted > 0:
-        notice = _PreparedMessage(
-            role="user",
-            fingerprint="omitted-notice",
-            text=f"[... {omitted} earlier conversation turns omitted to stay within Gemini Web inline context limit ...]",
-        )
-        kept_messages = [notice, *kept_messages]
-    fitted = _serialize_fresh_prompt(kept_system, kept_messages)
-    return fitted if len(fitted.encode("utf-8")) <= max_bytes else _truncate_utf8_middle(fitted, max_bytes)
-
-
 def _spill_large_prompt_to_file(
     prompt: str,
     latest_user_text: str,
+    *,
+    max_inline_bytes: int | None = None,
 ) -> tuple[str, Path | None, Path | None]:
     """Move oversized inline prompts into an uploaded `message.txt` attachment."""
     budget = _context_file_bytes()
+    if budget > 0 and max_inline_bytes is not None and max_inline_bytes > 0:
+        budget = min(budget, max_inline_bytes)
     if budget <= 0 or len(prompt.encode("utf-8")) <= budget:
         return prompt, None, None
     tmp_dir = Path(tempfile.mkdtemp(prefix="gemini-ctx-"))
@@ -766,12 +910,21 @@ class _GatewayOverloadedError(RuntimeError):
         self.retry_after_seconds = retry_after
 
 
+class _ChatUpstreamError(RuntimeError):
+    """HTTP Chat preserves its upstream failure without dispatching another turn."""
+
+    def __init__(self, message: str, *, original_error: Exception | None = None, completed_failure: bool = False) -> None:
+        super().__init__(message)
+        self.original_error = original_error
+        self.completed_failure = completed_failure
+
+
 class _StreamGenerateRateLimitedError(RuntimeError):
     """Raised when Google StreamGenerate returns gRPC 8 / BardErrorInfo 1095 (RESOURCE_EXHAUSTED)."""
 
     def __init__(
         self,
-        message: str = "Gemini Web StreamGenerate is temporarily rate-limited (code 1095); retry after cooldown or switch to gemini-4-hydrogen.",
+        message: str = "Gemini Web StreamGenerate cooldown is active after upstream error code 1095.",
         *,
         retry_after: int = int(_CODE_1095_COOLDOWN_SECONDS),
     ) -> None:
@@ -870,12 +1023,8 @@ class _ConcurrencyLimiter:
             self._queued -= 1
 
     async def acquire_slot_client(self, _slot_id: int, *, reset: bool = False) -> Any:
-        """Return the active GeminiClient; serialize re-initialization so concurrent slots never storm init()."""
+        """Return a manager-ready client, sharing initialization and its failures."""
         async with self._reinit_lock:
-            if not reset:
-                current = get_gemini_client()
-                if current is not None and getattr(current, "_running", False):
-                    return current
             if reset:
                 with suppress(Exception):
                     await recover_client_connection(refresh_browser_cookie=False)
@@ -937,6 +1086,8 @@ class _ConcurrencyLimiter:
             self._active += 1
             yield slot_id
         except asyncio.TimeoutError as exc:
+            if slot_id is not None:
+                raise
             self._queued = max(0, self._queued - 1)
             self._rejected += 1
             raise _GatewayOverloadedError("Gateway concurrency queue timed out; retry shortly.") from exc
@@ -983,32 +1134,39 @@ def _queue_timeout() -> float:
         parsed = float(raw) if raw else _DEFAULT_QUEUE_TIMEOUT_SECONDS
     except ValueError:
         return _DEFAULT_QUEUE_TIMEOUT_SECONDS
-    return max(0.0, parsed)
+    return max(0.0, parsed) if math.isfinite(parsed) else _DEFAULT_QUEUE_TIMEOUT_SECONDS
 
 
 def _api_error_response_parts(err: Exception, *, anthropic: bool) -> tuple[int, str, str, dict[str, str]]:
     """Map exceptions to cloud-compatible HTTP status, error type, message, and headers."""
+    retry_headers = {"x-should-retry": "false"} if isinstance(err, ProcessSessionUncertainError) else {}
     if isinstance(err, _GatewayOverloadedError):
         status = 529 if anthropic else 429
         err_type = "overloaded_error" if anthropic else "rate_limit_error"
         return status, err_type, str(err), {"Retry-After": str(max(1, err.retry_after_seconds))}
     if isinstance(err, _StreamGenerateRateLimitedError):
         return 429, "rate_limit_error", str(err), {"Retry-After": str(max(1, err.retry_after_seconds))}
-    classified = classify_exception(err)
+    if isinstance(err, _ChatUpstreamError) and err.completed_failure:
+        return 502, "api_error", str(err), {"x-should-retry": "false"}
+    if is_generation_failure_reply(str(err)):
+        return 502, "api_error", str(err), retry_headers
+    raw_upstream = isinstance(err, (_ChatUpstreamError, ProcessSessionUncertainError, ProcessSessionAttachmentError))
+    original_error = err.original_error if isinstance(err, _ChatUpstreamError) else None
+    classified = classify_exception(original_error or err)
     if classified.error and classified.error.code in {DomainErrorCode.AUTH_EXPIRED, DomainErrorCode.AUTH_REQUIRED}:
-        msg = classified.error.message
-        if getattr(err, "auth_reason", None) == "BROWSER_COOKIE_ACCESS_DENIED" or getattr(err, "browser_auth_reason", None) == "BROWSER_COOKIE_ACCESS_DENIED":
+        msg = str(err) if raw_upstream else classified.error.message
+        if not raw_upstream and (getattr(err, "auth_reason", None) == "BROWSER_COOKIE_ACCESS_DENIED" or getattr(err, "browser_auth_reason", None) == "BROWSER_COOKIE_ACCESS_DENIED"):
             msg = (
                 "Gemini Web cookies expired and this background gateway cannot read Chrome directly "
-                "(macOS TCC/Keychain). Run 'gemini-web-cli refresh-cookies' or grant Full Disk Access to Python."
+                "(macOS TCC/Keychain). Run 'gemini-web-cli refresh-cookies'; authorized browser integrations can use 'refresh-cookies --stdin'."
             )
-        return 401, "authentication_error", msg, {}
+        return 401, "authentication_error", msg, retry_headers
     if classified.error and classified.error.code == DomainErrorCode.RATE_LIMITED:
-        retry_after = getattr(err, "retry_after_seconds", None)
+        retry_after = getattr(original_error or err, "retry_after_seconds", None)
         wait = int(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else 30
-        return 429, "rate_limit_error", classified.error.message, {"Retry-After": str(wait)}
-    msg = classified.error.message if classified.error else str(err)
-    return 502, "api_error", msg, {}
+        return 429, "rate_limit_error", str(err) if raw_upstream else classified.error.message, {**retry_headers, "Retry-After": str(wait)}
+    msg = str(err) if raw_upstream else (classified.error.message if classified.error else str(err))
+    return 502, "api_error", msg, retry_headers
 
 
 def _api_error_status_and_message(err: Exception) -> tuple[int, str]:
@@ -1773,14 +1931,12 @@ async def _execute_gemini_stream(
     temporary_chat: bool | None = None,
 ) -> tuple[bool, str | None, int, AsyncIterator[tuple[str, Any]]]:
     """Resolve sticky session + reserve concurrency slot, then yield normalized stream events."""
-    if model in _SERIALIZED_STREAM_MODELS and (
-        not (process_session_enabled() and model in process_session_models())
-        or limiter.is_process_session_cooling_down(model)
-    ):
+    if model in _SERIALIZED_STREAM_MODELS and not (process_session_enabled() and model in process_session_models()):
         cooldown_rem = limiter.stream_generate_cooldown_remaining()
         if cooldown_rem > 0:
             raise _StreamGenerateRateLimitedError(retry_after=max(1, int(cooldown_rem + 0.99)))
     limiter.reserve()
+    cleanup_lease = store.cleanup_lease()
     try:
         system_hash = _sha256_text(effective_system)
         fingerprints = [m.fingerprint for m in messages]
@@ -1789,6 +1945,7 @@ async def _execute_gemini_stream(
             thinking_level=thinking_level,
             system_hash=system_hash,
             fingerprints=fingerprints,
+            cleanup_lease=cleanup_lease,
         )
         sticky_hit = match is not None
         fresh_prompt = _serialize_fresh_prompt(effective_system, messages)
@@ -1810,11 +1967,14 @@ async def _execute_gemini_stream(
             cached_tokens = 0
 
         client = await initialize_client()
+        if cleanup_lease.owner is None and not cleanup_lease.cids:
+            cleanup_lease.owner = current_account_key()
     except BaseException:
         limiter.cancel_reservation()
+        await cleanup_lease.release()
         raise
 
-    async def run_stream() -> AsyncIterator[tuple[str, Any]]:
+    async def run_stream_locked() -> AsyncGenerator[tuple[str, Any], None]:
         nonlocal client, prev_cid, existing_meta, prompt_text, attach_msgs
         started = time.monotonic()
         upstream_timeout = _upstream_timeout(thinking_level, model=model)
@@ -1831,13 +1991,37 @@ async def _execute_gemini_stream(
         auth_refreshed = False
         stability_retried = False
         code_1095_retries = 0
-        refusal_retries = 0
-        ps_disabled_for_request = False
         used_process_session = False
         used_temporary = False
         reservation_consumed = False
-        disable_ctx_file = model in {"neon", "carbon"}
+        attachment_scope_changed = False
+        generation_uncertain = False
         inline_budget = _inline_prompt_max_bytes()
+        ps_budget = _ps_max_prompt_bytes()
+        if ps_budget > 0 and process_session_enabled() and model in process_session_models():
+            inline_budget = min(inline_budget, ps_budget)
+
+        async def _retain_uncertain(error: BaseException) -> None:
+            nonlocal generation_uncertain
+            generation_uncertain = True
+            await store.retain_uncertain_request(
+                model=model, thinking_level=thinking_level, system_hash=system_hash,
+                fingerprints=fingerprints,
+                error=str(error) or "The original accepted Chat turn has no verified outcome.",
+            )
+            error_cid = getattr(error, "process_session_cid", None)
+            if isinstance(error_cid, str) and error_cid.startswith("c_") and error_cid not in observed_cids:
+                observed_cids.append(error_cid)
+            for uncertain_cid in set(observed_cids) | cleanup_lease.cids:
+                try:
+                    cleanup_lease.retain(uncertain_cid)
+                except ProcessSessionUncertainError:
+                    # Failed canonical protection already installed a local
+                    # uncertain guard. Fence every other owned CID as well.
+                    pass
+                with suppress(Exception):
+                    schedule_remote_chat_cleanup(uncertain_cid, retain_chat=True, source="http_api:uncertain",
+                                                 _owner_account=cleanup_lease.owner)
 
         def _on_observed_identity(obj: Any) -> None:
             cand = extract_remote_chat_id(obj)
@@ -1849,14 +2033,7 @@ async def _execute_gemini_stream(
                     return
             if cand not in observed_cids:
                 observed_cids.append(cand)
-            with suppress(Exception):
-                schedule_remote_chat_cleanup(
-                    cand,
-                    retain_chat=False,
-                    delete_after_seconds=60 if one_shot else max(60, int(store.idle_ttl_seconds)),
-                    source="http_api:oneshot" if one_shot else "http_api:sticky",
-                    reschedule_pending=True,
-                )
+            cleanup_lease.pin(cand)
 
         try:
             while True:
@@ -1869,7 +2046,7 @@ async def _execute_gemini_stream(
                 final_response = None
                 observed_meta = []
                 active_chat = None
-                provisional_mode = not downstream_emitted and (not stability_retried or refusal_retries < _MAX_REFUSAL_RETRIES)
+                provisional_mode = not downstream_emitted
                 provisional_events: list[tuple[str, Any]] = []
                 provisional_chars = 0
 
@@ -1885,9 +2062,12 @@ async def _execute_gemini_stream(
                         prev_cid = None
                         existing_meta = None
                         await store.evict_chat(evict_target)
-                        targets = [t for t in targets if t != evict_target]
+                        if evict_target not in targets:
+                            targets.append(evict_target)
                     if targets:
-                        await _cleanup_chat_ids(targets, retry_delay=1.5)
+                        for target in targets:
+                            cleanup_lease.pin(target)
+                        await cleanup_lease.release_cids(targets, cleanup=True)
 
                 def _flush_provisional() -> list[tuple[str, Any]]:
                     nonlocal provisional_mode, downstream_emitted
@@ -1907,19 +2087,11 @@ async def _execute_gemini_stream(
                 with tempfile.TemporaryDirectory(prefix="gemini-web-api-in-") as temp_dir:
                     ctx_temp_dir: Path | None = None
                     try:
-                        if disable_ctx_file:
-                            attempt_prompt = _fit_inline_prompt(
-                                effective_system,
-                                attach_msgs if existing_meta is not None else messages,
-                                max_bytes=inline_budget,
-                                delta_only=existing_meta is not None,
-                            )
-                            ctx_file_path, ctx_temp_dir = None, None
-                        else:
-                            attempt_prompt, ctx_file_path, ctx_temp_dir = _spill_large_prompt_to_file(
-                                prompt_text,
-                                latest_user_text,
-                            )
+                        attempt_prompt, ctx_file_path, ctx_temp_dir = _spill_large_prompt_to_file(
+                            prompt_text,
+                            latest_user_text,
+                            max_inline_bytes=inline_budget,
+                        )
                         file_paths = await _materialize_attachments(temp_dir, attach_msgs)
                         if ctx_file_path is not None:
                             file_paths.append(str(ctx_file_path))
@@ -1927,14 +2099,36 @@ async def _execute_gemini_stream(
                         # Serialize per-session turns before acquiring a global concurrency slot
                         # so concurrent requests on the same chat never starve other sessions.
                         async with store.lock_for(prev_cid):
+                            # A prior turn may become uncertain after this
+                            # continuation matched and queued behind its lock.
+                            store.require_verified_previous_turn(cleanup_lease.owner, prev_cid)
+                            # An SDK failure in another request can retire our cached client.
+                            # Resolve readiness before deciding the transport/cooldown lane.
+                            client = await limiter.acquire_slot_client(0)
                             use_reserved = not reservation_consumed
                             reservation_consumed = True
                             attempt_prompt_bytes = len(attempt_prompt.encode("utf-8"))
-                            ps_cooling = existing_meta is None and limiter.is_process_session_cooling_down(model)
-                            use_ps_hint = (
-                                not ps_disabled_for_request
-                                and not ps_cooling
-                                and _can_use_process_session(
+                            use_ps_hint = _can_use_process_session(
+                                client,
+                                model,
+                                thinking_level,
+                                file_paths,
+                                existing_meta,
+                                prompt_bytes=attempt_prompt_bytes,
+                            )
+                            async with limiter.slot(
+                                reserved=use_reserved,
+                                model=model,
+                                # Native text uploads borrow the shared SDK session.
+                                # SG error handling may close it, so uploads must
+                                # share its lane even for Hydrogen. Fileless PS
+                                # retains its independent WebChannel concurrency.
+                                serialized=(not use_ps_hint) or bool(file_paths) or (model in _SERIALIZED_STREAM_MODELS),
+                                check_sg_cooldown=not use_ps_hint,
+                            ) as slot_id:
+                                if not getattr(client, "_running", True):
+                                    client = await limiter.acquire_slot_client(slot_id)
+                                use_ps = _can_use_process_session(
                                     client,
                                     model,
                                     thinking_level,
@@ -1942,28 +2136,8 @@ async def _execute_gemini_stream(
                                     existing_meta,
                                     prompt_bytes=attempt_prompt_bytes,
                                 )
-                            )
-                            async with limiter.slot(
-                                reserved=use_reserved,
-                                model=model,
-                                serialized=(not use_ps_hint) or (model in _SERIALIZED_STREAM_MODELS),
-                                check_sg_cooldown=not use_ps_hint,
-                            ) as slot_id:
-                                if not getattr(client, "_running", True):
-                                    client = await limiter.acquire_slot_client(slot_id)
-                                ps_cooling_now = existing_meta is None and limiter.is_process_session_cooling_down(model)
-                                use_ps = (
-                                    not ps_disabled_for_request
-                                    and not ps_cooling_now
-                                    and _can_use_process_session(
-                                        client,
-                                        model,
-                                        thinking_level,
-                                        file_paths,
-                                        existing_meta,
-                                        prompt_bytes=attempt_prompt_bytes,
-                                    )
-                                )
+                                if use_ps_hint and not use_ps:
+                                    raise _ChatUpstreamError("Native Chat became unavailable before dispatch.")
                                 temporary_turn = bool(
                                     temporary_chat if temporary_chat is not None else (one_shot or _temporary_chat_enabled())
                                 )
@@ -1981,27 +2155,21 @@ async def _execute_gemini_stream(
                                     stream_ctx = (
                                         nullcontext()
                                         if use_ps
-                                        else (client.no_hang_scope() if hasattr(client, "no_hang_scope") else nullcontext())
+                                        else (client.no_hang_scope(enabled=False) if hasattr(client, "no_hang_scope") else nullcontext())
                                     )
                                     cleanup_ctx = observe_cleanup_frames(_on_observed_identity)
                                     with stream_ctx, cleanup_ctx:
                                         if use_ps:
-                                            first_timeout = (
-                                                _PS_FIRST_CONTENT_TIMEOUT_HYDROGEN
-                                                if model == "hydrogen"
-                                                else _PS_FIRST_CONTENT_TIMEOUT_PRO
-                                            )
                                             upstream_iter: AsyncIterator[Any] = _stream_process_session(
                                                 client=client,
                                                 prompt=attempt_prompt,
+                                                files=file_paths or None,
                                                 model=model,
                                                 thinking_level=thinking_level,
                                                 temporary=temporary_turn,
                                                 continuation=extract_process_session_continuation(existing_meta),
                                                 timeout=upstream_timeout,
-                                                first_content_timeout=min(upstream_timeout, first_timeout)
-                                                if upstream_timeout > 0
-                                                else first_timeout,
+                                                first_content_timeout=None,
                                             )
                                         else:
                                             upstream_iter = client.generate_content_stream(
@@ -2074,73 +2242,39 @@ async def _execute_gemini_stream(
 
                                     candidate_visible = "".join(visible_text_parts).strip()
                                     if (
-                                        provisional_mode
-                                        and not downstream_emitted
-                                        and refusal_retries < _MAX_REFUSAL_RETRIES
-                                        and not tool_calls
+                                        not tool_calls
                                         and not saved_images
                                         and _is_retryable_canned_refusal(candidate_visible)
                                     ):
-                                        refusal_retries += 1
-                                        ps_cd = 0.0
-                                        if use_ps:
-                                            ps_disabled_for_request = True
-                                            if not os.environ.get("PYTEST_CURRENT_TEST"):
-                                                ps_cd = limiter.note_process_session_failure(model)
-                                        logger.warning(
-                                            "Retrying Gemini Web request before emission reason=canned_refusal attempt=%d endpoint=%s model=%s transport=%s prompt_bytes=%d ps_cooldown=%.0fs detail=%r",
-                                            refusal_retries,
-                                            endpoint,
-                                            model,
-                                            "process_session" if use_ps else "stream_generate",
-                                            len(attempt_prompt.encode("utf-8")),
-                                            ps_cd,
-                                            candidate_visible[:100],
-                                        )
-                                        await _discard_attempt_chat(active_chat, final_response)
-                                        active_chat = None
-                                        final_response = None
-                                        retry_requested = True
-                                        retry_fresh = True
-                                    else:
-                                        if use_ps:
-                                            limiter.note_process_session_success(model)
-                                        for ev in _flush_provisional():
-                                            yield ev
-                                        chat_meta = (
-                                            getattr(final_response, "metadata", None)
-                                            if use_ps
-                                            else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
-                                        )
-                                        observed_meta = _normalize_chat_metadata(chat_meta)
+                                        raise _ChatUpstreamError(candidate_visible, completed_failure=True)
+                                    if use_ps:
+                                        limiter.note_process_session_success(model)
+                                    for ev in _flush_provisional():
+                                        yield ev
+                                    chat_meta = (
+                                        getattr(final_response, "metadata", None)
+                                        if use_ps
+                                        else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
+                                    )
+                                    observed_meta = _normalize_chat_metadata(chat_meta)
+                                except asyncio.CancelledError as error:
+                                    if getattr(error, "process_session_uncertain", False):
+                                        await _retain_uncertain(error)
+                                    raise
                                 except Exception as error:
+                                    if isinstance(error, ProcessSessionUncertainError):
+                                        await _retain_uncertain(error)
+                                        raise
+                                    if isinstance(error, ProcessSessionAttachmentScopeChanged):
+                                        attachment_scope_changed = True
+                                    if isinstance(error, ProcessSessionAttachmentError):
+                                        raise
+                                    if isinstance(error, _ChatUpstreamError):
+                                        raise
+                                    if use_ps:
+                                        raise _ChatUpstreamError(str(error), original_error=error) from error
                                     classified = classify_exception(error)
                                     if (
-                                        use_ps
-                                        and not downstream_emitted
-                                        and not ps_disabled_for_request
-                                    ):
-                                        ps_cd = (
-                                            0.0
-                                            if os.environ.get("PYTEST_CURRENT_TEST")
-                                            else limiter.note_process_session_failure(model)
-                                        )
-                                        logger.warning(
-                                            "Falling back from processSession to StreamGenerate reason=%s endpoint=%s model=%s prompt_bytes=%d ps_cooldown=%.0fs detail=%s",
-                                            type(error).__name__,
-                                            endpoint,
-                                            model,
-                                            len(attempt_prompt.encode("utf-8")),
-                                            ps_cd,
-                                            str(error)[:120],
-                                        )
-                                        await _discard_attempt_chat(active_chat, final_response)
-                                        active_chat = None
-                                        final_response = None
-                                        ps_disabled_for_request = True
-                                        retry_requested = True
-                                        retry_fresh = True
-                                    elif (
                                         not auth_refreshed
                                         and not downstream_emitted
                                         and final_response is None
@@ -2179,8 +2313,6 @@ async def _execute_gemini_stream(
                                                 else _CODE_1095_BACKOFF_SECONDS[code_1095_retries]
                                             )
                                             code_1095_retries += 1
-                                            disable_ctx_file = True
-                                            inline_budget = min(inline_budget, _RETRY_COMPACT_PROMPT_MAX_BYTES)
                                             preserve_sticky = existing_meta is not None and code_1095_retries == 1
                                             if not os.environ.get("PYTEST_CURRENT_TEST"):
                                                 limiter.note_stream_generate_pace()
@@ -2222,7 +2354,7 @@ async def _execute_gemini_stream(
                                         if "code: 1095" in err_text:
                                             if not os.environ.get("PYTEST_CURRENT_TEST"):
                                                 limiter.note_stream_generate_1095()
-                                            raise _StreamGenerateRateLimitedError() from error
+                                            raise _StreamGenerateRateLimitedError(err_text) from error
                                         raise
                     finally:
                         if ctx_temp_dir is not None:
@@ -2242,7 +2374,7 @@ async def _execute_gemini_stream(
             if not tool_calls and is_generation_failure_reply(full_visible):
                 if prev_cid:
                     await store.evict_chat(prev_cid)
-                raise RuntimeError("Gemini Web returned a transient generation error")
+                raise RuntimeError(full_visible)
             cid = (
                 observed_meta[0]
                 if observed_meta and observed_meta[0].startswith("c_")
@@ -2252,7 +2384,7 @@ async def _execute_gemini_stream(
                 cleanup_targets = list(observed_cids)
                 if cid and cid not in cleanup_targets:
                     cleanup_targets.append(cid)
-                await _cleanup_chat_ids(cleanup_targets, retry_delay=1.5)
+                await cleanup_lease.release(cleanup=cleanup_targets)
                 recorded = True
             elif observed_meta and (full_visible or tool_calls):
                 assistant_blocks: list[dict[str, Any]] = []
@@ -2301,14 +2433,34 @@ async def _execute_gemini_stream(
         finally:
             if not reservation_consumed:
                 limiter.cancel_reservation()
-            if not recorded:
+            cleanup_targets = []
+            if not recorded and not attachment_scope_changed and not generation_uncertain:
                 protected_cid = prev_cid if existing_meta is not None else None
                 cleanup_targets = [c for c in observed_cids if c != protected_cid]
                 orphan_cid = _extract_chat_cid(active_chat, final_response)
                 if orphan_cid and orphan_cid != protected_cid and orphan_cid not in cleanup_targets:
                     cleanup_targets.append(orphan_cid)
-                if cleanup_targets:
-                    asyncio.create_task(_cleanup_chat_ids(cleanup_targets, retry_delay=1.5))
+                for target in cleanup_targets:
+                    cleanup_lease.pin(target)
+            if attachment_scope_changed:
+                for target in cleanup_lease.cids:
+                    cleanup_lease.retain(target)
+            await cleanup_lease.release(cleanup=cleanup_targets)
+
+    async def run_stream() -> AsyncIterator[tuple[str, Any]]:
+        entered = False
+        try:
+            async with store.request_scope(
+                model=model, thinking_level=thinking_level, system_hash=system_hash, fingerprints=fingerprints,
+            ):
+                entered = True
+                async with aclosing(run_stream_locked()) as stream:
+                    async for event in stream:
+                        yield event
+        finally:
+            if not entered:
+                limiter.cancel_reservation()
+            await cleanup_lease.release()
 
     return sticky_hit, prev_cid, cached_tokens, run_stream()
 
@@ -2366,6 +2518,8 @@ def create_app() -> Starlette:
             "auth_reason": auth_snap["auth_reason"],
             "mac_app_approvals_enabled": mac_app_approvals_enabled(),
             "mac_app_ax_backend": mac_app_ax_backend_status(),
+            "chat_only": summary["chat_only"],
+            "automatic_transport_fallback": summary["automatic_transport_fallback"],
             "temporary_chat": summary["temporary_chat"],
             "process_session_models": summary["process_session_models"],
             "process_session_max_prompt_bytes": summary["process_session_max_prompt_bytes"],

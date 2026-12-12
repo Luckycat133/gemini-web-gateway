@@ -9,9 +9,107 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
 from starlette.testclient import TestClient
 
 from gemini_web_gateway import http_api
+
+
+@pytest.mark.parametrize("init_fails", [False, True])
+def test_slot_client_waits_for_manager_readiness_during_shared_initialization(monkeypatch, init_fails):
+    from gemini_web_core import client_manager
+
+    monkeypatch.setattr(client_manager, "COOKIE_MANAGER_AVAILABLE", False)
+
+    async def run():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class HalfInitializedClient:
+            _running = False
+            init_calls = 0
+            ready = False
+
+            async def init(self, **_kwargs):
+                self.init_calls += 1
+                # The SDK sets this before awaiting its account/model RPCs.
+                self._running = True
+                started.set()
+                await release.wait()
+                if init_fails:
+                    raise RuntimeError("account/model initialization failed")
+                self.ready = True
+
+        client = HalfInitializedClient()
+        manager = client_manager.ClientManager()
+        manager._client = client
+        monkeypatch.setattr(http_api, "get_gemini_client", manager.get_client)
+        monkeypatch.setattr(http_api, "initialize_client", manager.initialize)
+        limiter = http_api._ConcurrencyLimiter()
+        initial = asyncio.create_task(manager.initialize())
+        borrower = None
+        try:
+            await started.wait()
+            borrower = asyncio.create_task(limiter.acquire_slot_client(1))
+            await asyncio.sleep(0)
+            assert not borrower.done(), "the SDK running flag does not establish manager readiness"
+            release.set()
+            results = await asyncio.gather(initial, borrower, return_exceptions=True)
+            assert client.init_calls == 1
+            if init_fails:
+                assert all(isinstance(result, RuntimeError) for result in results)
+                assert all(str(result) == "account/model initialization failed" for result in results)
+            else:
+                assert results == [client, client]
+                assert client.ready is True
+        finally:
+            release.set()
+            await asyncio.gather(initial, *([borrower] if borrower is not None else []), return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_hydrogen_reacquires_closed_client_before_stream_generate_cooldown(monkeypatch, tmp_path):
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "hydrogen")
+    previous = SimpleNamespace(_running=True, build_label="boq_previous")
+    current = SimpleNamespace(_running=True, build_label="boq_current")
+    limiter = http_api._ConcurrencyLimiter()
+    limiter.note_stream_generate_1095(cooldown_seconds=60)
+    ps_calls = []
+
+    async def initialize():
+        return previous if previous._running else current
+
+    async def materialize(*_args, **_kwargs):
+        # Another request's SDK error closes the cached transport after init.
+        previous._running = False
+        return []
+
+    async def process_session(**kwargs):
+        ps_calls.append(kwargs)
+        assert kwargs["client"] is current
+        yield ProcessSessionChunk(text="HYDROGEN_READY", is_final=True)
+
+    monkeypatch.setattr(http_api, "initialize_client", initialize)
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: current)
+    monkeypatch.setattr(http_api, "_materialize_attachments", materialize)
+    monkeypatch.setattr(http_api, "_stream_process_session", process_session)
+    monkeypatch.setattr(http_api, "_ConcurrencyLimiter", lambda **_kwargs: limiter)
+
+    with TestClient(http_api.create_app()) as client:
+        response = client.post("/v1/messages", json={
+            "model": "gemini-4-hydrogen",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "Readiness check"}],
+        })
+    assert response.status_code == 200
+    assert response.json()["content"][0]["text"] == "HYDROGEN_READY"
+    assert len(ps_calls) == 1
 
 
 def _make_fake_client(calls: list[dict], *, images_on_turn: bool = False):
@@ -112,7 +210,7 @@ def test_http_api_health_hello_models_and_sticky_anthropic_reuse(monkeypatch, tm
         assert "FollowUp" not in text1
         assert "Hello world" in text1 and "/v1/media/" in text1
         assert calls[0]["model"] == "neon" and calls[0]["thinking_level"] == "high"
-        assert calls[0]["timeout"] == 120.0
+        assert calls[0]["timeout"] == 0.0
         assert len(calls[0]["files"]) == 1
 
         # Verify generated image downloadable via /v1/media/{filename}
@@ -203,7 +301,7 @@ def test_http_api_anthropic_sse_followup_strip_and_openai_routes(monkeypatch, tm
             "response_format": "b64_json",
         })
         assert im.status_code == 200
-        assert calls[-1]["timeout"] == 45.0
+        assert calls[-1]["timeout"] == 0.0
         im_data = im.json()["data"][0]
         assert "/v1/media/" in im_data["url"]
         assert base64.b64decode(im_data["b64_json"]) == b"PNGDATA"
@@ -575,7 +673,7 @@ def test_generation_failure_reply_rejected_and_not_cached_in_sticky_store(monkey
         assert "event: message_stop" not in r_stream.text
         assert tc.get("/health").json()["sticky_chats"] == 0
 
-    assert set(deleted) == {"c_poison_1"} and len(deleted) == 6
+    assert set(deleted) == {"c_poison_1"} and len(deleted) == 2
 
 
 def test_thinking_client_scoped_bounded_timeout(monkeypatch):
@@ -615,9 +713,9 @@ def test_thinking_client_scoped_bounded_timeout(monkeypatch):
 
 def test_context_file_spillover_and_timeout_scaling(monkeypatch, tmp_path):
     monkeypatch.delenv("GEMINI_API_UPSTREAM_TIMEOUT", raising=False)
-    assert http_api._upstream_timeout("medium") == 45.0
-    assert http_api._upstream_timeout("low") == 45.0
-    assert http_api._upstream_timeout("high") == 90.0
+    assert http_api._upstream_timeout("medium") == 0.0
+    assert http_api._upstream_timeout("low") == 0.0
+    assert http_api._upstream_timeout("high") == 0.0
 
     monkeypatch.setenv("GEMINI_API_CONTEXT_FILE_BYTES", "100")
     large_prompt = ("System context\n" * 15) + "\nPlease reply READY_OK"
@@ -633,7 +731,202 @@ def test_context_file_spillover_and_timeout_scaling(monkeypatch, tmp_path):
             shutil.rmtree(ctx_tmp_dir, ignore_errors=True)
 
 
-def test_pre_emission_retry_on_timeout_and_canned_refusal(monkeypatch, tmp_path):
+@pytest.mark.parametrize("configured", [None, "0", "-1", "invalid", "20"])
+def test_http_stream_generate_receives_uncapped_default_or_explicit_budget(monkeypatch, tmp_path, configured):
+    if configured is None:
+        monkeypatch.delenv("GEMINI_API_UPSTREAM_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("GEMINI_API_UPSTREAM_TIMEOUT", configured)
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "0")
+    calls = []
+    client = _make_fake_client(calls)
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+    with TestClient(http_api.create_app()) as tc:
+        response = tc.post("/v1/messages", json={
+            "model": "gemini-4-hydrogen", "messages": [{"role": "user", "content": "Hello"}],
+        })
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["timeout"] == (20.0 if configured == "20" else 0.0)
+
+
+@pytest.mark.parametrize("model", ["hydrogen", "neon", "carbon"])
+@pytest.mark.parametrize("configured", [None, "20"])
+def test_http_process_session_has_no_first_content_cutoff(monkeypatch, tmp_path, model, configured):
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    if configured is None:
+        monkeypatch.delenv("GEMINI_API_UPSTREAM_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("GEMINI_API_UPSTREAM_TIMEOUT", configured)
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "hydrogen,neon,carbon")
+    client = SimpleNamespace(_running=True, build_label="boq_ready")
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    calls = []
+
+    async def native(**kwargs):
+        calls.append(kwargs)
+        yield ProcessSessionChunk(text="ORIGINAL_TURN", is_final=True)
+
+    monkeypatch.setattr(http_api, "_stream_process_session", native)
+    with TestClient(http_api.create_app()) as tc:
+        response = tc.post("/v1/messages", json={
+            "model": f"gemini-4-{model}", "messages": [{"role": "user", "content": "Hello"}],
+        })
+    assert response.status_code == 200
+    assert len(calls) == 1
+    assert calls[0]["first_content_timeout"] is None
+    expected = 0.0 if configured is None else (20.0 if model == "hydrogen" else 90.0)
+    assert calls[0]["timeout"] == expected
+
+
+@pytest.mark.parametrize("model", ["hydrogen", "neon", "carbon"])
+@pytest.mark.parametrize("outcome", ["error", "refusal", "cooldown"])
+def test_native_http_chat_never_changes_transport_after_failure_or_cooldown(monkeypatch, tmp_path, model, outcome):
+    from gemini_webapi.exceptions import APIError
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.delenv("GEMINI_API_PROCESS_SESSION_MODELS", raising=False)
+    calls = []
+    sdk_calls = []
+
+    class Client:
+        _running = True
+        build_label = "boq_ready"
+
+        def start_chat(self, **_kwargs):
+            return SimpleNamespace(metadata=[])
+
+        async def generate_content_stream(self, **kwargs):
+            sdk_calls.append(kwargs)
+            yield SimpleNamespace(text="WRONG_SDK_TRANSPORT", thoughts="", images=[])
+
+    client = Client()
+    limiter = http_api._ConcurrencyLimiter()
+    if outcome == "cooldown":
+        limiter.note_process_session_failure(model, threshold=1, cooldown_seconds=60)
+        limiter.note_stream_generate_1095(cooldown_seconds=60)
+    monkeypatch.setattr(http_api, "_ConcurrencyLimiter", lambda **_kwargs: limiter)
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+
+    async def native(**kwargs):
+        calls.append(kwargs)
+        if outcome == "error":
+            raise APIError(f"{model} original upstream failure {len(calls)}")
+        if outcome == "refusal":
+            yield ProcessSessionChunk(text="I encountered an error doing what you asked. Could you try again?", is_final=True)
+        else:
+            yield ProcessSessionChunk(text="NATIVE_SELECTED_MODEL", is_final=True)
+
+    monkeypatch.setattr(http_api, "_stream_process_session", native)
+    with TestClient(http_api.create_app()) as tc:
+        for index in range(2):
+            response = tc.post("/v1/messages", json={
+                "model": f"gemini-4-{model}", "messages": [{"role": "user", "content": f"request {index}"}],
+            })
+            if outcome == "cooldown":
+                assert response.status_code == 200
+                assert response.json()["content"][0]["text"] == "NATIVE_SELECTED_MODEL"
+            else:
+                assert response.status_code == 502
+                expected = (f"{model} original upstream failure {index + 1}" if outcome == "error"
+                            else "I encountered an error doing what you asked. Could you try again?")
+                assert response.json()["error"]["message"] == expected
+                if outcome == "refusal":
+                    assert response.headers["x-should-retry"] == "false"
+                else:
+                    assert "x-should-retry" not in response.headers
+    assert len(calls) == 2 and all(call["model"] == model for call in calls)
+    assert sdk_calls == []
+
+
+@pytest.mark.parametrize("model", ["hydrogen", "neon", "carbon"])
+@pytest.mark.parametrize("sdk_route", ["disabled", "image"])
+def test_explicit_sdk_http_routes_disable_task_payload_slots(monkeypatch, tmp_path, model, sdk_route):
+    from contextlib import contextmanager
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "0" if sdk_route == "disabled" else "1")
+    scopes = []
+    calls = []
+
+    class Client:
+        _running = True
+        build_label = "boq_ready"
+        task_slots = None
+
+        @contextmanager
+        def no_hang_scope(self, enabled=True):
+            self.task_slots = enabled
+            scopes.append(enabled)
+            try:
+                yield
+            finally:
+                self.task_slots = None
+
+        def start_chat(self, **kwargs):
+            assert kwargs["model"] == model
+            return SimpleNamespace(metadata=[])
+
+        async def generate_content_stream(self, **kwargs):
+            assert self.task_slots is False, "HTTP Chat must never enable Task slots"
+            calls.append(kwargs)
+            yield SimpleNamespace(text="ORDINARY_CHAT", thoughts="", images=[])
+
+    client = Client()
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    native = AsyncMock(side_effect=AssertionError("the selected SDK route must not dispatch native Chat"))
+    monkeypatch.setattr(http_api, "_stream_process_session", native)
+    content = "Hello" if sdk_route == "disabled" else [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": base64.b64encode(b"PNG").decode()}},
+        {"type": "text", "text": "Describe the image"},
+    ]
+    with TestClient(http_api.create_app()) as tc:
+        response = tc.post("/v1/messages", json={
+            "model": f"gemini-4-{model}", "messages": [{"role": "user", "content": content}],
+        })
+    assert response.status_code == 200
+    assert scopes == [False] and len(calls) == 1
+    assert calls[0]["model"] == model
+    if sdk_route == "image":
+        assert len(calls[0]["files"]) == 1 and calls[0]["files"][0].endswith(".png")
+    native.assert_not_called()
+
+
+@pytest.mark.parametrize("anthropic", [False, True])
+def test_native_chat_error_preserves_upstream_quota_retry_after(anthropic):
+    from gemini_webapi.exceptions import UsageLimitExceededError
+
+    original = UsageLimitExceededError("Original selected-model quota failure")
+    original.code = "UPSTREAM_LIMIT_EXCEEDED"
+    original.retry_after_seconds = 123
+    wrapped = http_api._ChatUpstreamError(str(original), original_error=original)
+    status, kind, message, headers = http_api._api_error_response_parts(wrapped, anthropic=anthropic)
+    assert status == 429 and kind == "rate_limit_error"
+    assert message == str(original) and headers == {"Retry-After": "123"}
+
+
+@pytest.mark.parametrize("anthropic", [False, True])
+def test_uncertain_accepted_chat_error_instructs_clients_not_to_retry(anthropic):
+    from gemini_web_core.services.process_session_transport import ProcessSessionUncertainError
+
+    error = ProcessSessionUncertainError("processSession GET stream failed (HTTP 400)")
+    status, kind, message, headers = http_api._api_error_response_parts(error, anthropic=anthropic)
+    assert (status, kind, message) == (502, "api_error", str(error))
+    assert headers == {"x-should-retry": "false"}
+
+
+def test_sdk_timeout_retry_does_not_retry_a_completed_canned_failure(monkeypatch, tmp_path):
     from gemini_webapi.exceptions import TimeoutError as SDKTimeoutError
 
     deleted: list[str] = []
@@ -698,8 +991,9 @@ def test_pre_emission_retry_on_timeout_and_canned_refusal(monkeypatch, tmp_path)
             "model": "gemini-4-hydrogen",
             "messages": [{"role": "user", "content": "Say RECOVERED_REFUSAL"}],
         })
-        assert r_refusal.status_code == 200
-        assert r_refusal.json()["content"][0]["text"] == "RECOVERED_REFUSAL"
+        assert r_refusal.status_code == 502
+        assert r_refusal.json()["error"]["message"] == "由于程序代码的局限，我没法办到。"
+        assert len(calls) == 3
 
     assert "c_timeout_orphan" in deleted
     assert "c_refusal_orphan" in deleted
@@ -769,8 +1063,8 @@ def test_early_frame_observer_and_one_shot_cleanup(monkeypatch, tmp_path):
 
     assert "c_early_orphan_frame" in deleted
     assert "c_oneshot_1" in deleted
-    assert any(cid == "c_early_orphan_frame" and kw["source"] == "http_api:sticky" for cid, kw in scheduled)
-    assert any(cid == "c_oneshot_1" and kw["delete_after_seconds"] >= 60 and kw["source"] == "http_api:oneshot" for cid, kw in scheduled)
+    assert any(cid == "c_early_orphan_frame" and kw["retain_chat"] and kw["source"] == "http_api:active" for cid, kw in scheduled)
+    assert any(cid == "c_oneshot_1" and kw["retain_chat"] and kw["source"] == "http_api:active" for cid, kw in scheduled)
 
 
 def test_sticky_prune_expired_and_failed_delete_reschedules(monkeypatch):
@@ -923,7 +1217,7 @@ def test_is_retryable_canned_refusal_matches_common_short_cn_en_refusals():
     assert http_api._is_retryable_canned_refusal("OK-1") is False
 
 
-def test_canned_refusal_after_thinking_still_retries_fresh(monkeypatch, tmp_path):
+def test_canned_refusal_after_thinking_returns_original_error_without_retry(monkeypatch, tmp_path):
     attempts: list[int] = []
 
     class FakeChat:
@@ -966,9 +1260,10 @@ def test_canned_refusal_after_thinking_still_retries_fresh(monkeypatch, tmp_path
             "messages": [{"role": "user", "content": "Hello"}],
         })
         assert resp.status_code == 200
-        assert len(attempts) == 2
-        assert "REAL_ANSWER" in resp.text
-        assert "由于程序代码的局限" not in resp.text
+        assert len(attempts) == 1
+        assert "REAL_ANSWER" not in resp.text
+        events = [json.loads(line[6:]) for line in resp.text.splitlines() if line.startswith("data: ")]
+        assert next(event["error"]["message"] for event in events if event.get("type") == "error") == "由于程序代码的局限，我没法办到。"
 
 
 def test_cloud_api_prompt_cache_10m_ttl_and_usage_reporting(monkeypatch, tmp_path):
@@ -1150,69 +1445,833 @@ def test_recovery_timeout_is_retried_and_concurrent_retry_does_not_reset_shared_
         assert recover_calls == []
 
 
-def test_fit_inline_prompt_preserves_system_and_latest_turn():
-    messages = [
-        http_api._PreparedMessage(role="user", fingerprint=f"u{i}", text=f"turn-{i} " + ("x" * 2000))
-        for i in range(10)
-    ]
-    messages.append(http_api._PreparedMessage(role="user", fingerprint="latest", text="FINAL_QUESTION"))
-    fitted = http_api._fit_inline_prompt("SYSTEM_RULES", messages, max_bytes=6000)
-    assert len(fitted.encode("utf-8")) <= 6000
-    assert "SYSTEM_RULES" in fitted
-    assert "FINAL_QUESTION" in fitted
-    assert "earlier conversation turns omitted" in fitted
+def test_context_file_preserves_every_turn_and_system_without_truncation(monkeypatch):
+    import shutil
+
+    monkeypatch.setenv("GEMINI_API_CONTEXT_FILE_BYTES", "100000")
+    original = "SYSTEM_RULES\r\n" + "".join(f"turn-{i} " + ("x" * 2000) for i in range(10)) + "FINAL_QUESTION"
+    wrapper, path, directory = http_api._spill_large_prompt_to_file(original, "FINAL_QUESTION", max_inline_bytes=6000)
+    try:
+        assert path is not None
+        assert path.read_bytes() == original.encode("utf-8")
+        assert "FINAL_QUESTION" in wrapper
+        assert "omitted" not in wrapper and "truncated" not in wrapper
+    finally:
+        if directory is not None:
+            shutil.rmtree(directory)
 
 
-def test_neon_avoids_context_file_and_compacts_on_1095(monkeypatch, tmp_path):
-    """Neon/carbon never upload message.txt (which triggers 1095) and compact further on 1095 retry."""
+@pytest.mark.parametrize("model", ["neon", "carbon", "hydrogen"])
+def test_large_context_file_is_preserved_during_1095_retry(monkeypatch, tmp_path, model):
     from gemini_webapi.exceptions import APIError
 
-    seen_calls: list[dict] = []
+    seen_calls = []
 
-    class NeonClient:
-        client = object()
+    class Client:
         _running = True
 
         def start_chat(self, **kwargs):
             return SimpleNamespace(metadata=list(kwargs.get("metadata") or []))
 
         async def generate_content_stream(self, **kwargs):
-            seen_calls.append({"prompt_bytes": len(kwargs["prompt"].encode("utf-8")), "files": kwargs.get("files")})
+            files = kwargs.get("files") or []
+            assert len(files) == 1
+            path = Path(files[0])
+            seen_calls.append((kwargs["prompt"], path, path.read_bytes()))
             if len(seen_calls) == 1:
                 raise APIError("Unknown API error code: 1095")
-            kwargs["chat"].metadata = ["c_neon_ok", "r_1", "rc_1"]
-            yield SimpleNamespace(
-                thoughts_delta="", thoughts="", text_delta="NEON_INLINE_OK", text="NEON_INLINE_OK",
-                metadata=kwargs["chat"].metadata, images=[],
-            )
+            kwargs["chat"].metadata = ["c_full_context", "r_1", "rc_1"]
+            yield SimpleNamespace(text="FULL_CONTEXT_OK", thoughts="", metadata=kwargs["chat"].metadata, images=[])
 
-    fake_client = NeonClient()
+    client = Client()
     monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
     monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.setenv("GEMINI_API_CONTEXT_FILE_BYTES", "1000")
-    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
-    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: client)
     monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
-
-    huge_messages = [
-        {"role": "user" if i % 2 == 0 else "assistant", "content": f"msg-{i} " + ("A" * 25000)}
-        for i in range(10)
-    ]
-    huge_messages.append({"role": "user", "content": "Reply OK"})
-
+    messages = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"UNIQUE_TURN_{i} " + "A" * 25000} for i in range(10)]
+    messages.append({"role": "user", "content": "FINAL_QUESTION"})
     with TestClient(http_api.create_app()) as tc:
-        r = tc.post("/v1/messages", json={
-            "model": "gemini-4-neon",
-            "system": "Be concise.",
-            "messages": huge_messages,
+        response = tc.post("/v1/messages", json={"model": f"gemini-4-{model}", "system": "SYSTEM_RULES", "messages": messages})
+    assert response.status_code == 200
+    assert response.json()["content"][0]["text"] == "FULL_CONTEXT_OK"
+    assert len(seen_calls) == 2
+    assert seen_calls[0][2] == seen_calls[1][2]
+    for _, path, content in seen_calls:
+        assert b"SYSTEM_RULES" in content
+        assert all(message["content"].encode() in content for message in messages)
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("model", ["neon", "carbon", "hydrogen"])
+def test_large_context_uses_native_chat_with_full_text_attachment(monkeypatch, tmp_path, model):
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    client = SimpleNamespace(_running=True, build_label="boq_ready")
+    seen = []
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_CONTEXT_FILE_BYTES", "1000")
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: client)
+
+    async def native_chat(**kwargs):
+        assert kwargs["model"] == model
+        files = kwargs["files"]
+        assert len(files) == 1 and Path(files[0]).name == "message.txt"
+        seen.append(Path(files[0]).read_bytes())
+        assert len(kwargs["prompt"].encode()) < http_api._DEFAULT_PS_MAX_PROMPT_BYTES
+        yield ProcessSessionChunk(text="NATIVE_FULL_CONTEXT_OK", is_final=True)
+
+    monkeypatch.setattr(http_api, "_stream_process_session", native_chat)
+    original = "HEAD_MARKER\n" + "x" * 125000 + "MIDDLE_MARKER\n" + "y" * 125000 + "TAIL_MARKER"
+    with TestClient(http_api.create_app()) as tc:
+        response = tc.post("/v1/messages", json={"model": f"gemini-4-{model}", "system": "SYSTEM_RULES", "messages": [{"role": "user", "content": original}]})
+    assert response.status_code == 200
+    assert response.json()["content"][0]["text"] == "NATIVE_FULL_CONTEXT_OK"
+    assert len(seen) == 1
+    assert original.encode() in seen[0] and b"SYSTEM_RULES" in seen[0]
+
+
+def test_attachment_scope_failure_never_retries_via_legacy_transport(monkeypatch, tmp_path):
+    from gemini_web_core.services.process_session_transport import ProcessSessionAttachmentScopeChanged
+
+    legacy = AsyncMock()
+    client = SimpleNamespace(_running=True, build_label="boq_ready", generate_content_stream=legacy)
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_CONTEXT_FILE_BYTES", "100")
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: client)
+
+    async def native_chat(**kwargs):
+        assert kwargs["files"]
+        raise ProcessSessionAttachmentScopeChanged("Chat attachment account changed.")
+        yield
+
+    monkeypatch.setattr(http_api, "_stream_process_session", native_chat)
+    with TestClient(http_api.create_app()) as tc:
+        response = tc.post("/v1/messages", json={"model": "gemini-4-neon", "messages": [{"role": "user", "content": "context" * 1000}]})
+    assert response.status_code >= 400
+    legacy.assert_not_called()
+
+
+def test_uncertain_native_turn_is_retained_and_client_retry_cannot_redispatch(monkeypatch, tmp_path):
+    from gemini_web_core.services.cleanup_scope import observe_upstream_identity
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk, ProcessSessionUncertainError
+
+    legacy = AsyncMock()
+    deleted = AsyncMock(return_value=True)
+    scheduled = []
+    calls = []
+    client = SimpleNamespace(_running=True, build_label="boq_ready", generate_content_stream=legacy)
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "delete_remote_chat", deleted)
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda cid, **kwargs: scheduled.append((cid, kwargs)))
+
+    async def native_chat(**kwargs):
+        calls.append(kwargs)
+        observe_upstream_identity(ProcessSessionChunk(cid="c_owned_uncertain"))
+        raise ProcessSessionUncertainError("original response unavailable")
+        yield
+
+    monkeypatch.setattr(http_api, "_stream_process_session", native_chat)
+    payload = {"model": "gemini-4-neon", "messages": [{"role": "user", "content": "perform this once"}]}
+    with TestClient(http_api.create_app()) as tc:
+        first = tc.post("/v1/messages", json=payload)
+        retry = tc.post("/v1/messages", json=payload)
+    assert first.status_code >= 400 and retry.status_code >= 400
+    assert first.json()["error"]["type"] == retry.json()["error"]["type"] == "api_error"
+    assert first.headers["x-should-retry"] == retry.headers["x-should-retry"] == "false"
+    assert first.json()["error"]["message"] == retry.json()["error"]["message"] == "original response unavailable"
+    assert len(calls) == 1
+    legacy.assert_not_called()
+    deleted.assert_not_called()
+    assert any(cid == "c_owned_uncertain" and opts.get("retain_chat") for cid, opts in scheduled)
+
+
+@pytest.mark.parametrize("first_outcome", ["uncertain", "cancelled"])
+def test_identical_inflight_retry_rechecks_uncertain_outcome_and_releases_waiting_reservations(
+    monkeypatch, tmp_path, first_outcome,
+):
+    from contextlib import asynccontextmanager
+    from gemini_web_core.services.cleanup_scope import observe_upstream_identity
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk, ProcessSessionUncertainError
+
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "hydrogen")
+    legacy = AsyncMock()
+    deleted = AsyncMock(return_value=True)
+    scheduled = []
+    client = SimpleNamespace(_running=True, build_label="boq_ready", generate_content_stream=legacy)
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "delete_remote_chat", deleted)
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda cid, **kwargs: scheduled.append((cid, kwargs)))
+
+    async def run():
+        submitted = asyncio.Event()
+        finish = asyncio.Event()
+        retry_waiting = asyncio.Event()
+        cancel_waiting = asyncio.Event()
+        scope_calls = 0
+        dispatched = []
+        original_cancellation = []
+
+        class Store(http_api.StickyChatStore):
+            @asynccontextmanager
+            async def request_scope(self, **kwargs):
+                nonlocal scope_calls
+                scope_calls += 1
+                if scope_calls == 2:
+                    retry_waiting.set()
+                elif scope_calls == 3:
+                    cancel_waiting.set()
+                async with super().request_scope(**kwargs):
+                    yield
+
+        store = Store()
+        limiter = http_api._ConcurrencyLimiter(max_concurrent=2, max_queued=2, queue_timeout=2)
+
+        async def native(**kwargs):
+            dispatched.append(kwargs)
+            submitted.set()
+            if first_outcome == "uncertain":
+                observe_upstream_identity(ProcessSessionChunk(cid="c_owned_pending"))
+            try:
+                await finish.wait()
+            except asyncio.CancelledError as error:
+                # The transport preserves cancellation and marks only accepted turns.
+                error.process_session_uncertain = True
+                error.process_session_cid = "c_owned_pending"
+                original_cancellation.append(error)
+                raise
+            raise ProcessSessionUncertainError("The accepted original turn is unresolved")
+            yield
+
+        monkeypatch.setattr(http_api, "_stream_process_session", native)
+
+        async def prepare():
+            _, _, _, stream = await http_api._execute_gemini_stream(
+                store=store, limiter=limiter, endpoint="/v1/messages", model="hydrogen",
+                thinking_level="medium", effective_system="Preserve this request",
+                messages=[http_api._PreparedMessage(role="user", fingerprint="same-payload", text="Run once")],
+                allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+            )
+            return stream
+
+        async def consume(stream):
+            return [event async for event in stream]
+
+        tasks = []
+        try:
+            first = asyncio.create_task(consume(await prepare()))
+            tasks.append(first)
+            await asyncio.wait_for(submitted.wait(), timeout=2)
+            # Both retries pass the initial store lookup before the original fails.
+            retry = asyncio.create_task(consume(await prepare()))
+            tasks.append(retry)
+            await asyncio.wait_for(retry_waiting.wait(), timeout=2)
+            cancelled_waiter = asyncio.create_task(consume(await prepare()))
+            tasks.append(cancelled_waiter)
+            await asyncio.wait_for(cancel_waiting.wait(), timeout=2)
+            assert limiter.snapshot()["queued"] == 2
+            assert len(store._request_locks) == 1
+            assert next(iter(store._request_locks.values()))[1] == 3
+            cancelled_waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled_waiter
+            assert limiter.snapshot()["queued"] == 1
+            assert next(iter(store._request_locks.values()))[1] == 2
+            assert len(dispatched) == 1
+            if first_outcome == "cancelled":
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError) as caught:
+                    await first
+                assert original_cancellation == [caught.value]
+            else:
+                finish.set()
+                with pytest.raises(ProcessSessionUncertainError):
+                    await first
+            with pytest.raises(ProcessSessionUncertainError):
+                await asyncio.wait_for(retry, timeout=2)
+            with pytest.raises(ProcessSessionUncertainError):
+                await prepare()
+            assert len(dispatched) == 1
+            assert store._request_locks == {}
+            assert limiter.snapshot()["active"] == limiter.snapshot()["queued"] == 0
+            assert limiter.snapshot()["rejected"] == 0
+            assert any(cid == "c_owned_pending" and options.get("retain_chat") for cid, options in scheduled)
+            legacy.assert_not_called()
+            deleted.assert_not_called()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_default_queue_wait_is_uncapped_but_explicit_budget_is_preserved(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_QUEUE_TIMEOUT", raising=False)
+    assert http_api._queue_timeout() == 0
+    monkeypatch.setenv("GEMINI_API_QUEUE_TIMEOUT", "12.5")
+    assert http_api._queue_timeout() == 12.5
+
+
+def test_http_queued_and_active_cid_survives_ttl_lru_until_last_reference(monkeypatch, tmp_path):
+    from gemini_web_core.infrastructure.account_identity import current_account_key
+    from gemini_web_core.session_manager import session_cleanup_protected
+    from gemini_web_core.services.cleanup_scope import observe_upstream_identity
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    monkeypatch.setenv("GEMINI_PSID", "http-lease-owner")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    owner = current_account_key()
+    cid = "c_0123456789abcdef"
+    deleted = AsyncMock(return_value=True)
+    scheduled = []
+    client = SimpleNamespace(_running=True, build_label="boq_ready", client=object())
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: client)
+    monkeypatch.setattr(http_api, "delete_remote_chat", deleted)
+    monkeypatch.setattr(http_api, "_delete_task_metadata", AsyncMock())
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda target, **options: scheduled.append((target, options)))
+
+    async def run():
+        second_waiting = asyncio.Event()
+        submitted = asyncio.Event()
+        finish = asyncio.Event()
+        calls = []
+
+        class Store(http_api.StickyChatStore):
+            lock_calls = 0
+
+            def lock_for(self, chat_id):
+                self.lock_calls += 1
+                if self.lock_calls == 2:
+                    second_waiting.set()
+                return super().lock_for(chat_id)
+
+        store = Store(max_sessions=1, idle_ttl_seconds=1)
+        limiter = http_api._ConcurrencyLimiter(max_concurrent=2, max_queued=2)
+        await store.record(model="hydrogen", thinking_level="medium", system_hash=http_api._sha256_text(""),
+                           fingerprints=["u", "a"], metadata=[cid, "r_prev", "rc_prev", "ps:PREV"])
+        lock = store.lock_for(cid)
+        store.lock_calls = 0
+
+        async def native(**kwargs):
+            calls.append(kwargs)
+            observe_upstream_identity(ProcessSessionChunk(cid=cid))
+            submitted.set()
+            await finish.wait()
+            yield ProcessSessionChunk(text="FINISHED", cid=cid, continuation_token="NEXT", is_final=True)
+
+        monkeypatch.setattr(http_api, "_stream_process_session", native)
+
+        async def prepare(last):
+            return (await http_api._execute_gemini_stream(
+                store=store, limiter=limiter, endpoint="/v1/messages", model="hydrogen", thinking_level="medium",
+                effective_system="", messages=[
+                    http_api._PreparedMessage(role="user", fingerprint="u", text="First"),
+                    http_api._PreparedMessage(role="assistant", fingerprint="a", text="Previous"),
+                    http_api._PreparedMessage(role="user", fingerprint=last, text=last),
+                ], allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+            ))[-1]
+
+        async def consume(stream):
+            return [event async for event in stream]
+
+        tasks = []
+        try:
+            first_stream = await prepare("next")
+            assert session_cleanup_protected(cid, account_key=owner), "match must pin before initialization/queue waits"
+            first = asyncio.create_task(consume(first_stream))
+            tasks.append(first)
+            await asyncio.wait_for(submitted.wait(), timeout=2)
+            second = asyncio.create_task(consume(await prepare("other")))
+            tasks.append(second)
+            await asyncio.wait_for(second_waiting.wait(), timeout=2)
+            for entry in store._entries.values():
+                entry.updated_at -= 1000
+            await store.prune_expired()
+            await store.record(model="hydrogen", thinking_level="medium", system_hash="different",
+                               fingerprints=["new"], metadata=["c_fedcba9876543210"])
+            assert store.lock_for(cid) is lock
+            assert not any(call.args[0] == cid for call in deleted.await_args_list)
+            assert session_cleanup_protected(cid, account_key=owner)
+            second.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await second
+            assert session_cleanup_protected(cid, account_key=owner), "one queued cancellation must not unpin the active user"
+            assert [options for target, options in scheduled if target == cid][-1].get("retain_chat") is True
+            finish.set()
+            await asyncio.wait_for(first, timeout=2)
+            assert not session_cleanup_protected(cid, account_key=owner)
+            latest = [options for target, options in scheduled if target == cid][-1]
+            assert latest["retain_chat"] is False and latest["delete_after_seconds"] == 1
+            assert latest.get("_owner_account") == owner
+            assert len(calls) == 1
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_direct_http_cleanup_checks_protection_before_deleting_task_metadata(monkeypatch):
+    from gemini_web_core.infrastructure.account_identity import current_account_key
+    from gemini_web_core.session_manager import SessionState, session_cleanup_protected
+
+    monkeypatch.setenv("GEMINI_PSID", "http-guard-owner")
+    owner = current_account_key()
+    cid = "c_0123456789abcdef"
+    state = SessionState(session=None, account_key=owner, unverified_chat_ids={cid})
+    metadata = AsyncMock()
+    deleted = AsyncMock(return_value=True)
+    client = SimpleNamespace(_running=True, client=object())
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: client)
+    monkeypatch.setattr(http_api, "_delete_task_metadata", metadata)
+    monkeypatch.setattr(http_api, "delete_remote_chat", deleted)
+    monkeypatch.setattr(http_api, "default_cleanup_guard", session_cleanup_protected, raising=False)
+    asyncio.run(http_api._cleanup_chat_ids([cid]))
+    assert state.unverified_chat_ids == {cid}
+    metadata.assert_not_awaited()
+    deleted.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["error", "cancelled"])
+def test_matched_http_pin_is_released_when_client_preparation_fails(monkeypatch, tmp_path, failure):
+    from gemini_web_core.infrastructure.account_identity import current_account_key
+    from gemini_web_core.session_manager import session_cleanup_protected
+
+    monkeypatch.setenv("GEMINI_PSID", "prepare-owner")
+    scheduled = []
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda cid, **options: scheduled.append((cid, options)))
+
+    async def run():
+        store = http_api.StickyChatStore()
+        limiter = http_api._ConcurrencyLimiter()
+        cid = "c_0123456789abcdef"
+        owner = current_account_key()
+        await store.record(model="hydrogen", thinking_level="medium", system_hash=http_api._sha256_text(""),
+                           fingerprints=["u", "a"], metadata=[cid, "r_old", "rc_old", "ps:OLD"])
+
+        async def initialize():
+            assert session_cleanup_protected(cid, account_key=owner)
+            if failure == "cancelled":
+                raise asyncio.CancelledError
+            raise RuntimeError("client preparation failed")
+
+        monkeypatch.setattr(http_api, "initialize_client", initialize)
+        with pytest.raises(asyncio.CancelledError if failure == "cancelled" else RuntimeError):
+            await http_api._execute_gemini_stream(
+                store=store, limiter=limiter, endpoint="/v1/messages", model="hydrogen", thinking_level="medium",
+                effective_system="", messages=[http_api._PreparedMessage(role="user", fingerprint=fp, text=fp)
+                                               for fp in ["u", "a", "next"]],
+                allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+            )
+        assert not session_cleanup_protected(cid, account_key=owner)
+        assert store._cid_pins == {}
+        assert limiter.snapshot()["queued"] == 0
+        assert scheduled[-1][1]["retain_chat"] is False
+        assert scheduled[-1][1]["_owner_account"] == owner
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["complete", "failure", "uncertain", "cancelled_owner_change"])
+def test_first_observed_http_cid_uses_owner_bound_guard_and_terminal_release(monkeypatch, tmp_path, outcome):
+    from gemini_web_core.infrastructure.account_identity import current_account_key
+    from gemini_web_core.session_manager import session_cleanup_protected
+    from gemini_web_core.services.cleanup_scope import observe_upstream_identity
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk, ProcessSessionUncertainError
+
+    monkeypatch.setenv("GEMINI_PSID", "original-http-owner")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    owner = current_account_key()
+    cid = "c_0123456789abcdef"
+    scheduled = []
+    client = SimpleNamespace(_running=True, build_label="boq_ready", client=object())
+    metadata = AsyncMock()
+    deleted = AsyncMock(return_value=True)
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: client)
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda target, **options: scheduled.append((target, options)))
+    monkeypatch.setattr(http_api, "_delete_task_metadata", metadata)
+    monkeypatch.setattr(http_api, "delete_remote_chat", deleted)
+
+    async def run():
+        store = http_api.StickyChatStore()
+        limiter = http_api._ConcurrencyLimiter()
+
+        async def native(**kwargs):
+            observe_upstream_identity(ProcessSessionChunk(cid=cid))
+            assert session_cleanup_protected(cid, account_key=owner)
+            latest = scheduled[-1][1]
+            assert latest["retain_chat"] is True and latest["_owner_account"] == owner
+            if outcome == "uncertain":
+                raise ProcessSessionUncertainError("original outcome unknown")
+            if outcome == "cancelled_owner_change":
+                monkeypatch.setenv("GEMINI_PSID", "another-http-owner")
+                error = asyncio.CancelledError()
+                error.process_session_uncertain = True
+                error.process_session_cid = cid
+                raise error
+            if outcome == "failure":
+                raise http_api.ProcessSessionAttachmentError("original fatal upstream failure")
+            yield ProcessSessionChunk(text="COMPLETE", cid=cid, continuation_token="DONE", is_final=True)
+
+        monkeypatch.setattr(http_api, "_stream_process_session", native)
+        _, _, _, stream = await http_api._execute_gemini_stream(
+            store=store, limiter=limiter, endpoint="/v1/messages", model="hydrogen", thinking_level="medium",
+            effective_system="", messages=[http_api._PreparedMessage(role="user", fingerprint="fresh", text="Run")],
+            allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+        )
+        if outcome == "complete":
+            assert ("text", "COMPLETE") in [event async for event in stream]
+        else:
+            error_type = asyncio.CancelledError if outcome == "cancelled_owner_change" else RuntimeError
+            with pytest.raises(error_type):
+                _ = [event async for event in stream]
+        if outcome in {"uncertain", "cancelled_owner_change"}:
+            assert session_cleanup_protected(cid, account_key=owner)
+            assert store._cid_pins[(owner, cid)][1] == 0
+            assert [options for target, options in scheduled if target == cid][-1]["retain_chat"] is True
+            metadata.assert_not_awaited()
+            deleted.assert_not_awaited()
+        else:
+            assert not session_cleanup_protected(cid, account_key=owner)
+            assert store._cid_pins == {}
+            if outcome == "failure":
+                metadata.assert_awaited_once()
+                deleted.assert_awaited_once_with(cid)
+        assert all(options.get("_owner_account") == owner for target, options in scheduled if target == cid)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("terminal", ["uncertain", "retired"])
+def test_already_queued_continuation_rechecks_the_original_uncertain_turn(monkeypatch, tmp_path, terminal):
+    from gemini_web_core.services.cleanup_scope import observe_upstream_identity
+    from gemini_web_core.services.process_session_transport import ProcessSessionAttachmentError, ProcessSessionChunk, ProcessSessionUncertainError
+
+    monkeypatch.setenv("GEMINI_PSID", "queued-uncertain-owner")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+    monkeypatch.setattr(http_api, "_delete_task_metadata", AsyncMock())
+    client = SimpleNamespace(_running=True, build_label="boq_ready")
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: client)
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *_args, **_kwargs: None)
+    cid = "c_0123456789abcdef"
+
+    async def run():
+        entered = asyncio.Event()
+        queued = asyncio.Event()
+        release = asyncio.Event()
+        dispatched = []
+
+        class Store(http_api.StickyChatStore):
+            lock_calls = 0
+
+            def lock_for(self, chat_id):
+                self.lock_calls += 1
+                if self.lock_calls == 2:
+                    queued.set()
+                return super().lock_for(chat_id)
+
+        store = Store()
+        limiter = http_api._ConcurrencyLimiter()
+        await store.record(model="hydrogen", thinking_level="medium", system_hash=http_api._sha256_text(""),
+                           fingerprints=["u", "a"], metadata=[cid, "r_prev", "rc_prev", "ps:PREV"])
+
+        async def native(**kwargs):
+            dispatched.append(kwargs)
+            if len(dispatched) == 1:
+                observe_upstream_identity(ProcessSessionChunk(cid=cid))
+                entered.set()
+                await release.wait()
+                if terminal == "retired":
+                    await store.evict_chat(cid)
+                    raise ProcessSessionAttachmentError("The original turn was definitively rejected")
+                raise ProcessSessionUncertainError("The first accepted turn is unresolved")
+            yield ProcessSessionChunk(text="MUST_NOT_DISPATCH", cid=cid, continuation_token="NEXT", is_final=True)
+
+        monkeypatch.setattr(http_api, "_stream_process_session", native)
+
+        async def prepare(last):
+            return (await http_api._execute_gemini_stream(
+                store=store, limiter=limiter, endpoint="/v1/messages", model="hydrogen", thinking_level="medium",
+                effective_system="", messages=[
+                    http_api._PreparedMessage(role="user", fingerprint="u", text="First"),
+                    http_api._PreparedMessage(role="assistant", fingerprint="a", text="Previous"),
+                    http_api._PreparedMessage(role="user", fingerprint=last, text=last),
+                ], allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+            ))[-1]
+
+        async def consume(stream):
+            return [event async for event in stream]
+
+        tasks = []
+        try:
+            tasks.append(asyncio.create_task(consume(await prepare("A"))))
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            tasks.append(asyncio.create_task(consume(await prepare("B"))))
+            await asyncio.wait_for(queued.wait(), timeout=2)
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2)
+            assert isinstance(results[0], ProcessSessionUncertainError if terminal == "uncertain" else ProcessSessionAttachmentError)
+            assert isinstance(results[1], ProcessSessionUncertainError)
+            assert len(dispatched) == 1
+            assert limiter.snapshot()["active"] == limiter.snapshot()["queued"] == 0
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_delayed_cleanup_removes_all_cached_checkpoints_for_the_retired_chat(monkeypatch):
+    monkeypatch.setenv("GEMINI_PSID", "retired-cache-owner")
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *_args, **_kwargs: None)
+    cleanup = AsyncMock()
+    monkeypatch.setattr(http_api, "_cleanup_chat_ids", cleanup)
+    cid = "c_0123456789abcdef"
+
+    async def run():
+        store = http_api.StickyChatStore()
+        await store.record(model="hydrogen", thinking_level="medium", system_hash="s", fingerprints=["u"], metadata=[cid])
+        lease = store.cleanup_lease()
+        lease.pin(cid)
+        await store.evict_chat(cid)
+        await store.record(model="hydrogen", thinking_level="medium", system_hash="s", fingerprints=["u", "a"], metadata=[cid])
+        await lease.release()
+        assert any(cid in call.args[0] for call in cleanup.await_args_list)
+        assert all(entry.chat_id != cid for entry in store._entries.values())
+        assert cid not in store._cid_counts
+        assert cid not in store._cid_locks
+
+    asyncio.run(run())
+
+
+def test_uncertain_cid_cannot_be_reused_by_a_different_continuation_payload(monkeypatch):
+    from gemini_web_core.services.process_session_transport import ProcessSessionUncertainError
+
+    monkeypatch.setenv("GEMINI_PSID", "uncertain-cid-owner")
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *_args, **_kwargs: None)
+
+    async def run():
+        store = http_api.StickyChatStore()
+        cid = "c_0123456789abcdef"
+        await store.record(model="carbon", thinking_level="high", system_hash="sys",
+                           fingerprints=["u", "a"], metadata=[cid, "r", "rc", "ps:TOKEN"])
+        lease = store.cleanup_lease()
+        lease.retain(cid)
+        await lease.release()
+        with pytest.raises(ProcessSessionUncertainError):
+            await store.match_prefix(model="carbon", thinking_level="high", system_hash="sys",
+                                     fingerprints=["u", "a", "different-followup"])
+
+    asyncio.run(run())
+
+
+def test_uncertain_continuation_retains_matched_cid_before_any_new_identity(monkeypatch, tmp_path):
+    from gemini_web_core.infrastructure.account_identity import current_account_key
+    from gemini_web_core.session_manager import session_cleanup_protected
+    from gemini_web_core.services.process_session_transport import ProcessSessionUncertainError
+
+    monkeypatch.setenv("GEMINI_PSID", "unobserved-continuation-owner")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    scheduled = []
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda cid, **options: scheduled.append((cid, options)))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=SimpleNamespace(_running=True, build_label="boq_ready")))
+
+    async def native(**_kwargs):
+        raise ProcessSessionUncertainError("prompt response unavailable before CID frame")
+        yield
+
+    monkeypatch.setattr(http_api, "_stream_process_session", native)
+
+    async def run():
+        store = http_api.StickyChatStore()
+        cid = "c_0123456789abcdef"
+        await store.record(model="hydrogen", thinking_level="medium", system_hash=http_api._sha256_text(""),
+                           fingerprints=["u", "a"], metadata=[cid, "r", "rc", "ps:TOKEN"])
+        _, _, _, stream = await http_api._execute_gemini_stream(
+            store=store, limiter=http_api._ConcurrencyLimiter(), endpoint="/v1/messages", model="hydrogen",
+            thinking_level="medium", effective_system="",
+            messages=[http_api._PreparedMessage(role="user", fingerprint=fp, text=fp) for fp in ["u", "a", "next"]],
+            allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+        )
+        with pytest.raises(ProcessSessionUncertainError):
+            _ = [event async for event in stream]
+        assert session_cleanup_protected(cid, account_key=current_account_key())
+        assert scheduled[-1][1]["retain_chat"] is True
+        with pytest.raises(ProcessSessionUncertainError):
+            await store.match_prefix(model="hydrogen", thinking_level="medium", system_hash=http_api._sha256_text(""),
+                                     fingerprints=["u", "a", "different"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("receipt", ["failed", "pending", "already_completed", "raise"])
+def test_failed_canonical_retention_blocks_sticky_dispatch_and_keeps_local_guard(monkeypatch, tmp_path, receipt):
+    from gemini_web_core.domain import CleanupObservation, CleanupState
+    from gemini_web_core.infrastructure.account_identity import current_account_key
+    from gemini_web_core.session_manager import session_cleanup_protected
+    from gemini_web_core.services.process_session_transport import ProcessSessionUncertainError
+
+    monkeypatch.setenv("GEMINI_PSID", "failed-retention-owner")
+    cid = "c_0123456789abcdef"
+
+    def schedule(target, **options):
+        if not options["retain_chat"]:
+            return None
+        if receipt == "raise":
+            raise OSError("retention store unavailable")
+        return CleanupObservation(state=CleanupState(receipt), upstream_chat_id=target)
+
+    initialized = AsyncMock()
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", schedule)
+    monkeypatch.setattr(http_api, "initialize_client", initialized)
+
+    async def run():
+        store = http_api.StickyChatStore()
+        limiter = http_api._ConcurrencyLimiter()
+        await store.record(model="hydrogen", thinking_level="medium", system_hash=http_api._sha256_text(""),
+                           fingerprints=["u", "a"], metadata=[cid, "r", "rc", "ps:TOKEN"])
+        with pytest.raises(ProcessSessionUncertainError):
+            await http_api._execute_gemini_stream(
+                store=store, limiter=limiter, endpoint="/v1/messages", model="hydrogen", thinking_level="medium",
+                effective_system="", messages=[http_api._PreparedMessage(role="user", fingerprint=fp, text=fp)
+                                               for fp in ["u", "a", "next"]],
+                allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+            )
+        initialized.assert_not_awaited()
+        assert limiter.snapshot()["queued"] == 0
+        assert session_cleanup_protected(cid, account_key=current_account_key())
+
+    asyncio.run(run())
+
+
+def test_fresh_lazy_initialization_binds_cleanup_lease_to_the_initialized_owner(monkeypatch, tmp_path):
+    from gemini_web_core.infrastructure.account_identity import current_account_key
+    from gemini_web_core.session_manager import session_cleanup_protected
+    from gemini_web_core.services.cleanup_scope import observe_upstream_identity
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    monkeypatch.delenv("GEMINI_PSID", raising=False)
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    scheduled = []
+    client = SimpleNamespace(_running=True, build_label="boq_ready")
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda cid, **options: scheduled.append((cid, options)))
+
+    async def initialize():
+        monkeypatch.setenv("GEMINI_PSID", "lazy-initialized-owner")
+        return client
+
+    async def native(**_kwargs):
+        cid = "c_0123456789abcdef"
+        observe_upstream_identity(ProcessSessionChunk(cid=cid))
+        assert session_cleanup_protected(cid, account_key=current_account_key())
+        assert scheduled[-1][1]["_owner_account"] == current_account_key()
+        yield ProcessSessionChunk(text="DONE", cid=cid, continuation_token="NEXT", is_final=True)
+
+    monkeypatch.setattr(http_api, "initialize_client", initialize)
+    monkeypatch.setattr(http_api, "_stream_process_session", native)
+
+    async def run():
+        _, _, _, stream = await http_api._execute_gemini_stream(
+            store=http_api.StickyChatStore(), limiter=http_api._ConcurrencyLimiter(), endpoint="/v1/messages",
+            model="hydrogen", thinking_level="medium", effective_system="",
+            messages=[http_api._PreparedMessage(role="user", fingerprint="fresh", text="Run")],
+            allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+        )
+        assert ("text", "DONE") in [event async for event in stream]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("account_changed", [False, True])
+def test_terminal_cleanup_waits_for_last_pin_and_preserves_its_owner(monkeypatch, account_changed):
+    from gemini_web_core.infrastructure.account_identity import current_account_key
+    from gemini_web_core.session_manager import session_cleanup_protected
+
+    monkeypatch.setenv("GEMINI_PSID", "terminal-cleanup-owner")
+    owner = current_account_key()
+    cid = "c_0123456789abcdef"
+    scheduled = []
+    metadata = AsyncMock()
+    deleted = AsyncMock(return_value=True)
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda target, **options: scheduled.append((target, options)))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: SimpleNamespace(_running=True, client=object()))
+    monkeypatch.setattr(http_api, "_delete_task_metadata", metadata)
+    monkeypatch.setattr(http_api, "delete_remote_chat", deleted)
+
+    async def run():
+        store = http_api.StickyChatStore()
+        first, second = store.cleanup_lease(), store.cleanup_lease()
+        first.pin(cid)
+        second.pin(cid)
+        await first.release(cleanup=[cid])
+        assert session_cleanup_protected(cid, account_key=owner)
+        metadata.assert_not_awaited()
+        if account_changed:
+            monkeypatch.setenv("GEMINI_PSID", "other-cleanup-owner")
+        await second.release()
+        assert not session_cleanup_protected(cid, account_key=owner)
+        assert store._pending_cid_cleanup == set()
+        assert scheduled[-1][1]["_owner_account"] == owner
+        assert scheduled[-1][1]["retain_chat"] is False and scheduled[-1][1]["delete_after_seconds"] == 0
+        if account_changed:
+            metadata.assert_not_awaited()
+            deleted.assert_not_awaited()
+        else:
+            metadata.assert_awaited_once()
+            deleted.assert_awaited_once_with(cid)
+        # A late observer cannot resurrect a finished lease.
+        first.pin("c_fedcba9876543210")
+        assert store._cid_pins == {}
+
+    asyncio.run(run())
+
+
+def test_canned_generation_failure_returns_the_original_upstream_text(monkeypatch, tmp_path):
+    original = "I encountered an error doing what you asked. Could you try again?"
+    assert http_api.is_generation_failure_reply(original)
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "0")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+
+    class Client:
+        _running = True
+
+        def start_chat(self, **_kwargs):
+            return SimpleNamespace(metadata=[])
+
+        async def generate_content_stream(self, **_kwargs):
+            yield SimpleNamespace(text=original, thoughts="", images=[])
+
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=Client()))
+    with TestClient(http_api.create_app()) as client:
+        response = client.post("/v1/messages", json={
+            "model": "gemini-4-carbon", "messages": [{"role": "user", "content": "Run"}],
         })
-        assert r.status_code == 200
-        assert r.json()["content"][0]["text"] == "NEON_INLINE_OK"
-        assert len(seen_calls) == 2
-        assert seen_calls[0]["files"] is None
-        assert seen_calls[1]["files"] is None
-        assert seen_calls[0]["prompt_bytes"] <= http_api._DEFAULT_INLINE_PROMPT_MAX_BYTES
-        assert seen_calls[1]["prompt_bytes"] <= http_api._RETRY_COMPACT_PROMPT_MAX_BYTES
+        streamed = client.post("/v1/messages", json={
+            "model": "gemini-4-carbon", "stream": True, "messages": [{"role": "user", "content": "Run again"}],
+        })
+    assert response.status_code == 502
+    assert response.json()["error"]["message"] == original
+    events = [json.loads(line[6:]) for line in streamed.text.splitlines() if line.startswith("data: ")]
+    assert next(event["error"]["message"] for event in events if event.get("type") == "error") == original
 
 
 def test_concurrency_limiter_assigns_distinct_isolated_slots():
@@ -1241,6 +2300,125 @@ def test_concurrency_limiter_assigns_distinct_isolated_slots():
         await limiter.close()
 
     asyncio.run(_run())
+
+
+def test_running_timeout_preserves_another_queued_request_and_original_error():
+    async def run():
+        limiter = http_api._ConcurrencyLimiter(max_concurrent=1, max_queued=1, queue_timeout=2)
+        waiting = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def waiter():
+            waiting.set()
+            async with limiter.slot(serialized=False):
+                entered.set()
+
+        other = None
+        failure = asyncio.TimeoutError("accepted upstream observation timed out")
+        try:
+            with pytest.raises(asyncio.TimeoutError) as caught:
+                async with limiter.slot(serialized=False):
+                    other = asyncio.create_task(waiter())
+                    await waiting.wait()
+                    assert limiter.snapshot()["queued"] == 1
+                    raise failure
+            assert caught.value is failure
+            assert limiter.snapshot()["queued"] == 1
+            assert limiter.snapshot()["rejected"] == 0
+            await asyncio.wait_for(other, timeout=2)
+            assert entered.is_set()
+            assert limiter.snapshot()["active"] == limiter.snapshot()["queued"] == 0
+        finally:
+            if other is not None and not other.done():
+                other.cancel()
+                await asyncio.gather(other, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("sg_cooling", [False, True])
+def test_hydrogen_stays_native_when_cooldown_changes_while_queued(monkeypatch, tmp_path, sg_cooling):
+    from contextlib import asynccontextmanager
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "hydrogen")
+    monkeypatch.delenv("GEMINI_API_UPSTREAM_TIMEOUT", raising=False)
+
+    async def run():
+        first_lane = asyncio.Event()
+        requested_lanes = []
+        calls = []
+
+        class Limiter(http_api._ConcurrencyLimiter):
+            @asynccontextmanager
+            async def slot(self, **kwargs):
+                if kwargs.get("model") == "hydrogen":
+                    requested_lanes.append(kwargs)
+                    first_lane.set()
+                async with super().slot(**kwargs) as slot_id:
+                    yield slot_id
+
+        limiter = Limiter(max_concurrent=2, max_queued=1, queue_timeout=2)
+
+        class Client:
+            _running = True
+            build_label = "boq_ready"
+
+            def start_chat(self, **_kwargs):
+                return SimpleNamespace(metadata=[])
+
+            async def generate_content_stream(self, **kwargs):
+                assert limiter._heavy_model_sem.locked()
+                calls.append(kwargs)
+                yield SimpleNamespace(text="SERIALIZED_SG", thoughts="", images=[])
+
+        client = Client()
+        monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+        native_calls = []
+
+        async def native(**kwargs):
+            native_calls.append(kwargs)
+            yield ProcessSessionChunk(text="NATIVE_CHAT", is_final=True)
+
+        monkeypatch.setattr(http_api, "_stream_process_session", native)
+
+        async def consume():
+            _, _, _, stream = await http_api._execute_gemini_stream(
+                store=http_api.StickyChatStore(), limiter=limiter, endpoint="/v1/messages",
+                model="hydrogen", thinking_level="medium", effective_system="",
+                messages=[http_api._PreparedMessage(role="user", fingerprint="u", text="Hello")],
+                allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+            )
+            return [event async for event in stream]
+
+        worker = None
+        try:
+            # Occupy both slots. The first occupant also holds the SG semaphore.
+            async with limiter.slot(serialized=True, check_sg_cooldown=False):
+                async with limiter.slot(serialized=False):
+                    worker = asyncio.create_task(consume())
+                    await asyncio.wait_for(first_lane.wait(), timeout=2)
+                    limiter.note_process_session_failure("hydrogen", threshold=1, cooldown_seconds=60)
+                    if sg_cooling:
+                        limiter.note_stream_generate_1095(cooldown_seconds=60)
+                # Native fileless Chat still completes while the SDK lane is held.
+                events = await asyncio.wait_for(worker, timeout=2)
+                assert ("text", "NATIVE_CHAT") in events
+            assert calls == [] and len(native_calls) == 1
+            assert native_calls[0]["model"] == "hydrogen" and native_calls[0]["timeout"] == 0.0
+            assert len(requested_lanes) == 1
+            assert requested_lanes[0]["reserved"] is True
+            assert requested_lanes[0]["serialized"] is False
+            assert requested_lanes[0]["check_sg_cooldown"] is False
+            assert limiter.snapshot()["active"] == limiter.snapshot()["queued"] == 0
+            assert limiter.snapshot()["rejected"] == 0
+        finally:
+            if worker is not None and not worker.done():
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_concurrency_limiter_serializes_neon_while_allowing_parallel_hydrogen():
@@ -1289,6 +2467,72 @@ def test_concurrency_limiter_serializes_neon_while_allowing_parallel_hydrogen():
         await limiter.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("has_attachment", [False, True])
+def test_hydrogen_upload_waits_for_shared_sdk_generation(monkeypatch, tmp_path, has_attachment):
+    from contextlib import asynccontextmanager
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+
+    async def run():
+        lane_requested = asyncio.Event()
+        upload_entered = asyncio.Event()
+        client = SimpleNamespace(_running=True, build_label="boq_ready")
+
+        class Limiter(http_api._ConcurrencyLimiter):
+            @asynccontextmanager
+            async def slot(self, **kwargs):
+                if kwargs.get("model") == "hydrogen":
+                    lane_requested.set()
+                async with super().slot(**kwargs) as slot_id:
+                    yield slot_id
+
+        limiter = Limiter(max_concurrent=2, max_queued=2)
+
+        async def initialize():
+            client._running = True
+            return client
+
+        async def native(**kwargs):
+            assert client._running, "another SDK generation must not close an active upload"
+            assert bool(kwargs["files"]) is has_attachment
+            upload_entered.set()
+            yield ProcessSessionChunk(text="UPLOAD_SAFE", is_final=True)
+
+        monkeypatch.setattr(http_api, "initialize_client", initialize)
+        monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[str(tmp_path / "message.txt")] if has_attachment else []))
+        monkeypatch.setattr(http_api, "_stream_process_session", native)
+
+        async def consume():
+            _, _, _, stream = await http_api._execute_gemini_stream(
+                store=http_api.StickyChatStore(), limiter=limiter, endpoint="/v1/messages",
+                model="hydrogen", thinking_level="medium", effective_system="",
+                messages=[http_api._PreparedMessage(role="user", fingerprint="upload", text="Read the attachment")],
+                allowed_tools=set(), media_dir=tmp_path, base_url="http://testserver",
+            )
+            return [event async for event in stream]
+
+        worker = None
+        try:
+            async with limiter.slot(serialized=True, check_sg_cooldown=False):
+                worker = asyncio.create_task(consume())
+                await asyncio.wait_for(lane_requested.wait(), timeout=2)
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                assert upload_entered.is_set() is not has_attachment
+                # SDK error handling closes its shared session before releasing the lane.
+                client._running = False
+            events = await asyncio.wait_for(worker, timeout=2)
+            assert ("text", "UPLOAD_SAFE") in events
+            assert upload_entered.is_set()
+        finally:
+            if worker is not None and not worker.done():
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_code_1095_retries_once_and_preserves_sticky_on_first_hit(monkeypatch, tmp_path):
@@ -1392,6 +2636,7 @@ def test_code_1095_exhausted_returns_429_and_cleans_orphan_chat(monkeypatch, tmp
         assert r.status_code == 429
         assert r.headers.get("retry-after") == "20"
         assert r.json()["error"]["type"] == "rate_limit_error"
+        assert r.json()["error"]["message"] == "Failed to generate contents (stream). Unknown API error code: 1095."
         assert "c_orphan_1095" in deleted
 
         # Streaming SSE also emits proper rate_limit_error (not generic api_error)
@@ -1402,16 +2647,19 @@ def test_code_1095_exhausted_returns_429_and_cleans_orphan_chat(monkeypatch, tmp
         })
         assert r_sse.status_code == 200
         assert '"type": "rate_limit_error"' in r_sse.text
+        error_events = [json.loads(line[6:]) for line in r_sse.text.splitlines() if line.startswith("data: ")]
+        assert next(event["error"]["message"] for event in error_events if event.get("type") == "error") == r.json()["error"]["message"]
 
 
 def test_hydrogen_high_uses_process_session_and_serialized_lane_enforces_cooldown(monkeypatch):
     fake_client = SimpleNamespace(_running=True, build_label="boq_test")
     monkeypatch.delenv("GEMINI_API_PROCESS_SESSION_MODELS", raising=False)
     assert http_api._can_use_process_session(fake_client, "hydrogen", "high", [], None) is True
-    assert http_api._can_use_process_session(fake_client, "neon", "high", [], None) is False
-    assert http_api._can_use_process_session(fake_client, "carbon", "high", [], None) is False
+    assert http_api._can_use_process_session(fake_client, "neon", "high", [], None) is True
+    assert http_api._can_use_process_session(fake_client, "carbon", "high", [], None) is True
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "hydrogen,neon")
     assert http_api._can_use_process_session(fake_client, "neon", "high", [], None) is True
+    assert http_api._can_use_process_session(fake_client, "carbon", "high", [], None) is False
     monkeypatch.delenv("GEMINI_API_PROCESS_SESSION_MODELS", raising=False)
 
     async def _run():
@@ -1432,8 +2680,8 @@ def test_hydrogen_high_uses_process_session_and_serialized_lane_enforces_cooldow
 
 
 def test_carbon_timeout_and_per_request_temporary_override(monkeypatch, tmp_path):
-    """Carbon gets extended 90s/180s watchdog timeouts and X-Gemini-Temporary: 0 opts out per request."""
-    monkeypatch.delenv("GEMINI_API_UPSTREAM_TIMEOUT", raising=False)
+    """Explicit positive budgets retain model floors and per-request temporary overrides."""
+    monkeypatch.setenv("GEMINI_API_UPSTREAM_TIMEOUT", "45")
     assert http_api._upstream_timeout("medium", model="carbon") == 90.0
     assert http_api._upstream_timeout("high", model="carbon") == 180.0
     assert http_api._upstream_timeout("low", model="neon") == 60.0
