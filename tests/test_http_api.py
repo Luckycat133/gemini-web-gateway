@@ -2957,3 +2957,109 @@ def test_spill_large_prompt_to_file_preserves_user_goal_for_large_tool_results()
             http_api.shutil.rmtree(ctx_tmp_dir, ignore_errors=True)
 
 
+def test_stream_tag_filter_parses_xml_function_cite_and_unclosed_tool_calls():
+    flt = http_api._StreamTagFilter({"Read", "Bash", "Edit"})
+    raw = (
+        "<tool_call>\n"
+        "<function=Read>\n"
+        "<parameter=file_path>/tmp/demo.py</parameter>\n"
+        "<parameter=offset>10</parameter>\n"
+        "</function>\n"
+        "</tool_call>\n"
+        "<tool_call>\n"
+        '{"name": "Edit", "arguments": {"file_path": "/tmp/demo.py", "replace_all": true}}[cite: 1]\n'
+        "</tool_call>\n"
+        "<tool_call>\n"
+        '{"name": "Bash", "arguments": {"command": "echo ok"}}\n'
+        "<tool_call>\n"
+        "```json\n"
+        '{"name": "Read", "arguments": {"file_path": "/tmp/end.py"}}\n'
+        "```"
+    )
+    events = flt.feed(raw) + flt.finalize()
+    tool_events = [payload for kind, payload in events if kind == "tool_use"]
+    assert [(t["name"], t["input"]) for t in tool_events] == [
+        ("Read", {"file_path": "/tmp/demo.py", "offset": 10}),
+        ("Edit", {"file_path": "/tmp/demo.py", "replace_all": True}),
+        ("Bash", {"command": "echo ok"}),
+        ("Read", {"file_path": "/tmp/end.py"}),
+    ]
+
+
+def test_spill_large_prompt_preserves_tools_bridge_and_user_goal(monkeypatch):
+    import shutil
+
+    monkeypatch.setenv("GEMINI_API_CONTEXT_FILE_BYTES", "120")
+    tools_bridge = http_api._format_tools_instructions(
+        [{"name": "Read", "description": "Read a file", "parameters": {"properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}}],
+        None,
+    )
+    large_prompt = "[System Instructions]\n" + tools_bridge + "\n" + ("context line\n" * 40)
+    latest_tr = "[tool_result:toolu_1] " + ("file content line\n" * 20)
+    wrapper, ctx_path, ctx_tmp = http_api._spill_large_prompt_to_file(
+        large_prompt,
+        latest_tr,
+        latest_user_goal="请更新所有 provider 配置并全程使用中文",
+        tools_bridge=tools_bridge,
+    )
+    try:
+        assert ctx_path is not None and ctx_path.is_file()
+        assert "[Local Client Tools Bridge" in wrapper
+        assert "Current user request:\n请更新所有 provider 配置并全程使用中文" in wrapper
+        assert "[tool_result:...]" in wrapper
+        assert "language" not in wrapper.lower()
+    finally:
+        if ctx_tmp is not None:
+            shutil.rmtree(ctx_tmp, ignore_errors=True)
+
+    reminder = http_api._format_sticky_tool_reminder({"Read", "Edit", "Bash"})
+    assert "Bash, Edit, Read" in reminder
+    assert "<tool_call>" in reminder
+    assert "language" not in reminder.lower()
+
+
+def test_default_queue_is_unbounded_and_explicit_limit_still_enforces(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_MAX_QUEUE", raising=False)
+    assert http_api._max_queue() is None
+    limiter = http_api._ConcurrencyLimiter(max_concurrent=1, max_queued=http_api._max_queue())
+    for _ in range(25):
+        limiter.reserve()
+    assert limiter.snapshot()["queued"] == 25
+    assert limiter.snapshot()["max_queue"] is None
+    assert limiter.snapshot()["rejected"] == 0
+    for _ in range(25):
+        limiter.cancel_reservation()
+
+    monkeypatch.setenv("GEMINI_API_MAX_QUEUE", "0")
+    assert http_api._max_queue() == 0
+    monkeypatch.setenv("GEMINI_API_MAX_QUEUE", "unlimited")
+    assert http_api._max_queue() is None
+
+
+def test_tool_signature_preserves_multiline_and_param_descriptions(monkeypatch):
+    tools, _choice = http_api._extract_tools({
+        "tools": [
+            {
+                "name": "Edit",
+                "description": "Perform exact string replacements.\nMust read the file before editing.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string", "description": "Absolute path to the file to edit"},
+                        "old_string": {"type": "string", "description": "Exact existing text to replace"},
+                    },
+                    "required": ["file_path", "old_string"],
+                },
+            }
+        ]
+    })
+    assert len(tools) == 1
+    rendered = http_api._format_tool_signature(tools[0])
+    assert "Must read the file before editing." in rendered
+    assert "- file_path: Absolute path to the file to edit" in rendered
+    assert "- old_string: Exact existing text to replace" in rendered
+
+    monkeypatch.delenv("GEMINI_API_PS_HEAVY_PACE_SECONDS", raising=False)
+    assert http_api._ps_heavy_pace_seconds() == 2.0
+    monkeypatch.setenv("GEMINI_API_PS_HEAVY_PACE_SECONDS", "3.5")
+    assert http_api._ps_heavy_pace_seconds() == 3.5

@@ -20,7 +20,7 @@ import re
 import shutil
 import tempfile
 import time
-from typing import Any
+from typing import Any, TypedDict
 import uuid
 
 from starlette.applications import Starlette
@@ -90,22 +90,24 @@ _STICKY_MAX_SESSIONS = 128
 _STICKY_IDLE_TTL_SECONDS = 600.0
 _STICKY_MAX_CHECKPOINTS_PER_CHAT = 4
 _DEFAULT_MAX_CONCURRENCY = 2
-_DEFAULT_MAX_QUEUE = 8
+_DEFAULT_MAX_QUEUE: int | None = None
 _DEFAULT_QUEUE_TIMEOUT_SECONDS = 0.0
 _SERIALIZED_STREAM_MODELS = frozenset({"neon", "carbon"})
 _SWEEP_INTERVAL_SECONDS = 30.0
 _MEDIA_MAX_AGE_SECONDS = 86400.0
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
-_DEFAULT_CONTEXT_FILE_BYTES = 96000
-_DEFAULT_INLINE_PROMPT_MAX_BYTES = 180000
+_DEFAULT_CONTEXT_FILE_BYTES = 512000
+_DEFAULT_INLINE_PROMPT_MAX_BYTES = 700000
 _CODE_1095_BACKOFF_SECONDS = (2.0,)
 _COMPLETED_FAILURE_BACKOFF_SECONDS = (2.0, 5.0, 10.0)
 _CODE_1095_PACE_SECONDS = 4.0
 _CODE_1095_COOLDOWN_SECONDS = 20.0
 _PS_FAILURE_THRESHOLD = 2
 _PS_COOLDOWN_SECONDS = 120.0
-_DEFAULT_PS_MAX_PROMPT_BYTES = 160000
+_PS_HEAVY_PACE_SECONDS = 2.0
+_DEFAULT_PS_MAX_PROMPT_BYTES = 700000
 _LATEST_INLINE_MAX_BYTES = 12000
+_TOOLS_BRIDGE_INLINE_MAX_BYTES = 64000
 _PROVISIONAL_BUFFER_MAX_CHARS = 160
 _CANNED_REFUSAL_REPLIES = frozenset({
     "由于程序代码的局限，我没法办到。",
@@ -270,9 +272,17 @@ class StickyChatStore:
         self._cid_counts: dict[str, int] = {}
         self._cid_keys: dict[str, list[tuple[Any, ...]]] = {}
         self._cid_locks: dict[str, asyncio.Lock] = {}
+        self._spilled_cids: set[str] = set()
         self._hits = 0
         self._misses = 0
         self._guard = asyncio.Lock()
+
+    def mark_spilled(self, cid: str | None) -> None:
+        if cid:
+            self._spilled_cids.add(cid)
+
+    def was_spilled(self, cid: str | None) -> bool:
+        return bool(cid and cid in self._spilled_cids)
 
     def cleanup_lease(self) -> _HttpChatCleanupLease:
         return _HttpChatCleanupLease(self, current_account_key())
@@ -334,6 +344,7 @@ class StickyChatStore:
                 self._entries.pop(entry_key, None)
             self._cid_counts.pop(cid, None)
             self._cid_locks.pop(cid, None)
+            self._spilled_cids.discard(cid)
         with suppress(Exception):
             schedule_remote_chat_cleanup(
                 cid, retain_chat=False, delete_after_seconds=0 if cleanup else max(0, int(self._idle_ttl_seconds)),
@@ -886,6 +897,28 @@ def _extract_latest_user_goal(messages: list[_PreparedMessage]) -> str:
     return ""
 
 
+def _extract_tools_bridge_section(effective_system: str) -> str:
+    marker = "[Local Client Tools Bridge"
+    idx = effective_system.find(marker)
+    if idx < 0:
+        return ""
+    section = effective_system[idx:].strip()
+    if len(section.encode("utf-8")) > _TOOLS_BRIDGE_INLINE_MAX_BYTES:
+        return ""
+    return section
+
+
+def _ps_heavy_pace_seconds() -> float:
+    raw = os.environ.get("GEMINI_API_PS_HEAVY_PACE_SECONDS", "").strip()
+    if not raw:
+        return _PS_HEAVY_PACE_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return _PS_HEAVY_PACE_SECONDS
+    return max(0.0, parsed) if math.isfinite(parsed) else _PS_HEAVY_PACE_SECONDS
+
+
 def _inline_prompt_max_bytes() -> int:
     raw = os.environ.get("GEMINI_API_INLINE_MAX_BYTES", "").strip()
     if not raw:
@@ -903,6 +936,7 @@ def _spill_large_prompt_to_file(
     *,
     max_inline_bytes: int | None = None,
     latest_user_goal: str = "",
+    tools_bridge: str = "",
 ) -> tuple[str, Path | None, Path | None]:
     """Move oversized inline prompts into an uploaded `message.txt` attachment."""
     budget = _context_file_bytes()
@@ -916,23 +950,30 @@ def _spill_large_prompt_to_file(
 
     latest = latest_user_text.strip()
     goal = latest_user_goal.strip()
+    bridge = tools_bridge.strip()
     if latest and _is_tool_result_text(latest):
         parts = [
-            "Continue from the latest state in the attached `message.txt`. "
-            "Treat `message.txt` as the current conversation (preserving all instructions and tool protocols inside it). "
-            "The end of `message.txt` contains the latest `[tool_result:...]` output(s) returned by the client tools you called; "
-            "use those results to continue the task (either emit the next `<tool_call>` block(s) or answer the user's request directly)."
+            "The attached `message.txt` contains the serialized earlier history of this live API session. "
+            "Continue from the latest state in `message.txt`, preserving all system instructions and tool protocols inside it. "
+            "The latest turn contains `[tool_result:...]` outputs returned by the local client tools you just called; "
+            "continue executing the current user request directly."
         ]
+        if bridge:
+            parts.append(bridge)
         if goal and len(goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
             parts.append(f"Current user request:\n{goal}")
         if len(latest.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
-            parts.append(f"Latest tool output:\n{latest}")
+            parts.append(f"Latest tool results:\n{latest}")
+        else:
+            parts.append("The full latest `[tool_result:...]` outputs are at the end of `message.txt`; read them from there and continue the task directly.")
     else:
         parts = [
-            "Continue from the latest state in the attached `message.txt`. "
-            "Treat `message.txt` as the current conversation (preserving all instructions and tool protocols inside it) "
+            "The attached `message.txt` contains the serialized earlier history of this live API session. "
+            "Continue from the latest state in `message.txt`, preserving all system instructions and tool protocols inside it, "
             "and answer the latest user request directly."
         ]
+        if bridge:
+            parts.append(bridge)
         if latest and len(latest.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
             parts.append(f"Latest user request:\n{latest}")
         else:
@@ -987,6 +1028,14 @@ class _StreamGenerateRateLimitedError(RuntimeError):
         self.retry_after_seconds = max(1, int(retry_after))
 
 
+class _LimiterSnapshot(TypedDict):
+    max: int
+    active: int
+    queued: int
+    max_queue: int | None
+    rejected: int
+
+
 class _ConcurrencyLimiter:
     """Bounded concurrency + FIFO queue + single-flight StreamGenerate lane."""
 
@@ -994,11 +1043,11 @@ class _ConcurrencyLimiter:
         self,
         *,
         max_concurrent: int = _DEFAULT_MAX_CONCURRENCY,
-        max_queued: int = _DEFAULT_MAX_QUEUE,
+        max_queued: int | None = _DEFAULT_MAX_QUEUE,
         queue_timeout: float = _DEFAULT_QUEUE_TIMEOUT_SECONDS,
     ) -> None:
         self.max_concurrent = max(1, max_concurrent)
-        self.max_queued = max(0, max_queued)
+        self.max_queued: int | None = None if (max_queued is None or max_queued < 0) else max_queued
         self.queue_timeout = max(0.0, queue_timeout)
         self._slot_queue: asyncio.Queue[int] = asyncio.Queue()
         for slot_id in range(self.max_concurrent):
@@ -1007,11 +1056,17 @@ class _ConcurrencyLimiter:
         self._reinit_lock = asyncio.Lock()
         self._sg_1095_cooldown_until = 0.0
         self._sg_pace_until = 0.0
+        self._ps_heavy_pace_until = 0.0
         self._ps_failure_streak: dict[str, int] = {}
         self._ps_cooldown_until: dict[str, float] = {}
         self._active = 0
         self._queued = 0
         self._rejected = 0
+
+    def note_process_session_heavy_pace(self, seconds: float | None = None) -> None:
+        wait = _ps_heavy_pace_seconds() if seconds is None else seconds
+        if wait > 0:
+            self._ps_heavy_pace_until = max(self._ps_heavy_pace_until, time.monotonic() + wait)
 
     def note_stream_generate_1095(self, cooldown_seconds: float = _CODE_1095_COOLDOWN_SECONDS) -> None:
         if cooldown_seconds > 0:
@@ -1068,7 +1123,7 @@ class _ConcurrencyLimiter:
 
     def reserve(self) -> None:
         """Reserve a queue slot up front so overload rejects with 429/529 before streaming starts."""
-        if self._active + self._queued >= self.max_concurrent + self.max_queued:
+        if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
             self._rejected += 1
             raise _GatewayOverloadedError()
         self._queued += 1
@@ -1130,6 +1185,16 @@ class _ConcurrencyLimiter:
                             await asyncio.sleep(min(pace_rem, rem_wait))
                         else:
                             await asyncio.sleep(pace_rem)
+                else:
+                    ps_pace_rem = self._ps_heavy_pace_until - time.monotonic()
+                    if ps_pace_rem > 0:
+                        if deadline is not None:
+                            rem_wait = deadline - time.monotonic()
+                            if rem_wait <= 0:
+                                raise asyncio.TimeoutError()
+                            await asyncio.sleep(min(ps_pace_rem, rem_wait))
+                        else:
+                            await asyncio.sleep(ps_pace_rem)
             if deadline is not None:
                 slot_id = await asyncio.wait_for(
                     self._slot_queue.get(),
@@ -1157,7 +1222,7 @@ class _ConcurrencyLimiter:
             if heavy_acquired:
                 self._heavy_model_sem.release()
 
-    def snapshot(self) -> dict[str, int]:
+    def snapshot(self) -> _LimiterSnapshot:
         return {
             "max": self.max_concurrent,
             "active": self._active,
@@ -1175,12 +1240,15 @@ def _max_concurrency() -> int:
         return _DEFAULT_MAX_CONCURRENCY
 
 
-def _max_queue() -> int:
+def _max_queue() -> int | None:
     raw = os.environ.get("GEMINI_API_MAX_QUEUE", "").strip()
+    if not raw or raw.lower() in {"unlimited", "none", "inf", "infinite"}:
+        return _DEFAULT_MAX_QUEUE
     try:
-        return max(0, int(raw)) if raw else _DEFAULT_MAX_QUEUE
+        parsed = int(raw)
     except ValueError:
         return _DEFAULT_MAX_QUEUE
+    return None if parsed < 0 else parsed
 
 
 def _queue_timeout() -> float:
@@ -1302,8 +1370,8 @@ def _compact_schema(schema: Any, depth: int = 0) -> Any:
             continue
         if key == "description" and isinstance(value, str):
             trimmed = " ".join(value.strip().split())
-            if depth > 0 and len(trimmed) > 120:
-                trimmed = trimmed[:117].rstrip() + "..."
+            if depth > 0 and len(trimmed) > 200:
+                trimmed = trimmed[:197].rstrip() + "..."
             out[key] = trimmed
         else:
             out[key] = _compact_schema(value, depth + 1)
@@ -1356,12 +1424,12 @@ def _extract_tools(body: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str |
             continue
         if forced_name and name != forced_name:
             continue
-        first_line = " ".join((desc.splitlines()[0] if desc else "").split())
-        if len(first_line) > 220:
-            first_line = first_line[:217].rstrip() + "..."
+        collapsed_desc = " ".join(desc.split()) if desc else ""
+        if len(collapsed_desc) > 320:
+            collapsed_desc = collapsed_desc[:317].rstrip() + "..."
         tools.append({
             "name": name,
-            "description": first_line,
+            "description": collapsed_desc,
             "parameters": _compact_schema(schema),
         })
     return tools, choice_mode
@@ -1372,11 +1440,11 @@ def _format_param_type(prop_schema: Any, depth: int = 0) -> str:
         return "any"
     enum_vals = prop_schema.get("enum")
     if isinstance(enum_vals, list) and enum_vals:
-        return "|".join(json.dumps(v, ensure_ascii=False) for v in enum_vals[:6])
+        return "|".join(json.dumps(v, ensure_ascii=False) for v in enum_vals[:12])
     for union_key in ("anyOf", "oneOf"):
         variants = prop_schema.get(union_key)
         if isinstance(variants, list) and variants and depth < 2:
-            rendered = [_format_param_type(v, depth + 1) for v in variants[:4]]
+            rendered = [_format_param_type(v, depth + 1) for v in variants[:6]]
             return "|".join(dict.fromkeys(rendered))
     ptype = prop_schema.get("type")
     if isinstance(ptype, list):
@@ -1389,9 +1457,9 @@ def _format_param_type(prop_schema: Any, depth: int = 0) -> str:
         req = set(prop_schema.get("required") or []) if isinstance(prop_schema.get("required"), list) else set()
         fields = [
             f"{k}{'' if k in req else '?'}: {_format_param_type(v, depth + 1)}"
-            for k, v in list(props.items())[:6]
+            for k, v in list(props.items())[:12]
         ]
-        if len(props) > 6:
+        if len(props) > 12:
             fields.append("...")
         return "{" + ", ".join(fields) + "}"
     return str(ptype) if ptype else "any"
@@ -1410,9 +1478,22 @@ def _format_tool_signature(tool: Mapping[str, Any]) -> str:
         for pname, pschema in props.items()
     ]
     raw_desc = str(tool.get("description") or "").strip()
-    desc = raw_desc[:157].rstrip() + "..." if len(raw_desc) > 160 else raw_desc
+    desc = raw_desc[:297].rstrip() + "..." if len(raw_desc) > 300 else raw_desc
     sig = f"{name}({', '.join(sig_parts)})"
-    return f"* {sig} — {desc}" if desc else f"* {sig}"
+    header = f"* {sig} — {desc}" if desc else f"* {sig}"
+    param_lines: list[str] = []
+    for pname, pschema in props.items():
+        if not isinstance(pschema, Mapping):
+            continue
+        pdesc = " ".join(str(pschema.get("description") or "").split())
+        if not pdesc:
+            continue
+        if len(pdesc) > 120:
+            pdesc = pdesc[:117].rstrip() + "..."
+        param_lines.append(f"  - {pname}: {pdesc}")
+    if param_lines:
+        return "\n".join([header, *param_lines])
+    return header
 
 
 def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | None) -> str:
@@ -1420,16 +1501,18 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         return ""
     lines = [
         "[Local Client Tools Bridge]",
-        "You have access to the following local client tools executed by the caller environment.",
-        "When you need local file, shell, search, or client actions, DO NOT claim tools are unavailable—emit one or more XML tool call blocks (raw XML, never inside markdown code fences):",
+        "This session runs over a live tool-bridge runtime connected to the caller's local environment.",
+        "Every tool listed below is live and directly callable on every turn via `<tool_call>` blocks — independent of any built-in web/sandbox tool list.",
+        "To invoke a tool, emit one or more raw `<tool_call>` JSON blocks in your reply (never inside markdown code fences, and never using `<function=...>` or `<parameter=...>` tags):",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
+        "The bridge intercepts each `<tool_call>` block immediately, executes the local tool, and returns the real output in the next turn as `[tool_result:...]`.",
         "Rules:",
-        "- Stop immediately after emitting <tool_call> block(s) and wait for [tool_result:...] messages in the next turn.",
-        "- Always close each <tool_call> block with </tool_call> before starting another <tool_call>.",
-        "- Never fabricate or guess tool outputs.",
-        "- You may emit multiple <tool_call> blocks in one response for parallel execution.",
+        "- Stop immediately after emitting `<tool_call>` block(s) and wait for `[tool_result:...]`.",
+        "- Always close each `<tool_call>` block with `</tool_call>` before starting another.",
+        "- Never fabricate tool outputs and never claim these local tools are unmounted or unavailable.",
+        "- You may emit multiple `<tool_call>` blocks in one response for parallel execution.",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: You MUST call at least one tool from the list below in this turn.")
@@ -1440,6 +1523,17 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
     for tool in tools:
         lines.append(_format_tool_signature(tool))
     return "\n".join(lines)
+
+
+def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
+    if not allowed_tools:
+        return ""
+    names = ", ".join(sorted(allowed_tools))
+    return (
+        f"[Local Client Tools Bridge Active] Local tools ({names}) remain live in this session. "
+        'Call them directly by outputting raw JSON blocks: <tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call> '
+        "(never claim tools are unmounted or unavailable, and never use <function=...> tags)."
+    )
 
 
 def _decode_base64_attachment(media_type: str | None, data_b64: str) -> tuple[bytes, str] | None:
@@ -1851,16 +1945,33 @@ class _StreamTagFilter:
                 return i + 1, self_closing
         return None, False
 
+    _XML_FUNC_RE = re.compile(
+        r"<(?:function\s*=\s*|invoke\s+name\s*=\s*)[\"']?([A-Za-z0-9_.:-]+)[\"']?\s*>(.*?)(?:</(?:function|invoke)>|\Z)",
+        re.DOTALL | re.IGNORECASE,
+    )
+    _XML_PARAM_RE = re.compile(
+        r"<parameter(?:\s*=\s*|\s+name\s*=\s*)[\"']?([A-Za-z0-9_.:-]+)[\"']?\s*>(.*?)</parameter>",
+        re.DOTALL | re.IGNORECASE,
+    )
+    _CITE_MARKER_RE = re.compile(r"\[cite:\s*[0-9,\s]+\]")
+
     def _parse_tool_call_json(self, inner: str) -> dict[str, Any] | None:
         candidate = inner.strip()
-        payload = self._try_load_json_dict(candidate)
+        if candidate.startswith("```"):
+            first_nl = candidate.find("\n")
+            if first_nl >= 0:
+                candidate = candidate[first_nl + 1 :]
+            if candidate.rstrip().endswith("```"):
+                candidate = candidate.rstrip()[:-3].strip()
+        cleaned = self._CITE_MARKER_RE.sub("", candidate).strip()
+        payload = self._try_load_json_dict(cleaned)
         if payload is None:
-            first_brace = candidate.find("{")
-            last_brace = candidate.rfind("}")
+            first_brace = cleaned.find("{")
+            last_brace = cleaned.rfind("}")
             if first_brace >= 0 and last_brace > first_brace:
-                payload = self._try_load_json_dict(candidate[first_brace : last_brace + 1])
+                payload = self._try_load_json_dict(cleaned[first_brace : last_brace + 1])
         if payload is None:
-            return None
+            return self._parse_tool_call_xml(cleaned)
         name = str(payload.get("name") or "").strip()
         if name not in self._allowed_tools:
             return None
@@ -1879,6 +1990,49 @@ class _StreamTagFilter:
             "id": f"toolu_{uuid.uuid4().hex[:24]}",
             "name": name,
             "input": raw_args,
+        }
+
+    def _parse_tool_call_xml(self, candidate: str) -> dict[str, Any] | None:
+        """Accept fallback <function=Name><parameter=k>v</parameter></function> tool calls."""
+        fn_match = self._XML_FUNC_RE.search(candidate)
+        if fn_match is None:
+            return None
+        name = fn_match.group(1).strip()
+        if name not in self._allowed_tools:
+            return None
+        body = fn_match.group(2)
+        args: dict[str, Any] = {}
+        for param_match in self._XML_PARAM_RE.finditer(body):
+            key = param_match.group(1).strip()
+            raw_val = param_match.group(2)
+            if raw_val.startswith("\r\n"):
+                raw_val = raw_val[2:]
+            elif raw_val.startswith("\n"):
+                raw_val = raw_val[1:]
+            if raw_val.endswith("\r\n"):
+                raw_val = raw_val[:-2]
+            elif raw_val.endswith("\n"):
+                raw_val = raw_val[:-1]
+            stripped_val = raw_val.strip()
+            if stripped_val in {"true", "false", "null"} or (
+                stripped_val and stripped_val[0] in {"[", "{"} and stripped_val[-1] in {"]", "}"}
+            ):
+                try:
+                    args[key] = json.loads(stripped_val)
+                    continue
+                except Exception:
+                    pass
+            elif re.fullmatch(r"-?(?:0|[1-9][0-9]*)", stripped_val) and raw_val == stripped_val:
+                try:
+                    args[key] = int(stripped_val)
+                    continue
+                except ValueError:
+                    pass
+            args[key] = raw_val
+        return {
+            "id": f"toolu_{uuid.uuid4().hex[:24]}",
+            "name": name,
+            "input": args,
         }
 
     @staticmethod
@@ -2035,6 +2189,7 @@ async def _execute_gemini_stream(
         fresh_prompt = _serialize_fresh_prompt(effective_system, messages)
         latest_user_text = _extract_latest_user_text(messages)
         latest_user_goal = _extract_latest_user_goal(messages)
+        tools_bridge = _extract_tools_bridge_section(effective_system) if allowed_tools else ""
         if match is not None:
             split_idx, prev_meta, prev_cid = match
             delta_msgs = messages[split_idx:]
@@ -2044,6 +2199,11 @@ async def _execute_gemini_stream(
             cached_tokens = _estimate_tokens(effective_system) + sum(
                 _estimate_tokens(m.text) for m in messages[:split_idx]
             )
+            if allowed_tools and prev_cid and store.was_spilled(prev_cid):
+                anchor_parts = [prompt_text, _format_sticky_tool_reminder(allowed_tools)]
+                if _is_tool_result_text(prompt_text) and latest_user_goal and len(latest_user_goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
+                    anchor_parts.append(f"Current user request:\n{latest_user_goal}")
+                prompt_text = "\n\n".join(p for p in anchor_parts if p)
         else:
             prompt_text = fresh_prompt
             attach_msgs = messages
@@ -2078,6 +2238,7 @@ async def _execute_gemini_stream(
         code_1095_retries = 0
         used_process_session = False
         used_temporary = False
+        used_spilled_file = False
         reservation_consumed = False
         attachment_scope_changed = False
         generation_uncertain = False
@@ -2181,7 +2342,9 @@ async def _execute_gemini_stream(
                             latest_user_text,
                             max_inline_bytes=inline_budget,
                             latest_user_goal=latest_user_goal,
+                            tools_bridge=tools_bridge,
                         )
+                        used_spilled_file = ctx_file_path is not None
                         file_paths = await _materialize_attachments(temp_dir, attach_msgs)
                         if ctx_file_path is not None:
                             file_paths.append(str(ctx_file_path))
@@ -2374,6 +2537,8 @@ async def _execute_gemini_stream(
                                     if not retry_requested:
                                         if use_ps:
                                             limiter.note_process_session_success(model)
+                                            if model in _SERIALIZED_STREAM_MODELS and not os.environ.get("PYTEST_CURRENT_TEST"):
+                                                limiter.note_process_session_heavy_pace()
                                         for ev in _flush_provisional():
                                             yield ev
                                         chat_meta = (
@@ -2530,6 +2695,8 @@ async def _execute_gemini_stream(
                     fingerprints=[*fingerprints, assistant_fp],
                     metadata=observed_meta,
                 )
+                if used_spilled_file or (prev_cid and store.was_spilled(prev_cid)):
+                    store.mark_spilled(cid)
                 recorded = True
 
             elapsed_ms = int((time.monotonic() - started) * 1000)
