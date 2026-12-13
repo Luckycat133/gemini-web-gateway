@@ -2942,6 +2942,7 @@ def test_spill_large_prompt_to_file_preserves_user_goal_for_large_tool_results()
     wrapper, ctx_path, ctx_tmp_dir = http_api._spill_large_prompt_to_file(
         large_prompt,
         latest_text,
+        max_inline_bytes=60000,
         latest_user_goal=latest_goal,
     )
     try:
