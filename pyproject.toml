@@ -31,6 +31,9 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 include = ["gemini_web_gateway*"]
 
+[tool.setuptools.package-data]
+gemini_web_gateway = ["py.typed"]
+
 [tool.ruff]
 line-length = 120
 target-version = "py311"

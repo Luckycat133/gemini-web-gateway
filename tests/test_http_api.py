@@ -817,6 +817,12 @@ def test_native_http_chat_never_changes_transport_after_failure_or_cooldown(monk
         limiter.note_stream_generate_1095(cooldown_seconds=60)
     monkeypatch.setattr(http_api, "_ConcurrencyLimiter", lambda **_kwargs: limiter)
     monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
+    original_sleep = asyncio.sleep
+
+    async def skip_retry_wait(delay):
+        await original_sleep(0 if delay in {2.0, 5.0, 10.0} else delay)
+
+    monkeypatch.setattr(http_api.asyncio, "sleep", skip_retry_wait)
 
     async def native(**kwargs):
         calls.append(kwargs)
@@ -845,7 +851,8 @@ def test_native_http_chat_never_changes_transport_after_failure_or_cooldown(monk
                     assert response.headers["x-should-retry"] == "false"
                 else:
                     assert "x-should-retry" not in response.headers
-    assert len(calls) == 2 and all(call["model"] == model for call in calls)
+    assert len(calls) == (5 if outcome == "refusal" else 2)
+    assert all(call["model"] == model for call in calls)
     assert sdk_calls == []
 
 
@@ -2868,4 +2875,85 @@ def test_health_reports_approval_watcher_lifecycle(monkeypatch, status):
         assert health["mac_app_approver_version"] == approver_version
         assert observer.await_count == int(status in {"running", "finished"})
     assert app.state.approval_task is None
+
+
+def test_stream_tag_filter_recovers_unclosed_tool_call_before_next_tool_call():
+    """HAPI Turn 11: complete Bash <tool_call> missing </tool_call> before second <tool_call>."""
+    tag_filter = http_api._StreamTagFilter({"Bash", "WebSearch"})
+    raw = (
+        '<tool_call> {"name": "Bash", "arguments": {"command": "echo ok", "description": "Check models"}} '
+        '<tool_call> {"name": "WebSearch", "arguments": {"query": "site:docs.z.ai glm-5.4"}} </tool_call>'
+    )
+    events = tag_filter.feed(raw) + tag_filter.finalize()
+    tool_events = [payload for kind, payload in events if kind == "tool_use"]
+    text_events = [payload for kind, payload in events if kind == "text"]
+
+    assert [t["name"] for t in tool_events] == ["Bash", "WebSearch"]
+    assert tool_events[0]["input"] == {"command": "echo ok", "description": "Check models"}
+    assert tool_events[1]["input"] == {"query": "site:docs.z.ai glm-5.4"}
+    assert text_events == []
+
+
+def test_stream_tag_filter_recovers_valid_second_tool_call_after_truncated_first():
+    """HAPI Turns 1-10: truncated first <tool_call> spliced into valid second <tool_call>."""
+    tag_filter = http_api._StreamTagFilter({"Bash", "WebSearch"})
+    raw = (
+        '<tool_call> {"name": "Bash", "arguments": {"command": "python3 - <<\'PY\'\\n(\'aihubmix\', \''
+        '<tool_call> {"name": "WebSearch", "arguments": {"query": "site:docs.z.ai glm-5.4"}} </tool_call>'
+    )
+    events = tag_filter.feed(raw) + tag_filter.finalize()
+    tool_events = [payload for kind, payload in events if kind == "tool_use"]
+    text_events = [payload for kind, payload in events if kind == "text"]
+
+    assert [t["name"] for t in tool_events] == ["WebSearch"]
+    assert tool_events[0]["input"] == {"query": "site:docs.z.ai glm-5.4"}
+    assert any("aihubmix" in str(t) for t in text_events)
+
+
+def test_stream_tag_filter_recovers_unclosed_valid_tool_call_at_eof():
+    tag_filter = http_api._StreamTagFilter({"Bash"})
+    raw = '<tool_call> {"name": "Bash", "arguments": {"command": "ls -la"}}'
+    events = tag_filter.feed(raw) + tag_filter.finalize()
+    tool_events = [payload for kind, payload in events if kind == "tool_use"]
+
+    assert [t["name"] for t in tool_events] == ["Bash"]
+    assert tool_events[0]["input"] == {"command": "ls -la"}
+
+
+def test_spill_large_prompt_to_file_preserves_user_goal_for_large_tool_results():
+    """HAPI Symptom B: large [tool_result:...] spill must preserve the user goal instead of claiming it is at EOF."""
+    messages = [
+        http_api._parse_message({"role": "user", "content": "Update all crouter providers to latest"}),
+        http_api._parse_message({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"path": "providers/anthropic.sh"}}],
+        }),
+        http_api._parse_message({
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "#!/bin/bash\n" + ("x" * 20000)}],
+        }),
+    ]
+    latest_text = http_api._extract_latest_user_text(messages)
+    latest_goal = http_api._extract_latest_user_goal(messages)
+    assert latest_text.startswith("[tool_result:tu_1]")
+    assert latest_goal == "Update all crouter providers to latest"
+
+    large_prompt = http_api._serialize_fresh_prompt("sys", messages) + ("z" * 100000)
+    wrapper, ctx_path, ctx_tmp_dir = http_api._spill_large_prompt_to_file(
+        large_prompt,
+        latest_text,
+        latest_user_goal=latest_goal,
+    )
+    try:
+        assert ctx_path is not None and ctx_path.is_file()
+        assert ctx_path.read_text(encoding="utf-8") == large_prompt
+        assert "[tool_result:...]" in wrapper
+        assert "Current user request:\nUpdate all crouter providers to latest" in wrapper
+        assert "The latest user request is at the end of `message.txt`" not in wrapper
+        assert "omitted" not in wrapper.lower()
+        assert "truncated" not in wrapper.lower()
+    finally:
+        if ctx_tmp_dir is not None:
+            http_api.shutil.rmtree(ctx_tmp_dir, ignore_errors=True)
+
 

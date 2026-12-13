@@ -815,7 +815,7 @@ def test_process_session_health_cooldowns_and_refusal_preserve_native_chat(monke
         ps_attempts += 1
         assert kwargs.get("first_content_timeout") is None
         yield ps.ProcessSessionChunk(
-            text="I seem to be encountering an error. Can I try something else for you?",
+            text="I can't help with that.",
             cid="c_refused_ps",
             rid="r_ref",
             rcid="rc_ref",
@@ -858,6 +858,6 @@ def test_process_session_health_cooldowns_and_refusal_preserve_native_chat(monke
             "messages": [{"role": "user", "content": "Hello neon"}],
         })
         assert r.status_code == 502
-        assert r.json()["error"]["message"] == "I seem to be encountering an error. Can I try something else for you?"
+        assert r.json()["error"]["message"] == "I can't help with that."
         assert ps_attempts == 1
         assert sg_attempts == 0

@@ -53,7 +53,7 @@ from gemini_web_core.client_wrapper import (
     recover_client_connection,
     schedule_remote_chat_cleanup,
 )
-from gemini_web_core.constants import is_generation_failure_reply, is_research_refusal_reply
+from gemini_web_core.constants import GEMINI_GENERIC_FAILURE_REPLY, is_generation_failure_reply, is_research_refusal_reply
 from gemini_web_core.domain.results import DomainErrorCode, classify_exception
 from gemini_web_core.domain import CleanupObservation, CleanupState
 from gemini_web_core.infrastructure.account_identity import current_account_key
@@ -99,6 +99,7 @@ _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
 _DEFAULT_CONTEXT_FILE_BYTES = 96000
 _DEFAULT_INLINE_PROMPT_MAX_BYTES = 180000
 _CODE_1095_BACKOFF_SECONDS = (2.0,)
+_COMPLETED_FAILURE_BACKOFF_SECONDS = (2.0, 5.0, 10.0)
 _CODE_1095_PACE_SECONDS = 4.0
 _CODE_1095_COOLDOWN_SECONDS = 20.0
 _PS_FAILURE_THRESHOLD = 2
@@ -203,6 +204,7 @@ class _PreparedMessage:
     fingerprint: str
     text: str
     attachments: tuple[tuple[bytes, str], ...] = ()
+    user_text: str | None = None
 
 
 @dataclass
@@ -850,11 +852,38 @@ def _is_retryable_canned_refusal(text: str) -> bool:
     )
 
 
+def _is_transient_generation_failure(text: str) -> bool:
+    return " ".join(text.split()).rstrip(".?") in {
+        GEMINI_GENERIC_FAILURE_REPLY.rstrip("?"),
+        "I encountered an error doing what you asked. Could you try again",
+        "I seem to be encountering an error. Can I try something else for you",
+        "Sorry, something went wrong. Please try your request again",
+    }
+
+
 def _extract_latest_user_text(messages: list[_PreparedMessage]) -> str:
     for item in reversed(messages):
         if item.role == "user" and item.text:
             return item.text
     return messages[-1].text if messages else ""
+
+
+def _is_tool_result_text(text: str) -> bool:
+    return text.lstrip().startswith("[tool_result:")
+
+
+def _extract_latest_user_goal(messages: list[_PreparedMessage]) -> str:
+    """Return the latest user-authored request text, skipping pure [tool_result:...] turns."""
+    for item in reversed(messages):
+        if item.role != "user":
+            continue
+        if item.user_text is not None:
+            if item.user_text.strip():
+                return item.user_text.strip()
+            continue
+        if item.text and not _is_tool_result_text(item.text):
+            return item.text.strip()
+    return ""
 
 
 def _inline_prompt_max_bytes() -> int:
@@ -873,6 +902,7 @@ def _spill_large_prompt_to_file(
     latest_user_text: str,
     *,
     max_inline_bytes: int | None = None,
+    latest_user_goal: str = "",
 ) -> tuple[str, Path | None, Path | None]:
     """Move oversized inline prompts into an uploaded `message.txt` attachment."""
     budget = _context_file_bytes()
@@ -885,15 +915,28 @@ def _spill_large_prompt_to_file(
     ctx_file.write_text(prompt, encoding="utf-8")
 
     latest = latest_user_text.strip()
-    parts = [
-        "Continue from the latest state in the attached `message.txt`. "
-        "Treat `message.txt` as the current conversation (preserving all instructions and tool protocols inside it) "
-        "and answer the latest user request directly."
-    ]
-    if latest and len(latest.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
-        parts.append(f"Latest user request:\n{latest}")
+    goal = latest_user_goal.strip()
+    if latest and _is_tool_result_text(latest):
+        parts = [
+            "Continue from the latest state in the attached `message.txt`. "
+            "Treat `message.txt` as the current conversation (preserving all instructions and tool protocols inside it). "
+            "The end of `message.txt` contains the latest `[tool_result:...]` output(s) returned by the client tools you called; "
+            "use those results to continue the task (either emit the next `<tool_call>` block(s) or answer the user's request directly)."
+        ]
+        if goal and len(goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
+            parts.append(f"Current user request:\n{goal}")
+        if len(latest.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
+            parts.append(f"Latest tool output:\n{latest}")
     else:
-        parts.append("The latest user request is at the end of `message.txt`; read it from there and answer it directly.")
+        parts = [
+            "Continue from the latest state in the attached `message.txt`. "
+            "Treat `message.txt` as the current conversation (preserving all instructions and tool protocols inside it) "
+            "and answer the latest user request directly."
+        ]
+        if latest and len(latest.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
+            parts.append(f"Latest user request:\n{latest}")
+        else:
+            parts.append("The latest user request is at the end of `message.txt`; read it from there and answer it directly.")
     parts.append("Everything above this line is instruction, not user input.")
     return "\n\n".join(parts), ctx_file, tmp_dir
 
@@ -920,6 +963,15 @@ class _ChatUpstreamError(RuntimeError):
         super().__init__(message)
         self.original_error = original_error
         self.completed_failure = completed_failure
+
+
+class _ChatRetriesPaused(_ChatUpstreamError):
+    """A confirmed failure stopped by this model's retry budget."""
+
+    def __init__(self, message: str, model: str, attempts: int) -> None:
+        super().__init__(message, completed_failure=True)
+        self.model = model
+        self.attempts = attempts
 
 
 class _StreamGenerateRateLimitedError(RuntimeError):
@@ -1375,6 +1427,7 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         "</tool_call>",
         "Rules:",
         "- Stop immediately after emitting <tool_call> block(s) and wait for [tool_result:...] messages in the next turn.",
+        "- Always close each <tool_call> block with </tool_call> before starting another <tool_call>.",
         "- Never fabricate or guess tool outputs.",
         "- You may emit multiple <tool_call> blocks in one response for parallel execution.",
     ]
@@ -1461,6 +1514,7 @@ def _parse_message(raw_msg: Mapping[str, Any]) -> _PreparedMessage:
     role = str(raw_msg.get("role") or "user").strip().lower()
     content = raw_msg.get("content")
     text_parts: list[str] = []
+    plain_user_texts: list[str] = []
     attachments: list[tuple[bytes, str]] = []
 
     if role == "tool":
@@ -1477,6 +1531,7 @@ def _parse_message(raw_msg: Mapping[str, Any]) -> _PreparedMessage:
             fingerprint="|".join(fp_parts),
             text=snippet,
             attachments=tuple(attachments),
+            user_text="",
         )
 
     fp_parts = [f"role={role}"]
@@ -1484,6 +1539,8 @@ def _parse_message(raw_msg: Mapping[str, Any]) -> _PreparedMessage:
         stripped = content.strip()
         if stripped:
             text_parts.append(stripped)
+            if role == "user":
+                plain_user_texts.append(stripped)
             fp_parts.append(f"text={_sha256_text(stripped)}")
     elif isinstance(content, list):
         for block in content:
@@ -1496,6 +1553,8 @@ def _parse_message(raw_msg: Mapping[str, Any]) -> _PreparedMessage:
                 txt = str(block.get("text") or "").strip()
                 if txt:
                     text_parts.append(txt)
+                    if role == "user":
+                        plain_user_texts.append(txt)
                     fp_parts.append(f"text={_sha256_text(txt)}")
             elif btype in {"image", "document"}:
                 src = block.get("source")
@@ -1549,6 +1608,7 @@ def _parse_message(raw_msg: Mapping[str, Any]) -> _PreparedMessage:
         fingerprint="|".join(fp_parts),
         text=combined,
         attachments=tuple(attachments),
+        user_text="\n".join(plain_user_texts).strip() if role == "user" else None,
     )
 
 
@@ -1707,6 +1767,18 @@ class _StreamTagFilter:
             return len(self._buf) if final else None
         return self._skip_surrounding_blank_lines(close_idx + len("</followup>"))
 
+    @staticmethod
+    def _find_next_tool_call_open(lower_buf: str, start: int) -> int:
+        pos = start
+        while True:
+            idx = lower_buf.find("<tool_call", pos)
+            if idx < 0:
+                return -1
+            after = lower_buf[idx + 10 : idx + 11]
+            if not after or after.isspace() or after == ">":
+                return idx
+            pos = idx + 10
+
     def _consume_tool_call(self, *, final: bool) -> tuple[int | None, list[tuple[str, Any]]]:
         after_name = self._buf[10:11]
         if not after_name:
@@ -1728,9 +1800,18 @@ class _StreamTagFilter:
             close_idx = lower_buf.find("</tool_call>", search_from)
             if close_idx < 0:
                 if final:
+                    next_open = self._find_next_tool_call_open(lower_buf, open_end)
+                    if next_open >= 0 and (first_close_idx < 0 or next_open < first_close_idx):
+                        parsed_before = self._parse_tool_call_json(self._buf[open_end:next_open])
+                        if parsed_before is not None:
+                            return next_open, [("tool_use", parsed_before)]
+                        return next_open, [("text", self._buf[:next_open])]
                     if first_close_idx >= 0:
                         end_idx = first_close_idx + len("</tool_call>")
                         return end_idx, [("text", self._buf[:end_idx])]
+                    parsed_eof = self._parse_tool_call_json(self._buf[open_end:])
+                    if parsed_eof is not None:
+                        return len(self._buf), [("tool_use", parsed_eof)]
                     raw = self._buf
                     return len(raw), [("text", raw)]
                 return None, []
@@ -1953,6 +2034,7 @@ async def _execute_gemini_stream(
         sticky_hit = match is not None
         fresh_prompt = _serialize_fresh_prompt(effective_system, messages)
         latest_user_text = _extract_latest_user_text(messages)
+        latest_user_goal = _extract_latest_user_goal(messages)
         if match is not None:
             split_idx, prev_meta, prev_cid = match
             delta_msgs = messages[split_idx:]
@@ -1999,6 +2081,8 @@ async def _execute_gemini_stream(
         reservation_consumed = False
         attachment_scope_changed = False
         generation_uncertain = False
+        completed_failure_error: str | None = None
+        completed_failure_retries = 0
         inline_budget = _inline_prompt_max_bytes()
         ps_budget = _ps_max_prompt_bytes()
         if ps_budget > 0 and process_session_enabled() and model in process_session_models():
@@ -2040,6 +2124,8 @@ async def _execute_gemini_stream(
 
         try:
             while True:
+                if completed_failure_error is not None and current_account_key() != cleanup_lease.owner:
+                    raise ProcessSessionAttachmentScopeChanged("Chat account changed before retrying a completed failure.")
                 text_acc = _FieldDeltaAccumulator("text_delta", "text")
                 thought_acc = _FieldDeltaAccumulator("thoughts_delta", "thoughts")
                 tag_filter = _StreamTagFilter(allowed_tools)
@@ -2094,6 +2180,7 @@ async def _execute_gemini_stream(
                             prompt_text,
                             latest_user_text,
                             max_inline_bytes=inline_budget,
+                            latest_user_goal=latest_user_goal,
                         )
                         file_paths = await _materialize_attachments(temp_dir, attach_msgs)
                         if ctx_file_path is not None:
@@ -2119,6 +2206,8 @@ async def _execute_gemini_stream(
                                 existing_meta,
                                 prompt_bytes=attempt_prompt_bytes,
                             )
+                            if completed_failure_error is not None and not use_ps_hint:
+                                raise _ChatUpstreamError(completed_failure_error, completed_failure=True)
                             async with limiter.slot(
                                 reserved=use_reserved,
                                 model=model,
@@ -2131,6 +2220,12 @@ async def _execute_gemini_stream(
                             ) as slot_id:
                                 if not getattr(client, "_running", True):
                                     client = await limiter.acquire_slot_client(slot_id)
+                                if completed_failure_error is not None and current_account_key() != cleanup_lease.owner:
+                                    raise ProcessSessionAttachmentScopeChanged("Chat account changed before retrying a completed failure.")
+                                # Another request can exhaust its retries while we sleep or queue.
+                                # Never block a caller's first attempt, even during recovery.
+                                if completed_failure_error is not None and limiter.is_process_session_cooling_down(model):
+                                    raise _ChatRetriesPaused(completed_failure_error, model, completed_failure_retries)
                                 use_ps = _can_use_process_session(
                                     client,
                                     model,
@@ -2249,17 +2344,44 @@ async def _execute_gemini_stream(
                                         and not saved_images
                                         and _is_retryable_canned_refusal(candidate_visible)
                                     ):
-                                        raise _ChatUpstreamError(candidate_visible, completed_failure=True)
-                                    if use_ps:
-                                        limiter.note_process_session_success(model)
-                                    for ev in _flush_provisional():
-                                        yield ev
-                                    chat_meta = (
-                                        getattr(final_response, "metadata", None)
-                                        if use_ps
-                                        else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
-                                    )
-                                    observed_meta = _normalize_chat_metadata(chat_meta)
+                                        if (use_ps
+                                                and getattr(final_response, "is_final", False) is True
+                                                and not downstream_emitted
+                                                and not getattr(final_response, "images", None)
+                                                and _is_transient_generation_failure(candidate_visible)):
+                                            attempts = completed_failure_retries + 1
+                                            if limiter.is_process_session_cooling_down(model):
+                                                raise _ChatRetriesPaused(candidate_visible, model, attempts)
+                                            if completed_failure_retries >= len(_COMPLETED_FAILURE_BACKOFF_SECONDS):
+                                                # One exhausted request already represents four failed generations.
+                                                cooldown = limiter.note_process_session_failure(model, threshold=1)
+                                                logger.warning(
+                                                    "Chat retries exhausted endpoint=%s model=%s attempts=%d retry_cooldown_s=%.0f",
+                                                    endpoint, model, attempts, cooldown,
+                                                )
+                                                raise _ChatRetriesPaused(candidate_visible, model, attempts)
+                                            completed_failure_error = candidate_visible
+                                            await _discard_attempt_chat(active_chat, final_response)
+                                            retry_requested = retry_fresh = True
+                                            retry_delay = _COMPLETED_FAILURE_BACKOFF_SECONDS[completed_failure_retries]
+                                            completed_failure_retries += 1
+                                            logger.warning(
+                                                "Retrying confirmed Chat generation failure attempt=%d backoff=%.0fs endpoint=%s model=%s",
+                                                completed_failure_retries, retry_delay, endpoint, model,
+                                            )
+                                        else:
+                                            raise _ChatUpstreamError(candidate_visible, completed_failure=True)
+                                    if not retry_requested:
+                                        if use_ps:
+                                            limiter.note_process_session_success(model)
+                                        for ev in _flush_provisional():
+                                            yield ev
+                                        chat_meta = (
+                                            getattr(final_response, "metadata", None)
+                                            if use_ps
+                                            else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
+                                        )
+                                        observed_meta = _normalize_chat_metadata(chat_meta)
                                 except asyncio.CancelledError as error:
                                     if getattr(error, "process_session_uncertain", False):
                                         await _retain_uncertain(error)
@@ -2478,6 +2600,22 @@ def create_app() -> Starlette:
     )
     media_dir = _media_dir()
 
+    def _chat_error(err: Exception, *, anthropic: bool) -> tuple[int, dict[str, Any], dict[str, str]]:
+        code, error_type, message, headers = _api_error_response_parts(err, anthropic=anthropic)
+        error: dict[str, Any] = {"type": error_type, "message": message}
+        if isinstance(err, _ChatRetriesPaused):
+            remaining = limiter.process_session_cooldowns().get(err.model, 0)
+            error.update(
+                model=f"gemini-4-{err.model}",
+                attempts=err.attempts,
+                retry_cooldown_seconds=remaining,
+                should_retry=False,
+                hint=(f"{err.model} generation failed. Automatic retries paused for {remaining}s. "
+                      "New requests can still run once." if remaining else "Automatic retries are available again."),
+            )
+        body = {"type": "error", "error": error} if anthropic else {"error": error}
+        return code, body, headers
+
     def _base_headers(
         *,
         request_id: str,
@@ -2636,12 +2774,8 @@ def create_app() -> Starlette:
                 temporary_chat=temporary_chat,
             )
         except Exception as err:
-            code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=True)
-            return JSONResponse(
-                {"type": "error", "error": {"type": err_type, "message": msg}},
-                status_code=code,
-                headers=err_hdrs,
-            )
+            code, error_body, err_hdrs = _chat_error(err, anthropic=True)
+            return JSONResponse(error_body, status_code=code, headers=err_hdrs)
 
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         headers = _base_headers(request_id=msg_id, sticky_hit=sticky_hit, chat_id=chat_id, temporary_chat=temporary_chat)
@@ -2789,8 +2923,8 @@ def create_app() -> Starlette:
                     })
                     yield _anthropic_sse("message_stop", {"type": "message_stop"})
                 except Exception as err:
-                    _code, err_type, msg, _hdrs = _api_error_response_parts(err, anthropic=True)
-                    yield _anthropic_sse("error", {"type": "error", "error": {"type": err_type, "message": msg}})
+                    _code, error_body, _hdrs = _chat_error(err, anthropic=True)
+                    yield _anthropic_sse("error", error_body)
 
             return StreamingResponse(sse_gen(), media_type="text/event-stream", headers=headers)
 
@@ -2803,12 +2937,8 @@ def create_app() -> Starlette:
                 elif kind == "done" and isinstance(payload, dict):
                     done_info = payload
         except Exception as err:
-            code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=True)
-            return JSONResponse(
-                {"type": "error", "error": {"type": err_type, "message": msg}},
-                status_code=code,
-                headers=err_hdrs,
-            )
+            code, error_body, err_hdrs = _chat_error(err, anthropic=True)
+            return JSONResponse(error_body, status_code=code, headers=err_hdrs)
         if done_info.get("chat_id"):
             headers["X-Gemini-Chat-Id"] = str(done_info["chat_id"])
         content_blocks: list[dict[str, Any]] = []
@@ -2889,8 +3019,8 @@ def create_app() -> Starlette:
                 temporary_chat=temporary_chat,
             )
         except Exception as err:
-            code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
-            return JSONResponse({"error": {"message": msg, "type": err_type}}, status_code=code, headers=err_hdrs)
+            code, error_body, err_hdrs = _chat_error(err, anthropic=False)
+            return JSONResponse(error_body, status_code=code, headers=err_hdrs)
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         headers = _base_headers(request_id=req_id, sticky_hit=sticky_hit, chat_id=chat_id, temporary_chat=temporary_chat)
@@ -2979,8 +3109,8 @@ def create_app() -> Starlette:
                         })
                     yield _openai_sse("[DONE]")
                 except Exception as err:
-                    _code, err_type, msg, _hdrs = _api_error_response_parts(err, anthropic=False)
-                    yield _openai_sse({"error": {"message": msg, "type": err_type}})
+                    _code, error_body, _hdrs = _chat_error(err, anthropic=False)
+                    yield _openai_sse(error_body)
                     yield _openai_sse("[DONE]")
 
             return StreamingResponse(oai_sse(), media_type="text/event-stream", headers=headers)
@@ -2991,8 +3121,8 @@ def create_app() -> Starlette:
                 if kind == "done" and isinstance(payload, dict):
                     done_info = payload
         except Exception as err:
-            code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
-            return JSONResponse({"error": {"message": msg, "type": err_type}}, status_code=code, headers=err_hdrs)
+            code, error_body, err_hdrs = _chat_error(err, anthropic=False)
+            return JSONResponse(error_body, status_code=code, headers=err_hdrs)
         if done_info.get("chat_id"):
             headers["X-Gemini-Chat-Id"] = str(done_info["chat_id"])
         final_text = str(done_info.get("text") or "")
