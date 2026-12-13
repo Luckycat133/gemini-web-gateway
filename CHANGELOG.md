@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3 (2026-12-13)
+
+- Strengthen `[Local Client Tools Bridge]` instructions to explicitly explain live `<tool_call>` text-interception execution and reinforce active tool names on long (`>= 20k` cached tokens) or spilled sticky continuations across both tool-result and follow-up user turns.
+- Keep HTTP gateway prompts strictly language-agnostic by removing language-steering wording from spillover and continuation wrappers.
+
 ## 0.1.2 (2026-12-13)
 
 - Raise default native `/v1/processSession` inline thresholds (`512 KB` context-file spillover, `700 KB` inline/processSession ceiling) to avoid unnecessary `message.txt` uploads.

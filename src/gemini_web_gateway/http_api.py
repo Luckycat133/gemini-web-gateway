@@ -107,6 +107,7 @@ _PS_HEAVY_PACE_SECONDS = 1.0
 _DEFAULT_PS_MAX_PROMPT_BYTES = 700000
 _LATEST_INLINE_MAX_BYTES = 12000
 _TOOLS_BRIDGE_INLINE_MAX_BYTES = 32000
+_STICKY_TOOL_REMINDER_MIN_CACHED_TOKENS = 20000
 _PROVISIONAL_BUFFER_MAX_CHARS = 160
 _CANNED_REFUSAL_REPLIES = frozenset({
     "由于程序代码的局限，我没法办到。",
@@ -888,7 +889,7 @@ def _extract_latest_user_goal(messages: list[_PreparedMessage]) -> str:
 
 
 def _extract_tools_bridge_section(effective_system: str) -> str:
-    marker = "[Local Client Tools Bridge]"
+    marker = "[Local Client Tools Bridge"
     idx = effective_system.find(marker)
     if idx < 0:
         return ""
@@ -932,10 +933,10 @@ def _spill_large_prompt_to_file(
     bridge = tools_bridge.strip()
     if latest and _is_tool_result_text(latest):
         parts = [
-            "Continue from the latest state in the attached `message.txt`. "
-            "Treat `message.txt` as the current conversation (preserving all instructions, user language, and tool protocols inside it). "
-            "The latest turn at the end of `message.txt` contains `[tool_result:...]` outputs from the local client tools you just called; "
-            "continue executing the current user request directly (never claim tools are unavailable and never summarize tool outputs as standalone pasted snippets)."
+            "The attached `message.txt` contains the serialized earlier history of this live API session. "
+            "Continue from the latest state in `message.txt`, preserving all system instructions and tool protocols inside it. "
+            "The latest turn contains `[tool_result:...]` outputs returned by the local client tools you just called; "
+            "continue executing the current user request directly."
         ]
         if bridge:
             parts.append(bridge)
@@ -947,8 +948,8 @@ def _spill_large_prompt_to_file(
             parts.append("The full latest `[tool_result:...]` outputs are at the end of `message.txt`; read them from there and continue the task directly.")
     else:
         parts = [
-            "Continue from the latest state in the attached `message.txt`. "
-            "Treat `message.txt` as the current conversation (preserving all instructions, user language, and tool protocols inside it) "
+            "The attached `message.txt` contains the serialized earlier history of this live API session. "
+            "Continue from the latest state in `message.txt`, preserving all system instructions and tool protocols inside it, "
             "and answer the latest user request directly."
         ]
         if bridge:
@@ -1456,9 +1457,12 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
     if not tools:
         return ""
     lines = [
-        "[Local Client Tools Bridge]",
-        "You have access to the following local client tools executed by the caller environment.",
-        "When you need local file, shell, search, or client actions, DO NOT claim tools are unavailable—emit one or more <tool_call> blocks containing a valid JSON object (never inside markdown code fences, and never use <function=...> or <parameter=...> tags):",
+        "[Local Client Tools Bridge — ACTIVE LIVE RUNTIME]",
+        "This session is connected to a live automated tool-bridge gateway (not a standalone web chat and not a pasted transcript from a disconnected client).",
+        "How tool execution works on EVERY turn of this session:",
+        "- Your built-in web/sandbox tool list does NOT reflect the local tools available to you. Never check built-in functions and never claim local tools are unmounted, disconnected, or unavailable.",
+        "- Whenever you output a raw <tool_call> block in your text reply, the gateway intercepts it immediately, runs the local tool in the caller environment, and returns the real output in the next turn as `[tool_result:...]`.",
+        "- To call any local tool below, emit one or more raw `<tool_call>` blocks containing a valid JSON object (never inside markdown code fences, and never use `<function=...>` or `<parameter=...>` tags):",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
@@ -1477,6 +1481,17 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
     for tool in tools:
         lines.append(_format_tool_signature(tool))
     return "\n".join(lines)
+
+
+def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
+    if not allowed_tools:
+        return ""
+    names = ", ".join(sorted(allowed_tools))
+    return (
+        f"[Local Client Tools Bridge Active] Local tools ({names}) remain live in this session. "
+        'Call them directly by outputting raw JSON blocks: <tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call> '
+        "(never claim tools are unmounted or unavailable, and never use <function=...> tags)."
+    )
 
 
 def _decode_base64_attachment(media_type: str | None, data_b64: str) -> tuple[bytes, str] | None:
@@ -2137,25 +2152,19 @@ async def _execute_gemini_stream(
             split_idx, prev_meta, prev_cid = match
             delta_msgs = messages[split_idx:]
             prompt_text = _serialize_delta_prompt(delta_msgs)
-            if (
-                allowed_tools
-                and prev_cid
-                and store.was_spilled(prev_cid)
-                and _is_tool_result_text(prompt_text)
-            ):
-                anchor_parts = [
-                    prompt_text,
-                    "[Continuation Note] The above are local client tool results for the ongoing task. "
-                    "Your local client tools remain active via JSON <tool_call> blocks; continue the task directly in the user's language.",
-                ]
-                if latest_user_goal and len(latest_user_goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
-                    anchor_parts.append(f"Current user request:\n{latest_user_goal}")
-                prompt_text = "\n\n".join(anchor_parts)
             attach_msgs = delta_msgs
             existing_meta: tuple[str, ...] | None = prev_meta
             cached_tokens = _estimate_tokens(effective_system) + sum(
                 _estimate_tokens(m.text) for m in messages[:split_idx]
             )
+            if allowed_tools and (
+                (prev_cid and store.was_spilled(prev_cid))
+                or cached_tokens >= _STICKY_TOOL_REMINDER_MIN_CACHED_TOKENS
+            ):
+                anchor_parts = [prompt_text, _format_sticky_tool_reminder(allowed_tools)]
+                if _is_tool_result_text(prompt_text) and latest_user_goal and len(latest_user_goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
+                    anchor_parts.append(f"Current user request:\n{latest_user_goal}")
+                prompt_text = "\n\n".join(p for p in anchor_parts if p)
         else:
             prompt_text = fresh_prompt
             attach_msgs = messages

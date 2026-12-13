@@ -2917,12 +2917,18 @@ def test_spill_large_prompt_preserves_tools_bridge_and_user_goal(monkeypatch):
     )
     try:
         assert ctx_path is not None and ctx_path.is_file()
-        assert "[Local Client Tools Bridge]" in wrapper
+        assert "[Local Client Tools Bridge" in wrapper
         assert "Current user request:\n请更新所有 provider 配置并全程使用中文" in wrapper
         assert "[tool_result:...]" in wrapper
+        assert "language" not in wrapper.lower()
     finally:
         if ctx_tmp is not None:
             shutil.rmtree(ctx_tmp, ignore_errors=True)
+
+    reminder = http_api._format_sticky_tool_reminder({"Read", "Edit", "Bash"})
+    assert "Bash, Edit, Read" in reminder
+    assert "<tool_call>" in reminder
+    assert "language" not in reminder.lower()
 
 
 def test_default_queue_is_unbounded_and_explicit_limit_still_enforces(monkeypatch):
