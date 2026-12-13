@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5 (2026-12-13)
+
+- Extend default sticky session idle TTL from 10 minutes (`600s`) to 1 hour (`3600s`) and double LRU checkpoint capacity (`128` -> `256`) so queued and interleaved multi-agent conversations keep warm sticky sessions without premature eviction.
+- Record Anthropic assistant `text` / `tool_use` blocks in exact emitted order (fixing sticky cache misses on interleaved `text` + `tool_use` turns) and strip Anthropic client `x-anthropic-billing-header:` lines from system text so per-request `cch=` hashes never bust `system_hash`.
+- Resolve `gemini_web_gateway.__version__` dynamically from installed package metadata so `/health` reports the actual deployed version.
+
 ## 0.1.4 (2026-12-13)
 
 - Increase default heavy-model (`/v1/processSession` `neon`/`carbon`) pacing from `1.0s` to `2.0s` (configurable via `GEMINI_API_PS_HEAVY_PACE_SECONDS`) to give upstream WebChannel teardown clean headroom between back-to-back turns.

@@ -1304,7 +1304,7 @@ def test_cloud_api_prompt_cache_10m_ttl_and_usage_reporting(monkeypatch, tmp_pat
     sys_prompt = "You are a concise engineering assistant. " * 20
     with TestClient(http_api.create_app()) as tc:
         h = tc.get("/health").json()
-        assert h["prompt_cache_ttl_seconds"] == 600
+        assert h["prompt_cache_ttl_seconds"] == 3600
         assert h["concurrency"]["max"] == 2
 
         # Turn 1 (miss): creates cache for system prompt.
@@ -1314,7 +1314,7 @@ def test_cloud_api_prompt_cache_10m_ttl_and_usage_reporting(monkeypatch, tmp_pat
             "messages": [{"role": "user", "content": "First turn question"}],
         })
         assert r1.status_code == 200
-        assert r1.headers["x-gemini-cache-ttl"] == "600"
+        assert r1.headers["x-gemini-cache-ttl"] == "3600"
         assert r1.headers["x-gemini-sticky-session"] == "miss"
         assert r1.headers["x-request-id"].startswith("msg_")
         u1 = r1.json()["usage"]
@@ -3064,3 +3064,89 @@ def test_tool_signature_preserves_multiline_and_param_descriptions(monkeypatch):
     assert http_api._ps_heavy_pace_seconds() == 2.0
     monkeypatch.setenv("GEMINI_API_PS_HEAVY_PACE_SECONDS", "3.5")
     assert http_api._ps_heavy_pace_seconds() == 3.5
+
+
+def test_sticky_hit_survives_billing_header_churn_and_interleaved_tool_blocks(monkeypatch, tmp_path):
+    assert http_api._extract_system_text([
+        {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=abc12;"},
+        {"type": "text", "text": "You are a coding assistant."},
+    ]) == "You are a coding assistant."
+
+    class InterleavedClient:
+        _running = True
+
+        def __init__(self) -> None:
+            self.turn = 0
+
+        def start_chat(self, metadata=None, model=None):
+            return SimpleNamespace(metadata=list(metadata) if metadata else None, model=model)
+
+        async def generate_content_stream(self, *, prompt, model, thinking_level, files=None, chat=None, **kwargs):
+            self.turn += 1
+            cid = chat.metadata[0] if (chat and chat.metadata) else f"c_interleaved_{self.turn}"
+            if self.turn == 1:
+                text = (
+                    'Step 1.\n<tool_call>\n{"name": "Read", "arguments": {"file_path": "/a.py"}}\n</tool_call>\n'
+                    'Step 2.\n<tool_call>\n{"name": "Read", "arguments": {"file_path": "/b.py"}}\n</tool_call>'
+                )
+            else:
+                text = "All done."
+            yield SimpleNamespace(
+                text=text,
+                text_delta=text,
+                thoughts="",
+                thoughts_delta="",
+                metadata=[cid, f"r_{self.turn}", f"rc_{self.turn}"],
+                images=[],
+            )
+
+    fake_client = InterleavedClient()
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    tools = [{
+        "name": "Read",
+        "description": "Read a file",
+        "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]},
+    }]
+    with TestClient(http_api.create_app()) as tc:
+        r1 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=11111;"},
+                {"type": "text", "text": "You are a coding assistant."},
+            ],
+            "tools": tools,
+            "messages": [{"role": "user", "content": "Read both files"}],
+        })
+        assert r1.status_code == 200
+        assert r1.headers["x-gemini-sticky-session"] == "miss"
+        b1 = r1.json()
+        assert [blk["type"] for blk in b1["content"]] == ["text", "tool_use", "text", "tool_use"]
+        tu_ids = [blk["id"] for blk in b1["content"] if blk["type"] == "tool_use"]
+
+        # Turn 2 echoes exact interleaved content blocks and changes billing header cch=
+        r2 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=99999;"},
+                {"type": "text", "text": "You are a coding assistant."},
+            ],
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": "Read both files"},
+                {"role": "assistant", "content": b1["content"]},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": tu_ids[0], "content": "a"},
+                        {"type": "tool_result", "tool_use_id": tu_ids[1], "content": "b"},
+                    ],
+                },
+            ],
+        })
+        assert r2.status_code == 200
+        assert r2.headers["x-gemini-sticky-session"] == "hit"

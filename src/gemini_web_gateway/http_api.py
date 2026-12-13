@@ -86,8 +86,8 @@ from gemini_web_core.utils import extract_remote_chat_id
 
 logger = logging.getLogger(__name__)
 
-_STICKY_MAX_SESSIONS = 128
-_STICKY_IDLE_TTL_SECONDS = 600.0
+_STICKY_MAX_SESSIONS = 256
+_STICKY_IDLE_TTL_SECONDS = 3600.0
 _STICKY_MAX_CHECKPOINTS_PER_CHAT = 4
 _DEFAULT_MAX_CONCURRENCY = 2
 _DEFAULT_MAX_QUEUE: int | None = None
@@ -1341,18 +1341,33 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
+_BILLING_HEADER_LINE_RE = re.compile(r"^x-anthropic-billing-header\s*:", re.IGNORECASE)
+
+
+def _strip_client_billing_headers(text: str) -> str:
+    """Drop Anthropic client billing-header lines so per-request cch hashes never bust sticky cache."""
+    if "x-anthropic-billing-header" not in text.lower():
+        return text.strip()
+    kept = [line for line in text.splitlines() if not _BILLING_HEADER_LINE_RE.match(line.strip())]
+    return "\n".join(kept).strip()
+
+
 def _extract_system_text(system_value: Any) -> str:
     if isinstance(system_value, str):
-        return system_value.strip()
+        return _strip_client_billing_headers(system_value)
     if isinstance(system_value, list):
         parts: list[str] = []
         for item in system_value:
             if isinstance(item, str) and item.strip():
-                parts.append(item.strip())
+                cleaned = _strip_client_billing_headers(item)
+                if cleaned:
+                    parts.append(cleaned)
             elif isinstance(item, Mapping):
                 text = item.get("text")
                 if isinstance(text, str) and text.strip():
-                    parts.append(text.strip())
+                    cleaned = _strip_client_billing_headers(text)
+                    if cleaned:
+                        parts.append(cleaned)
         return "\n".join(parts)
     return ""
 
@@ -2226,6 +2241,7 @@ async def _execute_gemini_stream(
         thought_acc = _FieldDeltaAccumulator("thoughts_delta", "thoughts")
         visible_text_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
+        emitted_blocks: list[dict[str, Any]] = []
         saved_images: list[dict[str, str]] = []
         final_response: Any = None
         observed_meta: list[str] = []
@@ -2292,7 +2308,24 @@ async def _execute_gemini_stream(
                 tag_filter = _StreamTagFilter(allowed_tools)
                 visible_text_parts.clear()
                 tool_calls.clear()
+                emitted_blocks.clear()
                 saved_images = []
+
+                def _record_emitted_text(piece: str) -> None:
+                    if not piece:
+                        return
+                    if emitted_blocks and emitted_blocks[-1].get("type") == "text":
+                        emitted_blocks[-1]["text"] += piece
+                    else:
+                        emitted_blocks.append({"type": "text", "text": piece})
+
+                def _record_emitted_tool(call: dict[str, Any]) -> None:
+                    emitted_blocks.append({
+                        "type": "tool_use",
+                        "id": call["id"],
+                        "name": call["name"],
+                        "input": call["input"],
+                    })
                 final_response = None
                 observed_meta = []
                 active_chat = None
@@ -2457,6 +2490,7 @@ async def _execute_gemini_stream(
                                                     if ev_kind == "text":
                                                         piece_str = str(ev_payload)
                                                         visible_text_parts.append(piece_str)
+                                                        _record_emitted_text(piece_str)
                                                         if provisional_mode:
                                                             provisional_events.append((ev_kind, ev_payload))
                                                             provisional_chars += len(piece_str)
@@ -2471,6 +2505,7 @@ async def _execute_gemini_stream(
                                                             for ev in _flush_provisional():
                                                                 yield ev
                                                         tool_calls.append(ev_payload)
+                                                        _record_emitted_tool(ev_payload)
                                                         downstream_emitted = True
                                                         yield (ev_kind, ev_payload)
 
@@ -2478,6 +2513,7 @@ async def _execute_gemini_stream(
                                         if ev_kind == "text":
                                             piece_str = str(ev_payload)
                                             visible_text_parts.append(piece_str)
+                                            _record_emitted_text(piece_str)
                                             if provisional_mode:
                                                 provisional_events.append((ev_kind, ev_payload))
                                             else:
@@ -2488,6 +2524,7 @@ async def _execute_gemini_stream(
                                                 for ev in _flush_provisional():
                                                     yield ev
                                             tool_calls.append(ev_payload)
+                                            _record_emitted_tool(ev_payload)
                                             downstream_emitted = True
                                             yield (ev_kind, ev_payload)
 
@@ -2498,6 +2535,7 @@ async def _execute_gemini_stream(
                                             for ev in _flush_provisional():
                                                 yield ev
                                         visible_text_parts.append(img_md)
+                                        _record_emitted_text(img_md)
                                         downstream_emitted = True
                                         yield ("text", img_md)
 
@@ -2677,16 +2715,26 @@ async def _execute_gemini_stream(
                 await cleanup_lease.release(cleanup=cleanup_targets)
                 recorded = True
             elif observed_meta and (full_visible or tool_calls):
-                assistant_blocks: list[dict[str, Any]] = []
-                if full_visible:
-                    assistant_blocks.append({"type": "text", "text": full_visible})
-                for call in tool_calls:
-                    assistant_blocks.append({
-                        "type": "tool_use",
-                        "id": call["id"],
-                        "name": call["name"],
-                        "input": call["input"],
-                    })
+                if endpoint == "/v1/messages":
+                    assistant_blocks: list[dict[str, Any]] = []
+                    for blk in emitted_blocks:
+                        if blk.get("type") == "text":
+                            txt = str(blk.get("text") or "").strip()
+                            if txt:
+                                assistant_blocks.append({"type": "text", "text": txt})
+                        else:
+                            assistant_blocks.append(blk)
+                else:
+                    assistant_blocks = []
+                    if full_visible:
+                        assistant_blocks.append({"type": "text", "text": full_visible})
+                    for call in tool_calls:
+                        assistant_blocks.append({
+                            "type": "tool_use",
+                            "id": call["id"],
+                            "name": call["name"],
+                            "input": call["input"],
+                        })
                 assistant_fp = _parse_message({"role": "assistant", "content": assistant_blocks}).fingerprint
                 await store.record(
                     model=model,
@@ -2720,6 +2768,11 @@ async def _execute_gemini_stream(
                     "text": full_visible,
                     "thinking": thought_acc.text,
                     "tool_calls": tool_calls,
+                    "blocks": [
+                        ({"type": "text", "text": str(blk.get("text") or "").strip()} if blk.get("type") == "text" else blk)
+                        for blk in emitted_blocks
+                        if blk.get("type") != "text" or str(blk.get("text") or "").strip()
+                    ],
                 },
             )
         finally:
@@ -3114,15 +3167,19 @@ def create_app() -> Starlette:
         final_text = str(done_info.get("text") or "")
         raw_done_tools = done_info.get("tool_calls")
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
-        if final_text or not done_tools:
-            content_blocks.append({"type": "text", "text": final_text})
-        for call in done_tools:
-            content_blocks.append({
-                "type": "tool_use",
-                "id": call["id"],
-                "name": call["name"],
-                "input": call["input"],
-            })
+        raw_done_blocks = done_info.get("blocks")
+        if isinstance(raw_done_blocks, list) and raw_done_blocks:
+            content_blocks.extend(raw_done_blocks)
+        else:
+            if final_text or not done_tools:
+                content_blocks.append({"type": "text", "text": final_text})
+            for call in done_tools:
+                content_blocks.append({
+                    "type": "tool_use",
+                    "id": call["id"],
+                    "name": call["name"],
+                    "input": call["input"],
+                })
         stop_reason = "tool_use" if done_tools else "end_turn"
         out_tokens = _estimate_tokens(final_text) + sum(
             _estimate_tokens(json.dumps(call["input"], ensure_ascii=False)) for call in done_tools
