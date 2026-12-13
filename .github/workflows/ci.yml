@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GEMINI_AUTO_REFRESH: "false"
+  GEMINI_TASK_AUTO_APPROVE: "false"
+  GEMINI_TASK_WEB_APPROVALS: "false"
+  GEMINI_BROWSER_AUTO_LOAD: "false"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    name: Ruff
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "gemini-auto-approver @ git+[https://github.com/Luckycat133/gemini-auto-approver.git@main](https://github.com/Luckycat133/gemini-auto-approver.git@main)"
+          python -m pip install "gemini-web-core @ git+[https://github.com/Luckycat133/gemini-web-core.git@main](https://github.com/Luckycat133/gemini-web-core.git@main)"
+          python -m pip install -e ".[dev]"
+      - name: Ruff check
+        run: python -m ruff check src tests
+
+  test:
+    name: Tests / Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "gemini-auto-approver @ git+https://github.com/Luckycat133/gemini-auto-approver.git@main"
+          python -m pip install "gemini-web-core @ git+https://github.com/Luckycat133/gemini-web-core.git@main"
+          python -m pip install -e ".[dev]"
+      - name: Run pytest
+        run: python -m pytest -q
+      - name: Verify CLI help
+        run: gemini-web-gateway --help
