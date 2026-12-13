@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4 (2026-12-13)
+
+- Increase default heavy-model (`/v1/processSession` `neon`/`carbon`) pacing from `1.0s` to `2.0s` (configurable via `GEMINI_API_PS_HEAVY_PACE_SECONDS`) to give upstream WebChannel teardown clean headroom between back-to-back turns.
+- Keep normal inline sticky turns free of synthetic reminder injections (attach `[Local Client Tools Bridge Active]` only when a session actually spilled to `message.txt`), tighten `[Local Client Tools Bridge]` runtime instructions, and preserve fuller multi-line tool and parameter descriptions in tool signatures (`_TOOLS_BRIDGE_INLINE_MAX_BYTES = 64000`).
+
 ## 0.1.3 (2026-12-13)
 
 - Strengthen `[Local Client Tools Bridge]` instructions to explicitly explain live `<tool_call>` text-interception execution and reinforce active tool names on long (`>= 20k` cached tokens) or spilled sticky continuations across both tool-result and follow-up user turns.

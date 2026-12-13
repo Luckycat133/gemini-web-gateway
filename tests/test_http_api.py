@@ -2948,3 +2948,32 @@ def test_default_queue_is_unbounded_and_explicit_limit_still_enforces(monkeypatc
     monkeypatch.setenv("GEMINI_API_MAX_QUEUE", "unlimited")
     assert http_api._max_queue() is None
 
+
+def test_tool_signature_preserves_multiline_and_param_descriptions(monkeypatch):
+    tools, _choice = http_api._extract_tools({
+        "tools": [
+            {
+                "name": "Edit",
+                "description": "Perform exact string replacements.\nMust read the file before editing.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": {"type": "string", "description": "Absolute path to the file to edit"},
+                        "old_string": {"type": "string", "description": "Exact existing text to replace"},
+                    },
+                    "required": ["file_path", "old_string"],
+                },
+            }
+        ]
+    })
+    assert len(tools) == 1
+    rendered = http_api._format_tool_signature(tools[0])
+    assert "Must read the file before editing." in rendered
+    assert "- file_path: Absolute path to the file to edit" in rendered
+    assert "- old_string: Exact existing text to replace" in rendered
+
+    monkeypatch.delenv("GEMINI_API_PS_HEAVY_PACE_SECONDS", raising=False)
+    assert http_api._ps_heavy_pace_seconds() == 2.0
+    monkeypatch.setenv("GEMINI_API_PS_HEAVY_PACE_SECONDS", "3.5")
+    assert http_api._ps_heavy_pace_seconds() == 3.5
+

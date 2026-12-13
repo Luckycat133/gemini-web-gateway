@@ -103,11 +103,10 @@ _CODE_1095_PACE_SECONDS = 4.0
 _CODE_1095_COOLDOWN_SECONDS = 20.0
 _PS_FAILURE_THRESHOLD = 2
 _PS_COOLDOWN_SECONDS = 120.0
-_PS_HEAVY_PACE_SECONDS = 1.0
+_PS_HEAVY_PACE_SECONDS = 2.0
 _DEFAULT_PS_MAX_PROMPT_BYTES = 700000
 _LATEST_INLINE_MAX_BYTES = 12000
-_TOOLS_BRIDGE_INLINE_MAX_BYTES = 32000
-_STICKY_TOOL_REMINDER_MIN_CACHED_TOKENS = 20000
+_TOOLS_BRIDGE_INLINE_MAX_BYTES = 64000
 _PROVISIONAL_BUFFER_MAX_CHARS = 160
 _CANNED_REFUSAL_REPLIES = frozenset({
     "由于程序代码的局限，我没法办到。",
@@ -899,6 +898,17 @@ def _extract_tools_bridge_section(effective_system: str) -> str:
     return section
 
 
+def _ps_heavy_pace_seconds() -> float:
+    raw = os.environ.get("GEMINI_API_PS_HEAVY_PACE_SECONDS", "").strip()
+    if not raw:
+        return _PS_HEAVY_PACE_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return _PS_HEAVY_PACE_SECONDS
+    return max(0.0, parsed) if math.isfinite(parsed) else _PS_HEAVY_PACE_SECONDS
+
+
 def _inline_prompt_max_bytes() -> int:
     raw = os.environ.get("GEMINI_API_INLINE_MAX_BYTES", "").strip()
     if not raw:
@@ -1034,9 +1044,10 @@ class _ConcurrencyLimiter:
         self._queued = 0
         self._rejected = 0
 
-    def note_process_session_heavy_pace(self, seconds: float = _PS_HEAVY_PACE_SECONDS) -> None:
-        if seconds > 0:
-            self._ps_heavy_pace_until = max(self._ps_heavy_pace_until, time.monotonic() + seconds)
+    def note_process_session_heavy_pace(self, seconds: float | None = None) -> None:
+        wait = _ps_heavy_pace_seconds() if seconds is None else seconds
+        if wait > 0:
+            self._ps_heavy_pace_until = max(self._ps_heavy_pace_until, time.monotonic() + wait)
 
     def note_stream_generate_1095(self, cooldown_seconds: float = _CODE_1095_COOLDOWN_SECONDS) -> None:
         if cooldown_seconds > 0:
@@ -1340,8 +1351,8 @@ def _compact_schema(schema: Any, depth: int = 0) -> Any:
             continue
         if key == "description" and isinstance(value, str):
             trimmed = " ".join(value.strip().split())
-            if depth > 0 and len(trimmed) > 120:
-                trimmed = trimmed[:117].rstrip() + "..."
+            if depth > 0 and len(trimmed) > 200:
+                trimmed = trimmed[:197].rstrip() + "..."
             out[key] = trimmed
         else:
             out[key] = _compact_schema(value, depth + 1)
@@ -1394,12 +1405,12 @@ def _extract_tools(body: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str |
             continue
         if forced_name and name != forced_name:
             continue
-        first_line = " ".join((desc.splitlines()[0] if desc else "").split())
-        if len(first_line) > 220:
-            first_line = first_line[:217].rstrip() + "..."
+        collapsed_desc = " ".join(desc.split()) if desc else ""
+        if len(collapsed_desc) > 320:
+            collapsed_desc = collapsed_desc[:317].rstrip() + "..."
         tools.append({
             "name": name,
-            "description": first_line,
+            "description": collapsed_desc,
             "parameters": _compact_schema(schema),
         })
     return tools, choice_mode
@@ -1410,11 +1421,11 @@ def _format_param_type(prop_schema: Any, depth: int = 0) -> str:
         return "any"
     enum_vals = prop_schema.get("enum")
     if isinstance(enum_vals, list) and enum_vals:
-        return "|".join(json.dumps(v, ensure_ascii=False) for v in enum_vals[:6])
+        return "|".join(json.dumps(v, ensure_ascii=False) for v in enum_vals[:12])
     for union_key in ("anyOf", "oneOf"):
         variants = prop_schema.get(union_key)
         if isinstance(variants, list) and variants and depth < 2:
-            rendered = [_format_param_type(v, depth + 1) for v in variants[:4]]
+            rendered = [_format_param_type(v, depth + 1) for v in variants[:6]]
             return "|".join(dict.fromkeys(rendered))
     ptype = prop_schema.get("type")
     if isinstance(ptype, list):
@@ -1427,9 +1438,9 @@ def _format_param_type(prop_schema: Any, depth: int = 0) -> str:
         req = set(prop_schema.get("required") or []) if isinstance(prop_schema.get("required"), list) else set()
         fields = [
             f"{k}{'' if k in req else '?'}: {_format_param_type(v, depth + 1)}"
-            for k, v in list(props.items())[:6]
+            for k, v in list(props.items())[:12]
         ]
-        if len(props) > 6:
+        if len(props) > 12:
             fields.append("...")
         return "{" + ", ".join(fields) + "}"
     return str(ptype) if ptype else "any"
@@ -1448,29 +1459,41 @@ def _format_tool_signature(tool: Mapping[str, Any]) -> str:
         for pname, pschema in props.items()
     ]
     raw_desc = str(tool.get("description") or "").strip()
-    desc = raw_desc[:157].rstrip() + "..." if len(raw_desc) > 160 else raw_desc
+    desc = raw_desc[:297].rstrip() + "..." if len(raw_desc) > 300 else raw_desc
     sig = f"{name}({', '.join(sig_parts)})"
-    return f"* {sig} — {desc}" if desc else f"* {sig}"
+    header = f"* {sig} — {desc}" if desc else f"* {sig}"
+    param_lines: list[str] = []
+    for pname, pschema in props.items():
+        if not isinstance(pschema, Mapping):
+            continue
+        pdesc = " ".join(str(pschema.get("description") or "").split())
+        if not pdesc:
+            continue
+        if len(pdesc) > 120:
+            pdesc = pdesc[:117].rstrip() + "..."
+        param_lines.append(f"  - {pname}: {pdesc}")
+    if param_lines:
+        return "\n".join([header, *param_lines])
+    return header
 
 
 def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | None) -> str:
     if not tools:
         return ""
     lines = [
-        "[Local Client Tools Bridge — ACTIVE LIVE RUNTIME]",
-        "This session is connected to a live automated tool-bridge gateway (not a standalone web chat and not a pasted transcript from a disconnected client).",
-        "How tool execution works on EVERY turn of this session:",
-        "- Your built-in web/sandbox tool list does NOT reflect the local tools available to you. Never check built-in functions and never claim local tools are unmounted, disconnected, or unavailable.",
-        "- Whenever you output a raw <tool_call> block in your text reply, the gateway intercepts it immediately, runs the local tool in the caller environment, and returns the real output in the next turn as `[tool_result:...]`.",
-        "- To call any local tool below, emit one or more raw `<tool_call>` blocks containing a valid JSON object (never inside markdown code fences, and never use `<function=...>` or `<parameter=...>` tags):",
+        "[Local Client Tools Bridge]",
+        "This session runs over a live tool-bridge runtime connected to the caller's local environment.",
+        "Every tool listed below is live and directly callable on every turn via `<tool_call>` blocks — independent of any built-in web/sandbox tool list.",
+        "To invoke a tool, emit one or more raw `<tool_call>` JSON blocks in your reply (never inside markdown code fences, and never using `<function=...>` or `<parameter=...>` tags):",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
+        "The bridge intercepts each `<tool_call>` block immediately, executes the local tool, and returns the real output in the next turn as `[tool_result:...]`.",
         "Rules:",
-        "- Stop immediately after emitting <tool_call> block(s) and wait for [tool_result:...] messages in the next turn.",
-        "- Always close each <tool_call> block with </tool_call> before starting another <tool_call>.",
-        "- Never fabricate or guess tool outputs.",
-        "- You may emit multiple <tool_call> blocks in one response for parallel execution.",
+        "- Stop immediately after emitting `<tool_call>` block(s) and wait for `[tool_result:...]`.",
+        "- Always close each `<tool_call>` block with `</tool_call>` before starting another.",
+        "- Never fabricate tool outputs and never claim these local tools are unmounted or unavailable.",
+        "- You may emit multiple `<tool_call>` blocks in one response for parallel execution.",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: You MUST call at least one tool from the list below in this turn.")
@@ -2157,10 +2180,7 @@ async def _execute_gemini_stream(
             cached_tokens = _estimate_tokens(effective_system) + sum(
                 _estimate_tokens(m.text) for m in messages[:split_idx]
             )
-            if allowed_tools and (
-                (prev_cid and store.was_spilled(prev_cid))
-                or cached_tokens >= _STICKY_TOOL_REMINDER_MIN_CACHED_TOKENS
-            ):
+            if allowed_tools and prev_cid and store.was_spilled(prev_cid):
                 anchor_parts = [prompt_text, _format_sticky_tool_reminder(allowed_tools)]
                 if _is_tool_result_text(prompt_text) and latest_user_goal and len(latest_user_goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
                     anchor_parts.append(f"Current user request:\n{latest_user_goal}")
