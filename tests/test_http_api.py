@@ -3215,3 +3215,93 @@ def test_continuation_rejected_retries_fresh_with_full_history(monkeypatch, tmp_
         assert len(calls) == 3
         assert calls[1]["continuation"] == ("c_orig1234567890ab", "tok_1")
         assert calls[2]["continuation"] is None
+
+
+def test_process_session_midstream_replacement_retries_transient_error_and_avoids_splicing(monkeypatch, tmp_path):
+    assert http_api._is_transient_generation_failure(
+        "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+    )
+
+    attempts = [0]
+
+    async def fake_stream_ps(*, client, prompt, model, thinking_level, temporary=False, continuation=None, **kwargs):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            # Partial unclosed <tool_call> followed by 3x repeated upstream error replacement
+            yield SimpleNamespace(
+                text='<tool_call>\n{"name": "Read", "arguments": {"file_path": "/tmp/a',
+                thoughts="",
+                metadata=["c_err0000000000001", "r_1", "rc_1"],
+                images=[],
+                is_final=False,
+            )
+            for idx in range(3):
+                yield SimpleNamespace(
+                    text="I seem to be encountering an error. Can I try something else for you?",
+                    thoughts="",
+                    metadata=["c_err0000000000001", "r_1", "rc_1", "ps:tok_err"] if idx == 2 else ["c_err0000000000001", "r_1", "rc_1"],
+                    images=[],
+                    is_final=(idx == 2),
+                )
+            return
+        if attempts[0] == 2:
+            # Clean retry succeeds with valid tool call
+            yield SimpleNamespace(
+                text='<tool_call>\n{"name": "Read", "arguments": {"file_path": "/tmp/a.py"}}\n</tool_call>',
+                thoughts="",
+                metadata=["c_ok00000000000002", "r_2", "rc_2", "ps:tok_ok"],
+                images=[],
+                is_final=True,
+            )
+            return
+        # Attempt 3 (separate request): partial <tool_call> replaced by full clean rewrite
+        yield SimpleNamespace(
+            text='<tool_call>\n{"name": "Bash", "arguments": {"command": "echo partial',
+            thoughts="",
+            metadata=["c_rw00000000000003", "r_3", "rc_3"],
+            images=[],
+            is_final=False,
+        )
+        yield SimpleNamespace(
+            text="### Summary\nClean revised answer without partial tool call.",
+            thoughts="",
+            metadata=["c_rw00000000000003", "r_3", "rc_3", "ps:tok_rw"],
+            images=[],
+            is_final=True,
+        )
+
+    fake_client = SimpleNamespace(_running=True, build_label="boq_test")
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "_COMPLETED_FAILURE_BACKOFF_SECONDS", (0.0,))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    tools = [
+        {"name": "Read", "description": "Read file", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}},
+        {"name": "Bash", "description": "Run cmd", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
+    ]
+    with TestClient(http_api.create_app()) as tc:
+        r1 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "tools": tools,
+            "messages": [{"role": "user", "content": "Read /tmp/a.py"}],
+        })
+        assert r1.status_code == 200
+        assert attempts[0] == 2
+        assert r1.json()["stop_reason"] == "tool_use"
+        assert r1.json()["content"][0]["name"] == "Read"
+        assert r1.json()["content"][0]["input"] == {"file_path": "/tmp/a.py"}
+
+        r2 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "tools": tools,
+            "messages": [{"role": "user", "content": "Summarize"}],
+        })
+        assert r2.status_code == 200
+        assert attempts[0] == 3
+        text_out = r2.json()["content"][0]["text"]
+        assert text_out == "### Summary\nClean revised answer without partial tool call."
+        assert "<tool_call>" not in text_out

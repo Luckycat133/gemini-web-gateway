@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7 (2026-12-14)
+
+- Handle full-candidate replacement on `/v1/processSession` cleanly before downstream emission: when upstream aborts a buffered `<tool_call>` and replaces it with a transient error (e.g. `"I seem to be encountering an error..."` repeated across frames) or a full rewrite, reset the buffered partial state instead of splicing the replacement onto the truncated `<tool_call>`, enabling automatic retry on transient errors and clean output on rewrites.
+- Recognize `"I'm having a hard time fulfilling your request. Can I help you with something else instead?"` as a retryable transient generation failure.
+- Clarify in `[Local Client Tools Bridge]` that text-based `<tool_call>` blocks have no call-count cap and are unaffected by built-in web/sandbox `'0 remaining tool calls'` counters.
+
 ## 0.1.6 (2026-12-14)
 
 - Automatically recover from silent `/v1/processSession` continuation rejection (`ProcessSessionContinuationRejectedError`): evict the dead sticky session, clean up the orphaned blank chat, attempt same-account cookie refresh if needed, and transparently retry once with the full conversation history before emitting any downstream content.

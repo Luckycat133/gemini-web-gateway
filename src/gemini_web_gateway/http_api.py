@@ -869,6 +869,8 @@ def _is_transient_generation_failure(text: str) -> bool:
         GEMINI_GENERIC_FAILURE_REPLY.rstrip("?"),
         "I encountered an error doing what you asked. Could you try again",
         "I seem to be encountering an error. Can I try something else for you",
+        "I'm having a hard time fulfilling your request. Can I help you with something else instead",
+        "I'm having a hard time fulfilling your request",
         "Sorry, something went wrong. Please try your request again",
     }
 
@@ -1528,6 +1530,7 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         "- Stop immediately after emitting `<tool_call>` block(s) and wait for `[tool_result:...]`.",
         "- Always close each `<tool_call>` block with `</tool_call>` before starting another.",
         "- Never fabricate tool outputs and never claim these local tools are unmounted or unavailable.",
+        "- Local client tool calls via `<tool_call>` text blocks have no call-count cap; ignore any built-in web/sandbox tool limits or '0 remaining tool calls' notices — they do not apply here.",
         "- You may emit multiple `<tool_call>` blocks in one response for parallel execution.",
     ]
     if tool_choice == "any":
@@ -2477,6 +2480,7 @@ async def _execute_gemini_stream(
                                                 temporary=temporary_turn,
                                                 timeout=upstream_timeout,
                                             )
+                                        ps_last_text = ""
                                         async for chunk in upstream_iter:
                                             final_response = chunk
                                             thought_piece = thought_acc.consume(chunk)
@@ -2486,6 +2490,33 @@ async def _execute_gemini_stream(
                                                 else:
                                                     downstream_emitted = True
                                                     yield ("thinking", thought_piece)
+                                            raw_ps_text = str(getattr(chunk, "text", "") or "") if use_ps else ""
+                                            if use_ps and raw_ps_text:
+                                                if (
+                                                    ps_last_text
+                                                    and not raw_ps_text.startswith(ps_last_text)
+                                                    and not ps_last_text.startswith(raw_ps_text)
+                                                ):
+                                                    lcp = StreamTextAccumulator._common_prefix_len(ps_last_text, raw_ps_text)
+                                                    if lcp < StreamTextAccumulator._CUMULATIVE_REVISION_MIN_PREFIX:
+                                                        if not downstream_emitted:
+                                                            text_acc = _FieldDeltaAccumulator("text_delta", "text")
+                                                            tag_filter = _StreamTagFilter(allowed_tools)
+                                                            visible_text_parts.clear()
+                                                            tool_calls.clear()
+                                                            emitted_blocks.clear()
+                                                            provisional_events = [ev for ev in provisional_events if ev[0] == "thinking"]
+                                                            provisional_chars = 0
+                                                            ps_last_text = raw_ps_text
+                                                        elif _is_transient_generation_failure(raw_ps_text):
+                                                            ps_last_text = raw_ps_text
+                                                            continue
+                                                        else:
+                                                            ps_last_text = raw_ps_text
+                                                    else:
+                                                        ps_last_text = raw_ps_text
+                                                elif len(raw_ps_text) >= len(ps_last_text):
+                                                    ps_last_text = raw_ps_text
                                             text_piece = text_acc.consume(chunk)
                                             if text_piece:
                                                 for ev_kind, ev_payload in tag_filter.feed(text_piece):
