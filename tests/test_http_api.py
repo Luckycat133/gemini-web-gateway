@@ -3150,3 +3150,68 @@ def test_sticky_hit_survives_billing_header_churn_and_interleaved_tool_blocks(mo
         })
         assert r2.status_code == 200
         assert r2.headers["x-gemini-sticky-session"] == "hit"
+
+
+def test_continuation_rejected_retries_fresh_with_full_history(monkeypatch, tmp_path):
+    from gemini_web_core.services.process_session_transport import ProcessSessionContinuationRejectedError
+
+    calls: list[dict[str, object]] = []
+
+    async def fake_stream_ps(*, client, prompt, model, thinking_level, temporary=False, continuation=None, **kwargs):
+        calls.append({"prompt": prompt, "continuation": continuation})
+        if len(calls) == 1:
+            yield SimpleNamespace(
+                text="OK",
+                thoughts="",
+                metadata=["c_orig1234567890ab", "r_1", "rc_1", "ps:tok_1"],
+                images=[],
+                is_final=True,
+            )
+            return
+        if len(calls) == 2:
+            assert continuation == ("c_orig1234567890ab", "tok_1")
+            raise ProcessSessionContinuationRejectedError(
+                "rejected",
+                expected_cid="c_orig1234567890ab",
+                actual_cid="c_amnesia000000001",
+            )
+        assert continuation is None
+        assert "SECRET-9911" in prompt
+        yield SimpleNamespace(
+            text="SECRET-9911",
+            thoughts="",
+            metadata=["c_rebuilt123456789", "r_3", "rc_3", "ps:tok_3"],
+            images=[],
+            is_final=True,
+        )
+
+    fake_client = SimpleNamespace(_running=True, build_label="boq_test")
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+    monkeypatch.setattr(http_api, "try_auto_refresh_auth", AsyncMock(return_value=False))
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    with TestClient(http_api.create_app()) as tc:
+        r1 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "Remember SECRET-9911"}],
+        })
+        assert r1.status_code == 200
+        assert r1.json()["content"][0]["text"] == "OK"
+
+        r2 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "messages": [
+                {"role": "user", "content": "Remember SECRET-9911"},
+                {"role": "assistant", "content": [{"type": "text", "text": "OK"}]},
+                {"role": "user", "content": "What was the secret?"},
+            ],
+        })
+        assert r2.status_code == 200
+        assert r2.json()["content"][0]["text"] == "SECRET-9911"
+        assert len(calls) == 3
+        assert calls[1]["continuation"] == ("c_orig1234567890ab", "tok_1")
+        assert calls[2]["continuation"] is None

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6 (2026-12-14)
+
+- Automatically recover from silent `/v1/processSession` continuation rejection (`ProcessSessionContinuationRejectedError`): evict the dead sticky session, clean up the orphaned blank chat, attempt same-account cookie refresh if needed, and transparently retry once with the full conversation history before emitting any downstream content.
+
 ## 0.1.5 (2026-12-13)
 
 - Extend default sticky session idle TTL from 10 minutes (`600s`) to 1 hour (`3600s`) and double LRU checkpoint capacity (`128` -> `256`) so queued and interleaved multi-agent conversations keep warm sticky sessions without premature eviction.

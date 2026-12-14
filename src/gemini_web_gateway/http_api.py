@@ -63,6 +63,7 @@ from gemini_web_core.services.cleanup_scope import observe_cleanup_frames
 from gemini_web_core.services.process_session_transport import (
     ProcessSessionAttachmentError,
     ProcessSessionAttachmentScopeChanged,
+    ProcessSessionContinuationRejectedError,
     ProcessSessionUncertainError,
     extract_process_session_continuation,
     is_process_session_metadata,
@@ -2250,6 +2251,7 @@ async def _execute_gemini_stream(
         recorded = False
         downstream_emitted = False
         auth_refreshed = False
+        continuation_retried = False
         stability_retried = False
         code_1095_retries = 0
         used_process_session = False
@@ -2593,20 +2595,43 @@ async def _execute_gemini_stream(
                                     if isinstance(error, ProcessSessionUncertainError):
                                         await _retain_uncertain(error)
                                         raise
-                                    if isinstance(error, ProcessSessionAttachmentScopeChanged):
+                                    if isinstance(error, ProcessSessionContinuationRejectedError):
+                                        if not downstream_emitted and not continuation_retried:
+                                            continuation_retried = True
+                                            logger.warning(
+                                                "processSession continuation rejected; evicting sticky chat and retrying fresh endpoint=%s model=%s expected_cid=%s actual_cid=%s",
+                                                endpoint, model, error.expected_cid, error.actual_cid,
+                                            )
+                                            if error.actual_cid and error.actual_cid not in observed_cids:
+                                                observed_cids.append(error.actual_cid)
+                                            await _discard_attempt_chat(active_chat, final_response)
+                                            if not auth_refreshed:
+                                                with suppress(Exception):
+                                                    if await try_auto_refresh_auth(SDKAuthError(str(error))):
+                                                        auth_refreshed = True
+                                                        client = await limiter.acquire_slot_client(slot_id, reset=False)
+                                            active_chat = None
+                                            final_response = None
+                                            retry_requested = True
+                                            retry_fresh = True
+                                        else:
+                                            raise _ChatUpstreamError(str(error), original_error=error) from error
+                                    elif isinstance(error, ProcessSessionAttachmentScopeChanged):
                                         attachment_scope_changed = True
-                                    if isinstance(error, ProcessSessionAttachmentError):
                                         raise
-                                    if isinstance(error, _ChatUpstreamError):
+                                    elif isinstance(error, ProcessSessionAttachmentError):
                                         raise
-                                    if use_ps:
+                                    elif isinstance(error, _ChatUpstreamError):
+                                        raise
+                                    elif use_ps:
                                         raise _ChatUpstreamError(str(error), original_error=error) from error
-                                    classified = classify_exception(error)
-                                    if (
+                                    if retry_requested:
+                                        pass
+                                    elif (
                                         not auth_refreshed
                                         and not downstream_emitted
                                         and final_response is None
-                                        and classified.error is not None
+                                        and (classified := classify_exception(error)).error is not None
                                         and classified.error.code in {DomainErrorCode.AUTH_EXPIRED, DomainErrorCode.AUTH_REQUIRED}
                                         and await try_auto_refresh_auth(error)
                                     ):
