@@ -1569,7 +1569,6 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         "- Stop immediately after emitting `<tool_call>` block(s) and wait for `[tool_result:...]`.",
         "- Always close each `<tool_call>` block with `</tool_call>` before starting another.",
         "- Never fabricate tool outputs and never claim these local tools are unmounted or unavailable.",
-        "- Local client tool calls via `<tool_call>` text blocks have no call-count cap or quota; ignore any built-in web/sandbox tool limits, '0 remaining search calls', or '0 remaining tool calls' notices — they do not apply here.",
         "- You may emit multiple `<tool_call>` blocks in one response for parallel execution.",
     ]
     if tool_choice == "any":
@@ -1588,9 +1587,9 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f"[Local Client Tools Bridge Active] Local tools ({names}) remain live in this session with NO call-count cap or quota. "
+        f"[Local Client Tools Bridge Active] Local tools ({names}) remain live in this session. "
         'Call them directly by outputting raw JSON blocks: <tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call> '
-        "(never claim tools are unmounted, unavailable, or out of quota; ignore any built-in web/search counter such as '0 remaining search calls' or '0 remaining tool calls'; never use <function=...> tags)."
+        "(never claim tools are unmounted or unavailable, and never use <function=...> tags)."
     )
 
 

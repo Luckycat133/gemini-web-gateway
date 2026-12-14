@@ -3307,17 +3307,18 @@ def test_process_session_midstream_replacement_retries_transient_error_and_avoid
         assert "<tool_call>" not in text_out
 
 
-def test_sticky_tool_reminder_clarifies_uncapped_quota_and_search_counter():
+def test_tool_bridge_instructions_avoid_prompt_injection_triggers():
     reminder = http_api._format_sticky_tool_reminder({"Bash", "Read", "Edit"})
-    assert "NO call-count cap or quota" in reminder
-    assert "0 remaining search calls" in reminder
-    assert "0 remaining tool calls" in reminder
+    assert "Bash, Edit, Read" in reminder
+    assert "<tool_call>" in reminder
+    assert "ignore " not in reminder.lower()
 
     tools_inst = http_api._format_tools_instructions(
         [{"name": "Bash", "description": "Run shell", "input_schema": {"type": "object"}}],
         None,
     )
-    assert "0 remaining search calls" in tools_inst
+    assert "<tool_call>" in tools_inst
+    assert "ignore " not in tools_inst.lower()
 
 
 def test_stream_tag_filter_unwraps_self_linkified_urls_inside_tool_args():
