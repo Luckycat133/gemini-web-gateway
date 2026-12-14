@@ -1530,7 +1530,6 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         "- Stop immediately after emitting `<tool_call>` block(s) and wait for `[tool_result:...]`.",
         "- Always close each `<tool_call>` block with `</tool_call>` before starting another.",
         "- Never fabricate tool outputs and never claim these local tools are unmounted or unavailable.",
-        "- Local client tool calls via `<tool_call>` text blocks have no call-count cap; ignore any built-in web/sandbox tool limits or '0 remaining tool calls' notices — they do not apply here.",
         "- You may emit multiple `<tool_call>` blocks in one response for parallel execution.",
     ]
     if tool_choice == "any":

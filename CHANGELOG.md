@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.8 (2026-12-14)
+
+- Remove `"ignore any built-in ... limits"` wording from `[Local Client Tools Bridge]` after live verification showed it can trigger Gemini 4's prompt-injection classifier.
+
 ## 0.1.7 (2026-12-14)
 
 - Handle full-candidate replacement on `/v1/processSession` cleanly before downstream emission: when upstream aborts a buffered `<tool_call>` and replaces it with a transient error (e.g. `"I seem to be encountering an error..."` repeated across frames) or a full rewrite, reset the buffered partial state instead of splicing the replacement onto the truncated `<tool_call>`, enabling automatic retry on transient errors and clean output on rewrites.
