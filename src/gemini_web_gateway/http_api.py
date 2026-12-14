@@ -852,12 +852,31 @@ def _is_retryable_upstream_error(
     return False
 
 
+_TRANSIENT_FAILURE_PHRASES: tuple[str, ...] = (
+    GEMINI_GENERIC_FAILURE_REPLY.rstrip("?"),
+    "I encountered an error doing what you asked. Could you try again",
+    "I seem to be encountering an error. Can I try something else for you",
+    "I'm having a hard time fulfilling your request. Can I help you with something else instead",
+    "I'm having a hard time fulfilling your request",
+    "Sorry, something went wrong. Please try your request again",
+)
+_TRANSIENT_FAILURE_REPEAT_RE = re.compile(
+    r"\A(?:\s*(?:" + "|".join(re.escape(p) for p in _TRANSIENT_FAILURE_PHRASES) + r")[.?!]?\s*)+\Z",
+    re.IGNORECASE,
+)
+_TRANSIENT_FAILURE_SUFFIX_RE = re.compile(
+    r"(?:" + "|".join(re.escape(p) for p in _TRANSIENT_FAILURE_PHRASES) + r")[.?!]?\s*\Z",
+    re.IGNORECASE,
+)
+
+
 def _is_retryable_canned_refusal(text: str) -> bool:
     normalized = " ".join(text.split()).strip()
     if not normalized:
         return False
     return (
         normalized in _CANNED_REFUSAL_REPLIES
+        or _is_transient_generation_failure(normalized)
         or is_generation_failure_reply(normalized)
         or is_research_refusal_reply(normalized)
         or (len(normalized) <= _PROVISIONAL_BUFFER_MAX_CHARS and bool(_CANNED_REFUSAL_RE.match(normalized)))
@@ -865,14 +884,34 @@ def _is_retryable_canned_refusal(text: str) -> bool:
 
 
 def _is_transient_generation_failure(text: str) -> bool:
-    return " ".join(text.split()).rstrip(".?") in {
-        GEMINI_GENERIC_FAILURE_REPLY.rstrip("?"),
-        "I encountered an error doing what you asked. Could you try again",
-        "I seem to be encountering an error. Can I try something else for you",
-        "I'm having a hard time fulfilling your request. Can I help you with something else instead",
-        "I'm having a hard time fulfilling your request",
-        "Sorry, something went wrong. Please try your request again",
-    }
+    normalized = " ".join(text.split()).strip()
+    if not normalized:
+        return False
+    if normalized.rstrip(".?") in _TRANSIENT_FAILURE_PHRASES:
+        return True
+    if _TRANSIENT_FAILURE_REPEAT_RE.match(normalized):
+        return True
+    # Also catch an unclosed <tool_call> aborted mid-stream with a trailing Google error phrase.
+    lower = normalized.lower()
+    if "<tool_call" in lower and "</tool_call>" not in lower and _TRANSIENT_FAILURE_SUFFIX_RE.search(normalized):
+        return True
+    return False
+
+
+def _is_truncated_unclosed_tool_call(text: str) -> bool:
+    """Detect a mid-stream aborted <tool_call> block dumped as raw text without closing tag."""
+    stripped = text.strip()
+    if not stripped:
+        return False
+    lower = stripped.lower()
+    open_idx = lower.find("<tool_call")
+    if open_idx < 0:
+        return False
+    if "</tool_call>" in lower[open_idx:]:
+        return False
+    # Only treat as truncated tool-call failure when the reply is dominated by the unclosed call.
+    prefix = stripped[:open_idx].strip()
+    return len(prefix) <= _PROVISIONAL_BUFFER_MAX_CHARS
 
 
 def _extract_latest_user_text(messages: list[_PreparedMessage]) -> str:
@@ -1530,7 +1569,7 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         "- Stop immediately after emitting `<tool_call>` block(s) and wait for `[tool_result:...]`.",
         "- Always close each `<tool_call>` block with `</tool_call>` before starting another.",
         "- Never fabricate tool outputs and never claim these local tools are unmounted or unavailable.",
-        "- Local client tool calls via `<tool_call>` text blocks have no call-count cap; ignore any built-in web/sandbox tool limits or '0 remaining tool calls' notices — they do not apply here.",
+        "- Local client tool calls via `<tool_call>` text blocks have no call-count cap or quota; ignore any built-in web/sandbox tool limits, '0 remaining search calls', or '0 remaining tool calls' notices — they do not apply here.",
         "- You may emit multiple `<tool_call>` blocks in one response for parallel execution.",
     ]
     if tool_choice == "any":
@@ -1549,9 +1588,9 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f"[Local Client Tools Bridge Active] Local tools ({names}) remain live in this session. "
+        f"[Local Client Tools Bridge Active] Local tools ({names}) remain live in this session with NO call-count cap or quota. "
         'Call them directly by outputting raw JSON blocks: <tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call> '
-        "(never claim tools are unmounted or unavailable, and never use <function=...> tags)."
+        "(never claim tools are unmounted, unavailable, or out of quota; ignore any built-in web/search counter such as '0 remaining search calls' or '0 remaining tool calls'; never use <function=...> tags)."
     )
 
 
@@ -1973,6 +2012,23 @@ class _StreamTagFilter:
         re.DOTALL | re.IGNORECASE,
     )
     _CITE_MARKER_RE = re.compile(r"\[cite:\s*[0-9,\s]+\]")
+    _SELF_LINK_RE = re.compile(r"\[((?:https?://)[^\]\s]+)\]\(\1\)")
+
+    @classmethod
+    def _unwrap_self_links(cls, value: Any) -> Any:
+        """Undo Gemini Web auto-linkification `[url](url)` inside tool-call arguments."""
+        if isinstance(value, str):
+            prev = value
+            while True:
+                updated = cls._SELF_LINK_RE.sub(r"\1", prev)
+                if updated == prev:
+                    return updated
+                prev = updated
+        if isinstance(value, list):
+            return [cls._unwrap_self_links(item) for item in value]
+        if isinstance(value, dict):
+            return {k: cls._unwrap_self_links(v) for k, v in value.items()}
+        return value
 
     def _parse_tool_call_json(self, inner: str) -> dict[str, Any] | None:
         candidate = inner.strip()
@@ -1984,6 +2040,11 @@ class _StreamTagFilter:
                 candidate = candidate.rstrip()[:-3].strip()
         cleaned = self._CITE_MARKER_RE.sub("", candidate).strip()
         payload = self._try_load_json_dict(cleaned)
+        if payload is None:
+            unlinked = self._unwrap_self_links(cleaned)
+            if unlinked != cleaned:
+                payload = self._try_load_json_dict(unlinked)
+                cleaned = unlinked
         if payload is None:
             first_brace = cleaned.find("{")
             last_brace = cleaned.rfind("}")
@@ -2008,7 +2069,7 @@ class _StreamTagFilter:
         return {
             "id": f"toolu_{uuid.uuid4().hex[:24]}",
             "name": name,
-            "input": raw_args,
+            "input": self._unwrap_self_links(raw_args),
         }
 
     def _parse_tool_call_xml(self, candidate: str) -> dict[str, Any] | None:
@@ -2573,16 +2634,23 @@ async def _execute_gemini_stream(
                                         yield ("text", img_md)
 
                                     candidate_visible = "".join(visible_text_parts).strip()
+                                    truncated_tool_failure = (
+                                        bool(allowed_tools)
+                                        and not tool_calls
+                                        and not saved_images
+                                        and not downstream_emitted
+                                        and _is_truncated_unclosed_tool_call(candidate_visible)
+                                    )
                                     if (
                                         not tool_calls
                                         and not saved_images
-                                        and _is_retryable_canned_refusal(candidate_visible)
+                                        and (_is_retryable_canned_refusal(candidate_visible) or truncated_tool_failure)
                                     ):
                                         if (use_ps
                                                 and getattr(final_response, "is_final", False) is True
                                                 and not downstream_emitted
                                                 and not getattr(final_response, "images", None)
-                                                and _is_transient_generation_failure(candidate_visible)):
+                                                and (_is_transient_generation_failure(candidate_visible) or truncated_tool_failure)):
                                             attempts = completed_failure_retries + 1
                                             if limiter.is_process_session_cooling_down(model):
                                                 raise _ChatRetriesPaused(candidate_visible, model, attempts)

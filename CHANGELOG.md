@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.8 (2026-12-14)
+
+- Reinforce uncapped local `<tool_call>` quota guidance in `_format_sticky_tool_reminder` as well as `_format_tools_instructions`, explicitly instructing the model to ignore internal `'0 remaining search calls'` and `'0 remaining tool calls'` counters on multi-turn sticky sessions.
+- Unwrap Gemini Web verbatim self-linkification (`[https://...](https://...)`) recursively inside parsed `<tool_call>` JSON string arguments while preserving genuine markdown links (`[Label](url)`).
+- Catch repeated transient error sentences (`I seem to be encountering an error...` × N) and mid-stream truncated unclosed `<tool_call>` blocks before downstream flush so `/v1/processSession` cleanly discards and retries them instead of leaking broken `<tool_call>` text.
+
 ## 0.1.7 (2026-12-14)
 
 - Handle full-candidate replacement on `/v1/processSession` cleanly before downstream emission: when upstream aborts a buffered `<tool_call>` and replaces it with a transient error (e.g. `"I seem to be encountering an error..."` repeated across frames) or a full rewrite, reset the buffered partial state instead of splicing the replacement onto the truncated `<tool_call>`, enabling automatic retry on transient errors and clean output on rewrites.

@@ -3305,3 +3305,92 @@ def test_process_session_midstream_replacement_retries_transient_error_and_avoid
         text_out = r2.json()["content"][0]["text"]
         assert text_out == "### Summary\nClean revised answer without partial tool call."
         assert "<tool_call>" not in text_out
+
+
+def test_sticky_tool_reminder_clarifies_uncapped_quota_and_search_counter():
+    reminder = http_api._format_sticky_tool_reminder({"Bash", "Read", "Edit"})
+    assert "NO call-count cap or quota" in reminder
+    assert "0 remaining search calls" in reminder
+    assert "0 remaining tool calls" in reminder
+
+    tools_inst = http_api._format_tools_instructions(
+        [{"name": "Bash", "description": "Run shell", "input_schema": {"type": "object"}}],
+        None,
+    )
+    assert "0 remaining search calls" in tools_inst
+
+
+def test_stream_tag_filter_unwraps_self_linkified_urls_inside_tool_args():
+    flt = http_api._StreamTagFilter({"Edit", "Bash"})
+    raw = (
+        "<tool_call>\n"
+        '{"name": "Edit", "arguments": {"file_path": "/tmp/deck.js", '
+        '"old_string": "const u = \'[https://example.com/a](https://example.com/a)\';", '
+        '"new_string": "const u = \'[http://127.0.0.1:8080/status](http://127.0.0.1:8080/status)\'; // [Docs](https://example.com/docs)"}}\n'
+        "</tool_call>"
+    )
+    events = flt.feed(raw) + flt.finalize()
+    tool_events = [payload for kind, payload in events if kind == "tool_use"]
+    assert len(tool_events) == 1
+    args = tool_events[0]["input"]
+    assert args["old_string"] == "const u = 'https://example.com/a';"
+    assert args["new_string"] == "const u = 'http://127.0.0.1:8080/status'; // [Docs](https://example.com/docs)"
+
+
+def test_repeated_transient_failure_and_truncated_unclosed_tool_call_trigger_retry(monkeypatch, tmp_path):
+    assert http_api._is_transient_generation_failure(
+        "I seem to be encountering an error. Can I try something else for you?" * 3
+    ) is True
+    assert http_api._is_transient_generation_failure(
+        '<tool_call>{"name": "Read", "arguments": {"file_path": "/UsersI seem to be encountering an error. Can I try something else for you?'
+    ) is True
+    assert http_api._is_truncated_unclosed_tool_call(
+        '<tool_call>\n{"name": "Bash", "arguments": {"command": "echo hi'
+    ) is True
+    assert http_api._is_truncated_unclosed_tool_call("Normal long answer without tool call.") is False
+
+    attempts = [0]
+
+    async def fake_stream_ps(**kwargs):
+        attempts[0] += 1
+        if attempts[0] == 1:
+            # Truncated unclosed <tool_call> with no closing tag and no error suffix.
+            yield SimpleNamespace(
+                text='<tool_call>\n{"name": "Bash", "arguments": {"command": "python3 - <<\'PY\'\\nprint(1',
+                thoughts="",
+                metadata=["c_trunc000000001", "r_1", "rc_1", "ps:tok_1"],
+                images=[],
+                is_final=True,
+            )
+            return
+        yield SimpleNamespace(
+            text='<tool_call>\n{"name": "Bash", "arguments": {"command": "echo recovered"}}\n</tool_call>',
+            thoughts="",
+            metadata=["c_trunc000000002", "r_2", "rc_2", "ps:tok_2"],
+            images=[],
+            is_final=True,
+        )
+
+    fake_client = SimpleNamespace(_running=True, build_label="boq_test")
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "_COMPLETED_FAILURE_BACKOFF_SECONDS", (0.0,))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    tools = [
+        {"name": "Bash", "description": "Run shell", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}},
+    ]
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "tools": tools,
+            "messages": [{"role": "user", "content": "Run echo recovered"}],
+        })
+        assert resp.status_code == 200
+        assert attempts[0] == 2
+        assert resp.json()["stop_reason"] == "tool_use"
+        assert resp.json()["content"][0]["name"] == "Bash"
+        assert resp.json()["content"][0]["input"] == {"command": "echo recovered"}
