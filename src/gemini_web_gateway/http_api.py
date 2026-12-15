@@ -44,6 +44,7 @@ from gemini_auto_approver import __version__ as mac_app_approver_version
 from gemini_auto_approver import prefer_conversation_allow_enabled
 
 from . import __version__
+from .telemetry import GatewayTelemetry, QueueEntry, RequestRecord
 from gemini_web_core.client_wrapper import (
     cleanup_due_remote_chats,
     delete_remote_chat,
@@ -1094,6 +1095,8 @@ class _ConcurrencyLimiter:
         self._slot_queue: asyncio.Queue[int] = asyncio.Queue()
         for slot_id in range(self.max_concurrent):
             self._slot_queue.put_nowait(slot_id)
+        self._next_slot_id = self.max_concurrent
+        self._retired_slots = 0
         self._heavy_model_sem = asyncio.Semaphore(1)
         self._reinit_lock = asyncio.Lock()
         self._sg_1095_cooldown_until = 0.0
@@ -1104,6 +1107,7 @@ class _ConcurrencyLimiter:
         self._active = 0
         self._queued = 0
         self._rejected = 0
+        self._entries: OrderedDict[str, QueueEntry] = OrderedDict()
 
     def note_process_session_heavy_pace(self, seconds: float | None = None) -> None:
         wait = _ps_heavy_pace_seconds() if seconds is None else seconds
@@ -1163,16 +1167,91 @@ class _ConcurrencyLimiter:
                 self._ps_cooldown_until.pop(model, None)
         return active
 
-    def reserve(self) -> None:
+    def configure(
+        self,
+        *,
+        max_concurrent: int | None = None,
+        max_queued: int | None = None,
+        update_max_queued: bool = False,
+        queue_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Dynamically update concurrency and queue limits without disrupting in-flight requests."""
+        if max_concurrent is not None:
+            target = max(1, min(16, int(max_concurrent)))
+            delta = target - self.max_concurrent
+            if delta > 0:
+                reclaimed = min(delta, self._retired_slots)
+                self._retired_slots -= reclaimed
+                delta -= reclaimed
+                for _ in range(delta):
+                    self._slot_queue.put_nowait(self._next_slot_id)
+                    self._next_slot_id += 1
+            elif delta < 0:
+                to_remove = -delta
+                while to_remove > 0:
+                    try:
+                        self._slot_queue.get_nowait()
+                        to_remove -= 1
+                    except asyncio.QueueEmpty:
+                        break
+                self._retired_slots += to_remove
+            self.max_concurrent = target
+        if update_max_queued:
+            self.max_queued = None if (max_queued is None or max_queued < 0) else min(1000, int(max_queued))
+        if queue_timeout is not None:
+            self.queue_timeout = max(0.0, float(queue_timeout))
+        return {
+            "max_concurrency": self.max_concurrent,
+            "max_queue": self.max_queued,
+            "queue_timeout_seconds": self.queue_timeout,
+        }
+
+    def reserve(
+        self,
+        *,
+        request_id: str | None = None,
+        endpoint: str = "",
+        model: str = "",
+        thinking_level: str = "",
+    ) -> str:
         """Reserve a queue slot up front so overload rejects with 429/529 before streaming starts."""
         if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
             self._rejected += 1
             raise _GatewayOverloadedError()
         self._queued += 1
+        ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+        self._entries[ticket_id] = QueueEntry(
+            id=ticket_id,
+            endpoint=endpoint,
+            model=model,
+            thinking_level=thinking_level,
+            state="queued",
+            enqueued_at=time.time(),
+            enqueued_mono=time.monotonic(),
+        )
+        return ticket_id
 
-    def cancel_reservation(self) -> None:
+    def cancel_reservation(self, ticket_id: str | None = None) -> None:
         if self._queued > 0:
             self._queued -= 1
+        if ticket_id is not None:
+            self._entries.pop(ticket_id, None)
+
+    def queue_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        running: list[dict[str, Any]] = []
+        queued: list[dict[str, Any]] = []
+        for entry in self._entries.values():
+            item = entry.to_dict(now)
+            if entry.state == "running":
+                running.append(item)
+            else:
+                queued.append(item)
+        return {
+            "concurrency": self.snapshot(),
+            "running": running,
+            "queued": queued,
+        }
 
     async def acquire_slot_client(self, _slot_id: int, *, reset: bool = False) -> Any:
         """Return a manager-ready client, sharing initialization and its failures."""
@@ -1190,12 +1269,13 @@ class _ConcurrencyLimiter:
         self,
         *,
         reserved: bool = False,
+        ticket_id: str | None = None,
         model: str | None = None,
         serialized: bool | None = None,
         check_sg_cooldown: bool | None = None,
     ) -> AsyncIterator[int]:
         if not reserved:
-            self.reserve()
+            ticket_id = self.reserve(model=model or "")
         # Google rejects concurrent in-flight Pro (neon/carbon) turns across BOTH
         # StreamGenerate (code 1095) and /v1/processSession (backend error refusal),
         # while Hydrogen /v1/processSession runs safely in parallel in the remaining slot.
@@ -1246,6 +1326,10 @@ class _ConcurrencyLimiter:
                 slot_id = await self._slot_queue.get()
             self._queued = max(0, self._queued - 1)
             self._active += 1
+            if ticket_id is not None and (entry := self._entries.get(ticket_id)) is not None:
+                entry.state = "running"
+                entry.started_at = time.time()
+                entry.started_mono = time.monotonic()
             yield slot_id
         except asyncio.TimeoutError as exc:
             if slot_id is not None:
@@ -1258,9 +1342,14 @@ class _ConcurrencyLimiter:
                 self._queued = max(0, self._queued - 1)
             raise
         finally:
+            if ticket_id is not None:
+                self._entries.pop(ticket_id, None)
             if slot_id is not None:
                 self._active = max(0, self._active - 1)
-                self._slot_queue.put_nowait(slot_id)
+                if self._retired_slots > 0:
+                    self._retired_slots -= 1
+                else:
+                    self._slot_queue.put_nowait(slot_id)
             if heavy_acquired:
                 self._heavy_model_sem.release()
 
@@ -2246,13 +2335,14 @@ async def _execute_gemini_stream(
     base_url: str,
     one_shot: bool = False,
     temporary_chat: bool | None = None,
+    telemetry: GatewayTelemetry | None = None,
 ) -> tuple[bool, str | None, int, AsyncIterator[tuple[str, Any]]]:
     """Resolve sticky session + reserve concurrency slot, then yield normalized stream events."""
     if model in _SERIALIZED_STREAM_MODELS and not (process_session_enabled() and model in process_session_models()):
         cooldown_rem = limiter.stream_generate_cooldown_remaining()
         if cooldown_rem > 0:
             raise _StreamGenerateRateLimitedError(retry_after=max(1, int(cooldown_rem + 0.99)))
-    limiter.reserve()
+    ticket_id = limiter.reserve(endpoint=endpoint, model=model, thinking_level=thinking_level)
     cleanup_lease = store.cleanup_lease()
     try:
         system_hash = _sha256_text(effective_system)
@@ -2294,13 +2384,17 @@ async def _execute_gemini_stream(
         if cleanup_lease.owner is None and not cleanup_lease.cids:
             cleanup_lease.owner = current_account_key()
     except BaseException:
-        limiter.cancel_reservation()
+        limiter.cancel_reservation(ticket_id)
         await cleanup_lease.release()
         raise
+
+    total_input_tokens_est = _estimate_tokens(effective_system) + sum(_estimate_tokens(m.text) for m in messages)
 
     async def run_stream_locked() -> AsyncGenerator[tuple[str, Any], None]:
         nonlocal client, prev_cid, existing_meta, prompt_text, attach_msgs
         started = time.monotonic()
+        slot_acquired_at: float | None = None
+        telemetry_recorded = False
         upstream_timeout = _upstream_timeout(thinking_level, model=model)
         thought_acc = _FieldDeltaAccumulator("thoughts_delta", "thoughts")
         visible_text_parts: list[str] = []
@@ -2471,6 +2565,7 @@ async def _execute_gemini_stream(
                                 raise _ChatUpstreamError(completed_failure_error, completed_failure=True)
                             async with limiter.slot(
                                 reserved=use_reserved,
+                                ticket_id=ticket_id if use_reserved else None,
                                 model=model,
                                 # Native text uploads borrow the shared SDK session.
                                 # SG error handling may close it, so uploads must
@@ -2479,6 +2574,8 @@ async def _execute_gemini_stream(
                                 serialized=(not use_ps_hint) or bool(file_paths) or (model in _SERIALIZED_STREAM_MODELS),
                                 check_sg_cooldown=not use_ps_hint,
                             ) as slot_id:
+                                if slot_acquired_at is None:
+                                    slot_acquired_at = time.monotonic()
                                 if not getattr(client, "_running", True):
                                     client = await limiter.acquire_slot_client(slot_id)
                                 if completed_failure_error is not None and current_account_key() != cleanup_lease.owner:
@@ -2656,9 +2753,14 @@ async def _execute_gemini_stream(
                                             if completed_failure_retries >= len(_COMPLETED_FAILURE_BACKOFF_SECONDS):
                                                 # One exhausted request already represents four failed generations.
                                                 cooldown = limiter.note_process_session_failure(model, threshold=1)
+                                                fail_reason = (
+                                                    "truncated_tool_call"
+                                                    if truncated_tool_failure
+                                                    else candidate_visible[:80].replace("\n", " ")
+                                                )
                                                 logger.warning(
-                                                    "Chat retries exhausted endpoint=%s model=%s attempts=%d retry_cooldown_s=%.0f",
-                                                    endpoint, model, attempts, cooldown,
+                                                    "Chat retries exhausted endpoint=%s model=%s attempts=%d retry_cooldown_s=%.0f reason=%r",
+                                                    endpoint, model, attempts, cooldown, fail_reason,
                                                 )
                                                 raise _ChatRetriesPaused(candidate_visible, model, attempts)
                                             completed_failure_error = candidate_visible
@@ -2666,9 +2768,14 @@ async def _execute_gemini_stream(
                                             retry_requested = retry_fresh = True
                                             retry_delay = _COMPLETED_FAILURE_BACKOFF_SECONDS[completed_failure_retries]
                                             completed_failure_retries += 1
+                                            fail_reason = (
+                                                "truncated_tool_call"
+                                                if truncated_tool_failure
+                                                else candidate_visible[:80].replace("\n", " ")
+                                            )
                                             logger.warning(
-                                                "Retrying confirmed Chat generation failure attempt=%d backoff=%.0fs endpoint=%s model=%s",
-                                                completed_failure_retries, retry_delay, endpoint, model,
+                                                "Retrying confirmed Chat generation failure attempt=%d backoff=%.0fs endpoint=%s model=%s reason=%r",
+                                                completed_failure_retries, retry_delay, endpoint, model, fail_reason,
                                             )
                                         else:
                                             raise _ChatUpstreamError(candidate_visible, completed_failure=True)
@@ -2871,12 +2978,40 @@ async def _execute_gemini_stream(
                 recorded = True
 
             elapsed_ms = int((time.monotonic() - started) * 1000)
+            wait_ms = int((slot_acquired_at - started) * 1000) if slot_acquired_at is not None else 0
+            transport_label = "process_session" if used_process_session else "stream_generate"
+            if telemetry is not None and not telemetry_recorded:
+                telemetry_recorded = True
+                out_tokens_est = _estimate_tokens(full_visible) + sum(
+                    _estimate_tokens(json.dumps(call.get("input", {}), ensure_ascii=False))
+                    for call in tool_calls
+                )
+                telemetry.record(
+                    RequestRecord(
+                        id=ticket_id,
+                        timestamp=time.time(),
+                        endpoint=endpoint,
+                        model=model,
+                        thinking_level=thinking_level,
+                        transport=transport_label,
+                        temporary=used_temporary,
+                        sticky_hit=sticky_hit,
+                        tools_count=len(allowed_tools),
+                        tool_calls_count=len(tool_calls),
+                        input_tokens_est=total_input_tokens_est,
+                        output_tokens_est=out_tokens_est,
+                        cached_tokens_est=min(cached_tokens, total_input_tokens_est) if sticky_hit else 0,
+                        wait_ms=max(0, wait_ms),
+                        elapsed_ms=max(0, elapsed_ms),
+                        status="ok",
+                    )
+                )
             logger.info(
                 "gateway_request endpoint=%s model=%s thinking=%s transport=%s temporary=%d sticky=%s tools=%d tool_calls=%d elapsed_ms=%d",
                 endpoint,
                 model,
                 thinking_level,
-                "process_session" if used_process_session else "stream_generate",
+                transport_label,
                 1 if used_temporary else 0,
                 "hit" if sticky_hit else "miss",
                 len(allowed_tools),
@@ -2898,9 +3033,38 @@ async def _execute_gemini_stream(
                     ],
                 },
             )
+        except Exception as err:
+            if telemetry is not None and not telemetry_recorded:
+                telemetry_recorded = True
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                wait_ms = int((slot_acquired_at - started) * 1000) if slot_acquired_at is not None else 0
+                status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=False)
+                telemetry.record(
+                    RequestRecord(
+                        id=ticket_id,
+                        timestamp=time.time(),
+                        endpoint=endpoint,
+                        model=model,
+                        thinking_level=thinking_level,
+                        transport="process_session" if used_process_session else "stream_generate",
+                        temporary=used_temporary,
+                        sticky_hit=sticky_hit,
+                        tools_count=len(allowed_tools),
+                        tool_calls_count=len(tool_calls),
+                        input_tokens_est=total_input_tokens_est,
+                        output_tokens_est=0,
+                        cached_tokens_est=min(cached_tokens, total_input_tokens_est) if sticky_hit else 0,
+                        wait_ms=max(0, wait_ms),
+                        elapsed_ms=max(0, elapsed_ms),
+                        status="error",
+                        error_type=err_type or type(err).__name__,
+                        error_code=str(status_code),
+                    )
+                )
+            raise
         finally:
             if not reservation_consumed:
-                limiter.cancel_reservation()
+                limiter.cancel_reservation(ticket_id)
             cleanup_targets = []
             if not recorded and not attachment_scope_changed and not generation_uncertain:
                 protected_cid = prev_cid if existing_meta is not None else None
@@ -2927,7 +3091,7 @@ async def _execute_gemini_stream(
                         yield event
         finally:
             if not entered:
-                limiter.cancel_reservation()
+                limiter.cancel_reservation(ticket_id)
             await cleanup_lease.release()
 
     return sticky_hit, prev_cid, cached_tokens, run_stream()
@@ -2941,6 +3105,7 @@ def create_app() -> Starlette:
         max_queued=_max_queue(),
         queue_timeout=_queue_timeout(),
     )
+    telemetry = GatewayTelemetry()
     media_dir = _media_dir()
 
     def _chat_error(err: Exception, *, anthropic: bool) -> tuple[int, dict[str, Any], dict[str, str]]:
@@ -3022,6 +3187,105 @@ def create_app() -> Starlette:
             "sticky_misses": store.misses,
             "concurrency": limiter.snapshot(),
         })
+
+    async def gateway_queue(_request: Request) -> JSONResponse:
+        return JSONResponse(limiter.queue_snapshot())
+
+    def _gateway_config_payload() -> dict[str, Any]:
+        summary = gateway_runtime_summary()
+        return {
+            "max_concurrency": limiter.max_concurrent,
+            "max_queue": limiter.max_queued,
+            "queue_timeout_seconds": limiter.queue_timeout,
+            "temporary_chat": summary["temporary_chat"],
+            "prompt_cache_ttl_seconds": int(store.idle_ttl_seconds),
+            "process_session_models": summary["process_session_models"],
+            "process_session_max_prompt_bytes": summary["process_session_max_prompt_bytes"],
+            "chat_only": summary["chat_only"],
+            "web_task_approvals_enabled": web_task_approvals_enabled(),
+            "mac_app_approvals_enabled": mac_app_approvals_enabled(),
+        }
+
+    async def gateway_get_config(_request: Request) -> JSONResponse:
+        return JSONResponse(_gateway_config_payload())
+
+    async def gateway_patch_config(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}},
+                status_code=400,
+            )
+        if not isinstance(body, Mapping):
+            return JSONResponse(
+                {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}},
+                status_code=400,
+            )
+        max_conc: int | None = None
+        if "max_concurrency" in body:
+            raw_mc = body["max_concurrency"]
+            if type(raw_mc) is not int or not (1 <= raw_mc <= 16):
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "max_concurrency must be an integer between 1 and 16"}},
+                    status_code=400,
+                )
+            max_conc = raw_mc
+        update_mq = "max_queue" in body
+        max_q: int | None = None
+        if update_mq:
+            raw_mq = body["max_queue"]
+            if raw_mq is not None and (type(raw_mq) is not int or not (0 <= raw_mq <= 1000)):
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "max_queue must be null (unbounded) or an integer between 0 and 1000"}},
+                    status_code=400,
+                )
+            max_q = raw_mq
+        q_timeout: float | None = None
+        if "queue_timeout_seconds" in body:
+            raw_qt = body["queue_timeout_seconds"]
+            if isinstance(raw_qt, bool) or not isinstance(raw_qt, (int, float)) or raw_qt < 0 or raw_qt > 3600:
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "queue_timeout_seconds must be a number between 0 and 3600"}},
+                    status_code=400,
+                )
+            q_timeout = float(raw_qt)
+        limiter.configure(
+            max_concurrent=max_conc,
+            max_queued=max_q,
+            update_max_queued=update_mq,
+            queue_timeout=q_timeout,
+        )
+        return JSONResponse(_gateway_config_payload())
+
+    async def gateway_stats(_request: Request) -> JSONResponse:
+        stats = telemetry.stats_snapshot()
+        return JSONResponse(
+            {
+                **stats,
+                "version": __version__,
+                "sticky": {
+                    "sessions": store.active_count,
+                    "chats": store.chat_count,
+                    "hits": store.hits,
+                    "misses": store.misses,
+                    "ttl_seconds": int(store.idle_ttl_seconds),
+                },
+                "concurrency": limiter.snapshot(),
+                "process_session_cooldowns": limiter.process_session_cooldowns(),
+            }
+        )
+
+    async def gateway_requests(request: Request) -> JSONResponse:
+        raw_limit = request.query_params.get("limit", "50")
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            limit = 50
+        model_filter = request.query_params.get("model")
+        status_filter = request.query_params.get("status")
+        items = telemetry.recent_requests(limit=limit, model=model_filter, status=status_filter)
+        return JSONResponse({"count": len(items), "requests": items})
 
     async def list_models(_request: Request) -> JSONResponse:
         return JSONResponse({"object": "list", "data": list(_ADVERTISED_MODELS)})
@@ -3115,6 +3379,7 @@ def create_app() -> Starlette:
                 base_url=base_url,
                 one_shot=one_shot,
                 temporary_chat=temporary_chat,
+                telemetry=telemetry,
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=True)
@@ -3364,6 +3629,7 @@ def create_app() -> Starlette:
                 base_url=base_url,
                 one_shot=one_shot,
                 temporary_chat=temporary_chat,
+                telemetry=telemetry,
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=False)
@@ -3654,6 +3920,11 @@ def create_app() -> Starlette:
         routes=[
             Route("/api/hello", hello, methods=["GET", "HEAD"]),
             Route("/health", health, methods=["GET"]),
+            Route("/v1/gateway/queue", gateway_queue, methods=["GET"]),
+            Route("/v1/gateway/config", gateway_get_config, methods=["GET"]),
+            Route("/v1/gateway/config", gateway_patch_config, methods=["PATCH"]),
+            Route("/v1/gateway/stats", gateway_stats, methods=["GET"]),
+            Route("/v1/gateway/requests", gateway_requests, methods=["GET"]),
             Route("/v1/models", list_models, methods=["GET"]),
             Route("/v1/models/{model_id:path}", get_model, methods=["GET"]),
             Route("/v1/quota", quota, methods=["GET"]),

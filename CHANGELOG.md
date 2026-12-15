@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.9 (2026-12-15)
+
+- Add local Control Plane endpoints for desktop apps, dashboards, and community Web/TUI clients:
+  - `GET /v1/gateway/queue`: live snapshot of currently running and queued requests with wait/elapsed timings.
+  - `GET /v1/gateway/config` and `PATCH /v1/gateway/config`: dynamically inspect and adjust `max_concurrency` (`1..16`), `max_queue` (`null` for unbounded or `0..1000`), and `queue_timeout_seconds` at runtime without restarting or interrupting in-flight requests.
+  - `GET /v1/gateway/stats` and `GET /v1/gateway/requests`: aggregate + per-model usage counters and a sanitized in-memory ring buffer of recent requests (zero prompt/response content).
+- Include sanitized `reason=` snippets on `Retrying confirmed Chat generation failure` and `Chat retries exhausted` warning logs for faster upstream diagnostics.
+
 ## 0.1.8 (2026-12-14)
 
 - Unwrap Gemini Web verbatim self-linkification (`[https://...](https://...)`) recursively inside parsed `<tool_call>` JSON string arguments while preserving genuine markdown links (`[Label](url)`).
