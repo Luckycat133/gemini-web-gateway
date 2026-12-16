@@ -5,7 +5,7 @@ from importlib.metadata import PackageNotFoundError, version
 try:
     __version__ = version("gemini-web-gateway")
 except PackageNotFoundError:
-    __version__ = "0.1.8"
+    __version__ = "0.1.10"
 
 from .http_api import create_app, gateway_runtime_summary
 

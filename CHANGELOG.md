@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.10 (2026-12-16)
+
+- Prevent queue starvation and ghost slot hogging under serialized heavy-model (`neon`/`carbon`) traffic:
+  - Detect client disconnects (`request.is_disconnected()`) while waiting in `_ConcurrencyLimiter.slot(...)`, during retry backoffs, and during non-streaming requests (`stream=false`), immediately cancelling abandoned requests so they release the heavy-model semaphore instead of running zombie retries.
+  - Cap confirmed-failure retries from 3 retries (4 attempts) to 2 retries (3 attempts) and enforce a shared total retry execution budget (`GEMINI_API_TOTAL_RETRY_BUDGET_SECONDS`, default `max(240s, upstream_timeout)`) so one failing request can no longer hold the serialized heavy-model lane for 800s+.
+  - Preserve `endpoint` and `thinking_level` on retried queue tickets in `GET /v1/gateway/queue`.
+- Close timeout/cancellation observability blind spots:
+  - Record `asyncio.CancelledError` as `status="error"`, `error_type="client_cancelled"`, `error_code="499"` in `/v1/gateway/stats` & `/v1/gateway/requests` and emit `WARNING` logs (`gateway_request_cancelled`).
+  - Emit `gateway_slow_request` `WARNING` logs whenever `wait_ms >= 60s` or `elapsed_ms >= 180s`.
+  - Expose `oldest_running_ms`, `oldest_queued_ms`, and `degraded_reasons` on `/health` and `/v1/gateway/queue` (switching `/health` `status` to `"degraded"` when queued wait `>= 120s` or running turn `>= 240s`).
+
 ## 0.1.9 (2026-12-15)
 
 - Add local Control Plane endpoints for desktop apps, dashboards, and community Web/TUI clients:

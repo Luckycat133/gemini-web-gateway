@@ -820,7 +820,7 @@ def test_native_http_chat_never_changes_transport_after_failure_or_cooldown(monk
     original_sleep = asyncio.sleep
 
     async def skip_retry_wait(delay):
-        await original_sleep(0 if delay in {2.0, 5.0, 10.0} else delay)
+        await original_sleep(0 if delay in {1.0, 2.0, 5.0, 10.0} else delay)
 
     monkeypatch.setattr(http_api.asyncio, "sleep", skip_retry_wait)
 
@@ -851,7 +851,7 @@ def test_native_http_chat_never_changes_transport_after_failure_or_cooldown(monk
                     assert response.headers["x-should-retry"] == "false"
                 else:
                     assert "x-should-retry" not in response.headers
-    assert len(calls) == (5 if outcome == "refusal" else 2)
+    assert len(calls) == (4 if outcome == "refusal" else 2)
     assert all(call["model"] == model for call in calls)
     assert sdk_calls == []
 

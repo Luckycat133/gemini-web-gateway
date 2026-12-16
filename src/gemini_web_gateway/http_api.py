@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 import hashlib
@@ -101,7 +101,12 @@ _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
 _DEFAULT_CONTEXT_FILE_BYTES = 512000
 _DEFAULT_INLINE_PROMPT_MAX_BYTES = 700000
 _CODE_1095_BACKOFF_SECONDS = (2.0,)
-_COMPLETED_FAILURE_BACKOFF_SECONDS = (2.0, 5.0, 10.0)
+_COMPLETED_FAILURE_BACKOFF_SECONDS = (2.0, 5.0)
+_DISCONNECT_POLL_SECONDS = 1.0
+_SLOW_WAIT_WARNING_MS = 60_000
+_SLOW_ELAPSED_WARNING_MS = 180_000
+_HEALTH_DEGRADED_QUEUED_MS = 120_000
+_HEALTH_DEGRADED_RUNNING_MS = 240_000
 _CODE_1095_PACE_SECONDS = 4.0
 _CODE_1095_COOLDOWN_SECONDS = 20.0
 _PS_FAILURE_THRESHOLD = 2
@@ -768,6 +773,119 @@ def _upstream_timeout(thinking_level: str = "medium", model: str = "hydrogen") -
     return base
 
 
+def _total_retry_budget_seconds(upstream_timeout: float) -> float:
+    """Cap cumulative execution time spent retrying confirmed generation failures."""
+    raw = os.environ.get("GEMINI_API_TOTAL_RETRY_BUDGET_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = 0.0
+        if not math.isfinite(parsed) or parsed <= 0:
+            return 0.0
+        return parsed
+    return max(240.0, upstream_timeout) if upstream_timeout > 0 else 300.0
+
+
+async def _await_or_disconnect(
+    awaitable: Awaitable[Any],
+    *,
+    deadline: float | None = None,
+    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+) -> Any:
+    """Await a semaphore/queue acquisition while checking for client disconnect and deadline."""
+    if is_disconnected is None:
+        if deadline is not None:
+            return await asyncio.wait_for(awaitable, timeout=max(0.001, deadline - time.monotonic()))
+        return await awaitable
+
+    if await is_disconnected():
+        if hasattr(awaitable, "close"):
+            with suppress(Exception):
+                awaitable.close()  # type: ignore[union-attr]
+        raise asyncio.CancelledError("Client disconnected while waiting in gateway queue")
+
+    task = asyncio.ensure_future(awaitable)
+    try:
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                wait_s = min(_DISCONNECT_POLL_SECONDS, remaining)
+            else:
+                wait_s = _DISCONNECT_POLL_SECONDS
+            done, _ = await asyncio.wait({task}, timeout=max(0.001, wait_s))
+            if task in done:
+                return task.result()
+            if await is_disconnected():
+                raise asyncio.CancelledError("Client disconnected while waiting in gateway queue")
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        raise
+
+
+async def _sleep_or_disconnect(
+    seconds: float,
+    *,
+    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+) -> None:
+    """Sleep for up to ``seconds``, aborting promptly if the HTTP client disconnects."""
+    if seconds <= 0:
+        return
+    if is_disconnected is None:
+        await asyncio.sleep(seconds)
+        return
+    end = time.monotonic() + seconds
+    while True:
+        if await is_disconnected():
+            raise asyncio.CancelledError("Client disconnected during gateway backoff")
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(_DISCONNECT_POLL_SECONDS, remaining))
+
+
+async def _collect_events_with_disconnect(
+    events: AsyncIterator[tuple[str, Any]],
+    *,
+    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+) -> list[tuple[str, Any]]:
+    """Consume non-streaming events while cancelling promptly if the HTTP caller disconnects."""
+    collected: list[tuple[str, Any]] = []
+
+    async def _consume() -> None:
+        async with aclosing(events) as stream:
+            async for item in stream:
+                collected.append(item)
+
+    if is_disconnected is None:
+        await _consume()
+        return collected
+
+    consumer = asyncio.create_task(_consume())
+    try:
+        while True:
+            done, _ = await asyncio.wait({consumer}, timeout=_DISCONNECT_POLL_SECONDS)
+            if consumer in done:
+                consumer.result()
+                return collected
+            if await is_disconnected():
+                consumer.cancel()
+                with suppress(asyncio.CancelledError):
+                    await consumer
+                raise asyncio.CancelledError("Client disconnected before non-streaming response completed")
+    except BaseException:
+        if not consumer.done():
+            consumer.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await consumer
+        raise
+
+
 def _context_file_bytes() -> int:
     raw = os.environ.get("GEMINI_API_CONTEXT_FILE_BYTES", "").strip()
     if not raw:
@@ -1237,6 +1355,26 @@ class _ConcurrencyLimiter:
         if ticket_id is not None:
             self._entries.pop(ticket_id, None)
 
+    def health_signals(self) -> dict[str, Any]:
+        now = time.monotonic()
+        oldest_running_ms = 0
+        oldest_queued_ms = 0
+        for entry in self._entries.values():
+            if entry.state == "running" and entry.started_mono is not None:
+                oldest_running_ms = max(oldest_running_ms, int((now - entry.started_mono) * 1000))
+            elif entry.state != "running":
+                oldest_queued_ms = max(oldest_queued_ms, int((now - entry.enqueued_mono) * 1000))
+        degraded_reasons: list[str] = []
+        if oldest_queued_ms >= _HEALTH_DEGRADED_QUEUED_MS:
+            degraded_reasons.append("queue_wait_high")
+        if oldest_running_ms >= _HEALTH_DEGRADED_RUNNING_MS:
+            degraded_reasons.append("request_slow")
+        return {
+            "oldest_running_ms": oldest_running_ms,
+            "oldest_queued_ms": oldest_queued_ms,
+            "degraded_reasons": degraded_reasons,
+        }
+
     def queue_snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
         running: list[dict[str, Any]] = []
@@ -1247,10 +1385,14 @@ class _ConcurrencyLimiter:
                 running.append(item)
             else:
                 queued.append(item)
+        signals = self.health_signals()
         return {
             "concurrency": self.snapshot(),
             "running": running,
             "queued": queued,
+            "oldest_running_ms": signals["oldest_running_ms"],
+            "oldest_queued_ms": signals["oldest_queued_ms"],
+            "degraded_reasons": signals["degraded_reasons"],
         }
 
     async def acquire_slot_client(self, _slot_id: int, *, reset: bool = False) -> Any:
@@ -1270,12 +1412,15 @@ class _ConcurrencyLimiter:
         *,
         reserved: bool = False,
         ticket_id: str | None = None,
+        endpoint: str = "",
         model: str | None = None,
+        thinking_level: str = "",
         serialized: bool | None = None,
         check_sg_cooldown: bool | None = None,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[int]:
         if not reserved:
-            ticket_id = self.reserve(model=model or "")
+            ticket_id = self.reserve(endpoint=endpoint, model=model or "", thinking_level=thinking_level)
         # Google rejects concurrent in-flight Pro (neon/carbon) turns across BOTH
         # StreamGenerate (code 1095) and /v1/processSession (backend error refusal),
         # while Hydrogen /v1/processSession runs safely in parallel in the remaining slot.
@@ -1286,13 +1431,11 @@ class _ConcurrencyLimiter:
         deadline = (time.monotonic() + self.queue_timeout) if self.queue_timeout > 0 else None
         try:
             if need_serial:
-                if deadline is not None:
-                    await asyncio.wait_for(
-                        self._heavy_model_sem.acquire(),
-                        timeout=max(0.001, deadline - time.monotonic()),
-                    )
-                else:
-                    await self._heavy_model_sem.acquire()
+                await _await_or_disconnect(
+                    self._heavy_model_sem.acquire(),
+                    deadline=deadline,
+                    is_disconnected=is_disconnected,
+                )
                 heavy_acquired = True
                 if need_sg_cooldown:
                     cooldown_rem = self.stream_generate_cooldown_remaining()
@@ -1304,9 +1447,9 @@ class _ConcurrencyLimiter:
                             rem_wait = deadline - time.monotonic()
                             if rem_wait <= 0:
                                 raise asyncio.TimeoutError()
-                            await asyncio.sleep(min(pace_rem, rem_wait))
+                            await _sleep_or_disconnect(min(pace_rem, rem_wait), is_disconnected=is_disconnected)
                         else:
-                            await asyncio.sleep(pace_rem)
+                            await _sleep_or_disconnect(pace_rem, is_disconnected=is_disconnected)
                 else:
                     ps_pace_rem = self._ps_heavy_pace_until - time.monotonic()
                     if ps_pace_rem > 0:
@@ -1314,16 +1457,14 @@ class _ConcurrencyLimiter:
                             rem_wait = deadline - time.monotonic()
                             if rem_wait <= 0:
                                 raise asyncio.TimeoutError()
-                            await asyncio.sleep(min(ps_pace_rem, rem_wait))
+                            await _sleep_or_disconnect(min(ps_pace_rem, rem_wait), is_disconnected=is_disconnected)
                         else:
-                            await asyncio.sleep(ps_pace_rem)
-            if deadline is not None:
-                slot_id = await asyncio.wait_for(
-                    self._slot_queue.get(),
-                    timeout=max(0.001, deadline - time.monotonic()),
-                )
-            else:
-                slot_id = await self._slot_queue.get()
+                            await _sleep_or_disconnect(ps_pace_rem, is_disconnected=is_disconnected)
+            slot_id = await _await_or_disconnect(
+                self._slot_queue.get(),
+                deadline=deadline,
+                is_disconnected=is_disconnected,
+            )
             self._queued = max(0, self._queued - 1)
             self._active += 1
             if ticket_id is not None and (entry := self._entries.get(ticket_id)) is not None:
@@ -2336,6 +2477,7 @@ async def _execute_gemini_stream(
     one_shot: bool = False,
     temporary_chat: bool | None = None,
     telemetry: GatewayTelemetry | None = None,
+    is_disconnected: Callable[[], Awaitable[bool]] | None = None,
 ) -> tuple[bool, str | None, int, AsyncIterator[tuple[str, Any]]]:
     """Resolve sticky session + reserve concurrency slot, then yield normalized stream events."""
     if model in _SERIALIZED_STREAM_MODELS and not (process_session_enabled() and model in process_session_models()):
@@ -2566,13 +2708,16 @@ async def _execute_gemini_stream(
                             async with limiter.slot(
                                 reserved=use_reserved,
                                 ticket_id=ticket_id if use_reserved else None,
+                                endpoint=endpoint,
                                 model=model,
+                                thinking_level=thinking_level,
                                 # Native text uploads borrow the shared SDK session.
                                 # SG error handling may close it, so uploads must
                                 # share its lane even for Hydrogen. Fileless PS
                                 # retains its independent WebChannel concurrency.
                                 serialized=(not use_ps_hint) or bool(file_paths) or (model in _SERIALIZED_STREAM_MODELS),
                                 check_sg_cooldown=not use_ps_hint,
+                                is_disconnected=is_disconnected,
                             ) as slot_id:
                                 if slot_acquired_at is None:
                                     slot_acquired_at = time.monotonic()
@@ -2615,6 +2760,12 @@ async def _execute_gemini_stream(
                                     )
                                     cleanup_ctx = observe_cleanup_frames(_on_observed_identity)
                                     with stream_ctx, cleanup_ctx:
+                                        attempt_timeout = upstream_timeout
+                                        if completed_failure_retries > 0 and slot_acquired_at is not None:
+                                            retry_budget = _total_retry_budget_seconds(upstream_timeout)
+                                            if retry_budget > 0:
+                                                rem_budget = max(30.0, retry_budget - (time.monotonic() - slot_acquired_at))
+                                                attempt_timeout = min(upstream_timeout, rem_budget) if upstream_timeout > 0 else rem_budget
                                         if use_ps:
                                             upstream_iter: AsyncIterator[Any] = _stream_process_session(
                                                 client=client,
@@ -2624,7 +2775,7 @@ async def _execute_gemini_stream(
                                                 thinking_level=thinking_level,
                                                 temporary=temporary_turn,
                                                 continuation=extract_process_session_continuation(existing_meta),
-                                                timeout=upstream_timeout,
+                                                timeout=attempt_timeout,
                                                 first_content_timeout=None,
                                             )
                                         else:
@@ -2635,7 +2786,7 @@ async def _execute_gemini_stream(
                                                 files=file_paths or None,
                                                 chat=chat,
                                                 temporary=temporary_turn,
-                                                timeout=upstream_timeout,
+                                                timeout=attempt_timeout,
                                             )
                                         ps_last_text = ""
                                         async for chunk in upstream_iter:
@@ -2750,8 +2901,15 @@ async def _execute_gemini_stream(
                                             attempts = completed_failure_retries + 1
                                             if limiter.is_process_session_cooling_down(model):
                                                 raise _ChatRetriesPaused(candidate_visible, model, attempts)
-                                            if completed_failure_retries >= len(_COMPLETED_FAILURE_BACKOFF_SECONDS):
-                                                # One exhausted request already represents four failed generations.
+                                            retry_budget = _total_retry_budget_seconds(upstream_timeout)
+                                            exec_elapsed = time.monotonic() - (slot_acquired_at or started)
+                                            budget_exhausted = (
+                                                retry_budget > 0
+                                                and (retry_budget - exec_elapsed) < 30.0
+                                            )
+                                            if completed_failure_retries >= len(_COMPLETED_FAILURE_BACKOFF_SECONDS) or budget_exhausted:
+                                                # Exhausted retry count or total retry execution budget; engage cooldown
+                                                # instead of hogging the serialized heavy-model lane for 10+ minutes.
                                                 cooldown = limiter.note_process_session_failure(model, threshold=1)
                                                 fail_reason = (
                                                     "truncated_tool_call"
@@ -2759,8 +2917,8 @@ async def _execute_gemini_stream(
                                                     else candidate_visible[:80].replace("\n", " ")
                                                 )
                                                 logger.warning(
-                                                    "Chat retries exhausted endpoint=%s model=%s attempts=%d retry_cooldown_s=%.0f reason=%r",
-                                                    endpoint, model, attempts, cooldown, fail_reason,
+                                                    "Chat retries exhausted endpoint=%s model=%s attempts=%d exec_elapsed_s=%.1f budget_exhausted=%s retry_cooldown_s=%.0f reason=%r",
+                                                    endpoint, model, attempts, exec_elapsed, budget_exhausted, cooldown, fail_reason,
                                                 )
                                                 raise _ChatRetriesPaused(candidate_visible, model, attempts)
                                             completed_failure_error = candidate_visible
@@ -2920,8 +3078,10 @@ async def _execute_gemini_stream(
 
                 if not retry_requested:
                     break
+                if is_disconnected is not None and await is_disconnected():
+                    raise asyncio.CancelledError("Client disconnected before gateway retry")
                 if retry_delay > 0:
-                    await asyncio.sleep(retry_delay)
+                    await _sleep_or_disconnect(retry_delay, is_disconnected=is_disconnected)
                 if retry_fresh:
                     prompt_text = fresh_prompt
                     attach_msgs = messages
@@ -3007,7 +3167,7 @@ async def _execute_gemini_stream(
                     )
                 )
             logger.info(
-                "gateway_request endpoint=%s model=%s thinking=%s transport=%s temporary=%d sticky=%s tools=%d tool_calls=%d elapsed_ms=%d",
+                "gateway_request endpoint=%s model=%s thinking=%s transport=%s temporary=%d sticky=%s tools=%d tool_calls=%d wait_ms=%d elapsed_ms=%d",
                 endpoint,
                 model,
                 thinking_level,
@@ -3016,8 +3176,17 @@ async def _execute_gemini_stream(
                 "hit" if sticky_hit else "miss",
                 len(allowed_tools),
                 len(tool_calls),
+                wait_ms,
                 elapsed_ms,
             )
+            if wait_ms >= _SLOW_WAIT_WARNING_MS or elapsed_ms >= _SLOW_ELAPSED_WARNING_MS:
+                logger.warning(
+                    "gateway_slow_request status=ok endpoint=%s model=%s wait_ms=%d elapsed_ms=%d",
+                    endpoint,
+                    model,
+                    wait_ms,
+                    elapsed_ms,
+                )
             yield (
                 "done",
                 {
@@ -3033,6 +3202,42 @@ async def _execute_gemini_stream(
                     ],
                 },
             )
+        except asyncio.CancelledError:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            wait_ms = int((slot_acquired_at - started) * 1000) if slot_acquired_at is not None else elapsed_ms
+            if telemetry is not None and not telemetry_recorded:
+                telemetry_recorded = True
+                telemetry.record(
+                    RequestRecord(
+                        id=ticket_id,
+                        timestamp=time.time(),
+                        endpoint=endpoint,
+                        model=model,
+                        thinking_level=thinking_level,
+                        transport="process_session" if used_process_session else "stream_generate",
+                        temporary=used_temporary,
+                        sticky_hit=sticky_hit,
+                        tools_count=len(allowed_tools),
+                        tool_calls_count=len(tool_calls),
+                        input_tokens_est=total_input_tokens_est,
+                        output_tokens_est=0,
+                        cached_tokens_est=min(cached_tokens, total_input_tokens_est) if sticky_hit else 0,
+                        wait_ms=max(0, wait_ms),
+                        elapsed_ms=max(0, elapsed_ms),
+                        status="error",
+                        error_type="client_cancelled",
+                        error_code="499",
+                    )
+                )
+            logger.warning(
+                "gateway_request_cancelled endpoint=%s model=%s stage=%s wait_ms=%d elapsed_ms=%d",
+                endpoint,
+                model,
+                "queued" if slot_acquired_at is None else "running",
+                max(0, wait_ms),
+                max(0, elapsed_ms),
+            )
+            raise
         except Exception as err:
             if telemetry is not None and not telemetry_recorded:
                 telemetry_recorded = True
@@ -3061,6 +3266,16 @@ async def _execute_gemini_stream(
                         error_code=str(status_code),
                     )
                 )
+                if wait_ms >= _SLOW_WAIT_WARNING_MS or elapsed_ms >= _SLOW_ELAPSED_WARNING_MS:
+                    logger.warning(
+                        "gateway_slow_request status=error code=%s err=%s endpoint=%s model=%s wait_ms=%d elapsed_ms=%d",
+                        status_code,
+                        err_type or type(err).__name__,
+                        endpoint,
+                        model,
+                        max(0, wait_ms),
+                        max(0, elapsed_ms),
+                    )
             raise
         finally:
             if not reservation_consumed:
@@ -3159,8 +3374,12 @@ def create_app() -> Starlette:
         }
         summary = gateway_runtime_summary()
         watcher = getattr(_request.app.state, "approval_task", None)
+        signals = limiter.health_signals()
         return JSONResponse({
-            "status": "ok",
+            "status": "degraded" if signals["degraded_reasons"] else "ok",
+            "degraded_reasons": signals["degraded_reasons"],
+            "oldest_running_ms": signals["oldest_running_ms"],
+            "oldest_queued_ms": signals["oldest_queued_ms"],
             "service": "gemini-web-api",
             "version": __version__,
             "client_initialized": bool(client is not None and getattr(client, "_running", False)),
@@ -3380,6 +3599,7 @@ def create_app() -> Starlette:
                 one_shot=one_shot,
                 temporary_chat=temporary_chat,
                 telemetry=telemetry,
+                is_disconnected=request.is_disconnected,
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=True)
@@ -3539,11 +3759,18 @@ def create_app() -> Starlette:
         done_info: dict[str, Any] = {}
         thinking_buf: list[str] = []
         try:
-            async for kind, payload in events:
+            for kind, payload in await _collect_events_with_disconnect(
+                events, is_disconnected=request.is_disconnected
+            ):
                 if kind == "thinking":
                     thinking_buf.append(str(payload))
                 elif kind == "done" and isinstance(payload, dict):
                     done_info = payload
+        except asyncio.CancelledError:
+            return JSONResponse(
+                {"type": "error", "error": {"type": "client_cancelled", "message": "Client disconnected before completion."}},
+                status_code=499,
+            )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=True)
             return JSONResponse(error_body, status_code=code, headers=err_hdrs)
@@ -3630,6 +3857,7 @@ def create_app() -> Starlette:
                 one_shot=one_shot,
                 temporary_chat=temporary_chat,
                 telemetry=telemetry,
+                is_disconnected=request.is_disconnected,
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=False)
@@ -3730,9 +3958,16 @@ def create_app() -> Starlette:
 
         done_info: dict[str, Any] = {}
         try:
-            async for kind, payload in events:
+            for kind, payload in await _collect_events_with_disconnect(
+                events, is_disconnected=request.is_disconnected
+            ):
                 if kind == "done" and isinstance(payload, dict):
                     done_info = payload
+        except asyncio.CancelledError:
+            return JSONResponse(
+                {"error": {"type": "client_cancelled", "message": "Client disconnected before completion."}},
+                status_code=499,
+            )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=False)
             return JSONResponse(error_body, status_code=code, headers=err_hdrs)
