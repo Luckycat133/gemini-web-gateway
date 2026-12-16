@@ -25,7 +25,6 @@ import uuid
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -4102,22 +4101,34 @@ def create_app() -> Starlette:
             await limiter.close()
             await store.close()
 
-    class _GatewayAuthMiddleware(BaseHTTPMiddleware):
+    class _GatewayAuthMiddleware:
         _PUBLIC_PATHS = frozenset({"/health", "/api/hello"})
 
-        async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-            if request.method == "OPTIONS" or request.url.path in self._PUBLIC_PATHS:
-                return await call_next(request)
+        def __init__(self, app: Any) -> None:
+            self.app = app
+
+        async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") != "http":
+                await self.app(scope, receive, send)
+                return
+            if scope.get("method") == "OPTIONS" or scope.get("path") in self._PUBLIC_PATHS:
+                await self.app(scope, receive, send)
+                return
             keys = _gateway_api_keys()
             if not keys:
-                return await call_next(request)
-            candidate = (request.headers.get("x-api-key") or "").strip()
+                await self.app(scope, receive, send)
+                return
+            headers = {
+                k.decode("latin-1").lower(): v.decode("latin-1").strip()
+                for k, v in (scope.get("headers") or ())
+            }
+            candidate = headers.get("x-api-key", "")
             if not candidate:
-                auth_header = (request.headers.get("authorization") or "").strip()
+                auth_header = headers.get("authorization", "")
                 if auth_header.lower().startswith("bearer "):
                     candidate = auth_header[7:].strip()
             if not candidate or not any(hmac.compare_digest(candidate, expected) for expected in keys):
-                return JSONResponse(
+                resp = JSONResponse(
                     {
                         "error": {
                             "type": "authentication_error",
@@ -4127,7 +4138,9 @@ def create_app() -> Starlette:
                     status_code=401,
                     headers={"WWW-Authenticate": "Bearer"},
                 )
-            return await call_next(request)
+                await resp(scope, receive, send)
+                return
+            await self.app(scope, receive, send)
 
     middlewares: list[Middleware] = [Middleware(_GatewayAuthMiddleware)]
     cors_origins = _cors_origins()

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.11 (2026-12-16)
+
+- Replace Starlette `BaseHTTPMiddleware` in `_GatewayAuthMiddleware` with a pure ASGI middleware so `uvicorn` immediately propagates `http.disconnect` to `request.is_disconnected()`, making queued and non-streaming client-disconnect cancellation work live in ~1s.
+
 ## 0.1.10 (2026-12-16)
 
 - Prevent queue starvation and ghost slot hogging under serialized heavy-model (`neon`/`carbon`) traffic:
