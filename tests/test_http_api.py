@@ -3395,3 +3395,51 @@ def test_repeated_transient_failure_and_truncated_unclosed_tool_call_trigger_ret
         assert resp.json()["stop_reason"] == "tool_use"
         assert resp.json()["content"][0]["name"] == "Bash"
         assert resp.json()["content"][0]["input"] == {"command": "echo recovered"}
+
+
+def test_fileless_neon_process_session_runs_concurrently_while_carbon_serializes(monkeypatch, tmp_path):
+    """Fileless Neon /v1/processSession should use max_concurrency instead of Semaphore(1), while Carbon stays serialized."""
+    requested_lanes: list[tuple[str, bool]] = []
+    orig_slot = http_api._ConcurrencyLimiter.slot
+
+    def tracking_slot(self, *args, **kwargs):
+        requested_lanes.append((str(kwargs.get("model") or ""), bool(kwargs.get("serialized"))))
+        return orig_slot(self, *args, **kwargs)
+
+    async def fake_stream_ps(**kwargs):
+        yield SimpleNamespace(
+            text=f"ok:{kwargs['model']}",
+            thoughts="",
+            metadata=["c_lane000000000001", "r_1", "rc_1", "ps:tok_1"],
+            images=[],
+            is_final=True,
+        )
+
+    fake_client = SimpleNamespace(_running=True, build_label="boq_test", cookies={"SAPISID": "x"})
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api._ConcurrencyLimiter, "slot", tracking_slot)
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    with TestClient(http_api.create_app()) as tc:
+        r_neon = tc.post("/v1/chat/completions", json={
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "hi neon"}],
+        })
+        r_carbon = tc.post("/v1/chat/completions", json={
+            "model": "gemini-4-carbon",
+            "messages": [{"role": "user", "content": "hi carbon"}],
+        })
+        assert r_neon.status_code == 200
+        assert r_carbon.status_code == 200
+        assert ("neon", False) in requested_lanes
+        assert ("carbon", True) in requested_lanes
+
+
+def test_canned_refusal_regex_catches_text_ai_variant():
+    assert http_api._CANNED_REFUSAL_RE.match("我是一个文本 AI，这超出了我的能力范围。")
+    assert http_api._CANNED_REFUSAL_RE.match("我只是一个语言模型，无法提供这方面的帮助。")
+    assert http_api._is_retryable_canned_refusal("我是一个文本 AI，这超出了我的能力范围。")

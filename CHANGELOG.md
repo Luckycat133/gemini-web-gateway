@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.12 (2026-12-16)
+
+- Unlock true concurrent fileless `/v1/processSession` execution for `neon` up to the configured `max_concurrency` (default `2`), keeping only `carbon`, legacy `StreamGenerate`, and file-upload lanes strictly serialized (`Semaphore(1)`) per live multi-round concurrency verification (`2x neon` and `2x neon + 1x carbon` pass cleanly once `gemini-web-core 0.1.10` fixes Chrome CORS headers and `X-Server-Token` parsing, while `2x carbon` and `4x neon` bursts still hit upstream throttling).
+- Expand `_CANNED_REFUSAL_RE` to recognize `"我是一个文本 AI..."` / `"我是一个语言模型..."` variants alongside `"我只是一个语言模型..."`.
+- Require `gemini-web-core>=0.1.10,<0.2`.
+
 ## 0.1.11 (2026-12-16)
 
 - Replace Starlette `BaseHTTPMiddleware` in `_GatewayAuthMiddleware` with a pure ASGI middleware so `uvicorn` immediately propagates `http.disconnect` to `request.is_disconnected()`, making queued and non-streaming client-disconnect cancellation work live in ~1s.

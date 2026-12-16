@@ -268,7 +268,6 @@ def test_cancelled_request_is_recorded_in_telemetry_and_logged(monkeypatch, capl
 
 
 def test_total_retry_budget_stops_long_retry_cascade(monkeypatch, tmp_path):
-    from types import SimpleNamespace
     from gemini_web_core.services.process_session_transport import ProcessSessionChunk
 
     monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")

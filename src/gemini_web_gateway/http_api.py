@@ -94,6 +94,7 @@ _DEFAULT_MAX_CONCURRENCY = 2
 _DEFAULT_MAX_QUEUE: int | None = None
 _DEFAULT_QUEUE_TIMEOUT_SECONDS = 0.0
 _SERIALIZED_STREAM_MODELS = frozenset({"neon", "carbon"})
+_SERIALIZED_PROCESS_SESSION_MODELS = frozenset({"carbon"})
 _SWEEP_INTERVAL_SECONDS = 30.0
 _MEDIA_MAX_AGE_SECONDS = 86400.0
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
@@ -124,7 +125,7 @@ _CANNED_REFUSAL_REPLIES = frozenset({
 _CANNED_REFUSAL_RE = re.compile(
     r"\A(?:"
     r"由于程序代码的局限|"
-    r"我只是一个语言模型|"
+    r"我只?是一个(?:语言模型|文本\s*AI)|"
     r"我只会生成文本|"
     r"(?:很)?抱歉[，,]?\s*我(?:无法|不能|没法|帮不了)|"
     r"我(?:无法|不能|没法)(?:提供这方面的帮助|协助|帮助|满足|处理|完成|回答这个问题)|"
@@ -2713,8 +2714,9 @@ async def _execute_gemini_stream(
                                 # Native text uploads borrow the shared SDK session.
                                 # SG error handling may close it, so uploads must
                                 # share its lane even for Hydrogen. Fileless PS
-                                # retains its independent WebChannel concurrency.
-                                serialized=(not use_ps_hint) or bool(file_paths) or (model in _SERIALIZED_STREAM_MODELS),
+                                # allows Hydrogen and Neon to run concurrently up
+                                # to max_concurrency while Carbon remains serialized.
+                                serialized=(not use_ps_hint) or bool(file_paths) or (model in _SERIALIZED_PROCESS_SESSION_MODELS),
                                 check_sg_cooldown=not use_ps_hint,
                                 is_disconnected=is_disconnected,
                             ) as slot_id:
@@ -2939,7 +2941,7 @@ async def _execute_gemini_stream(
                                     if not retry_requested:
                                         if use_ps:
                                             limiter.note_process_session_success(model)
-                                            if model in _SERIALIZED_STREAM_MODELS and not os.environ.get("PYTEST_CURRENT_TEST"):
+                                            if model in _SERIALIZED_PROCESS_SESSION_MODELS and not os.environ.get("PYTEST_CURRENT_TEST"):
                                                 limiter.note_process_session_heavy_pace()
                                         for ev in _flush_provisional():
                                             yield ev
