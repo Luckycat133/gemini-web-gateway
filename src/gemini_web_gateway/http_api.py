@@ -80,7 +80,10 @@ from gemini_web_core.services.web_task_approvals import (
     mac_app_approvals_enabled,
     mac_app_ax_backend_status,
     register_active_request_probe,
+    set_task_prefer_conversation_allow,
+    set_web_task_approvals_enabled,
     watch_web_task_approvals,
+    web_task_approval_status_snapshot,
     web_task_approvals_enabled,
 )
 from gemini_web_core.utils import extract_remote_chat_id
@@ -3375,6 +3378,8 @@ def create_app() -> Starlette:
         }
         summary = gateway_runtime_summary()
         watcher = getattr(_request.app.state, "approval_task", None)
+        watcher_running = watcher is not None and not watcher.done()
+        web_approval_snap = {**web_task_approval_status_snapshot(), "watcher_running": watcher_running}
         signals = limiter.health_signals()
         return JSONResponse({
             "status": "degraded" if signals["degraded_reasons"] else "ok",
@@ -3387,8 +3392,9 @@ def create_app() -> Starlette:
             "auth_status": auth_snap["auth_status"],
             "auth_reason": auth_snap["auth_reason"],
             "web_task_approvals_enabled": web_task_approvals_enabled(),
-            "task_approval_watcher_running": watcher is not None and not watcher.done(),
+            "task_approval_watcher_running": watcher_running,
             "task_prefer_conversation_allow": prefer_conversation_allow_enabled(),
+            "web_task_approvals": web_approval_snap,
             "mac_app_approver_version": mac_app_approver_version,
             "mac_app_approvals_enabled": mac_app_approvals_enabled(),
             "mac_app_ax_backend": mac_app_ax_backend_status(),
@@ -3411,8 +3417,9 @@ def create_app() -> Starlette:
     async def gateway_queue(_request: Request) -> JSONResponse:
         return JSONResponse(limiter.queue_snapshot())
 
-    def _gateway_config_payload() -> dict[str, Any]:
+    def _gateway_config_payload(request: Request | None = None) -> dict[str, Any]:
         summary = gateway_runtime_summary()
+        watcher = getattr(request.app.state, "approval_task", None) if request is not None else None
         return {
             "max_concurrency": limiter.max_concurrent,
             "max_queue": limiter.max_queued,
@@ -3423,11 +3430,13 @@ def create_app() -> Starlette:
             "process_session_max_prompt_bytes": summary["process_session_max_prompt_bytes"],
             "chat_only": summary["chat_only"],
             "web_task_approvals_enabled": web_task_approvals_enabled(),
+            "task_prefer_conversation_allow": prefer_conversation_allow_enabled(),
+            "task_approval_watcher_running": watcher is not None and not watcher.done(),
             "mac_app_approvals_enabled": mac_app_approvals_enabled(),
         }
 
-    async def gateway_get_config(_request: Request) -> JSONResponse:
-        return JSONResponse(_gateway_config_payload())
+    async def gateway_get_config(request: Request) -> JSONResponse:
+        return JSONResponse(_gateway_config_payload(request))
 
     async def gateway_patch_config(request: Request) -> JSONResponse:
         try:
@@ -3470,16 +3479,49 @@ def create_app() -> Starlette:
                     status_code=400,
                 )
             q_timeout = float(raw_qt)
+        web_approvals: bool | None = None
+        if "web_task_approvals_enabled" in body:
+            raw_wa = body["web_task_approvals_enabled"]
+            if type(raw_wa) is not bool:
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "web_task_approvals_enabled must be a boolean"}},
+                    status_code=400,
+                )
+            web_approvals = raw_wa
+        prefer_conv: bool | None = None
+        if "task_prefer_conversation_allow" in body:
+            raw_pc = body["task_prefer_conversation_allow"]
+            if type(raw_pc) is not bool:
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "task_prefer_conversation_allow must be a boolean"}},
+                    status_code=400,
+                )
+            prefer_conv = raw_pc
         limiter.configure(
             max_concurrent=max_conc,
             max_queued=max_q,
             update_max_queued=update_mq,
             queue_timeout=q_timeout,
         )
-        return JSONResponse(_gateway_config_payload())
+        if prefer_conv is not None:
+            set_task_prefer_conversation_allow(prefer_conv)
+        if web_approvals is not None:
+            set_web_task_approvals_enabled(web_approvals)
+            current_watcher = getattr(request.app.state, "approval_task", None)
+            if web_approvals:
+                if os.environ.get("GEMINI_API_SKIP_WARMUP") != "1" and (current_watcher is None or current_watcher.done()):
+                    request.app.state.approval_task = asyncio.create_task(watch_web_task_approvals())
+            else:
+                request.app.state.approval_task = None
+                if current_watcher is not None and not current_watcher.done():
+                    current_watcher.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await current_watcher
+        return JSONResponse(_gateway_config_payload(request))
 
-    async def gateway_stats(_request: Request) -> JSONResponse:
+    async def gateway_stats(request: Request) -> JSONResponse:
         stats = telemetry.stats_snapshot()
+        watcher = getattr(request.app.state, "approval_task", None)
         return JSONResponse(
             {
                 **stats,
@@ -3493,6 +3535,10 @@ def create_app() -> Starlette:
                 },
                 "concurrency": limiter.snapshot(),
                 "process_session_cooldowns": limiter.process_session_cooldowns(),
+                "web_task_approvals": {
+                    **web_task_approval_status_snapshot(),
+                    "watcher_running": watcher is not None and not watcher.done(),
+                },
             }
         )
 
@@ -4093,9 +4139,10 @@ def create_app() -> Starlette:
         try:
             yield
         finally:
+            current_approval = getattr(_app.state, "approval_task", None)
             _app.state.approval_task = None
             register_active_request_probe(None)
-            for bg_task in (approval_task, sweep_task, warmup_task):
+            for bg_task in {approval_task, current_approval, sweep_task, warmup_task}:
                 if bg_task is not None and not bg_task.done():
                     bg_task.cancel()
                     with suppress(asyncio.CancelledError, Exception):

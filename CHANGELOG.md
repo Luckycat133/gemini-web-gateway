@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.13 (2026-12-16)
+
+- Expose live runtime controls for Web conversation auto-approval (`web_task_approvals_enabled` and `task_prefer_conversation_allow`) in `GET/PATCH /v1/gateway/config`, dynamically starting or stopping the background `watch_web_task_approvals()` task without restarting the gateway.
+- Surface live `web_task_approvals` telemetry (`last_scan_at`, `active_tasks`, `approved_total`, `recent_approvals`, `last_error`, `watcher_running`) on `/health` and `/v1/gateway/stats`.
+- Require `gemini-web-core>=0.1.11,<0.2` and `gemini-auto-approver>=0.1.4,<0.2`.
+
 ## 0.1.12 (2026-12-16)
 
 - Unlock true concurrent fileless `/v1/processSession` execution for `neon` up to the configured `max_concurrency` (default `2`), keeping only `carbon`, legacy `StreamGenerate`, and file-upload lanes strictly serialized (`Semaphore(1)`) per live multi-round concurrency verification (`2x neon` and `2x neon + 1x carbon` pass cleanly once `gemini-web-core 0.1.10` fixes Chrome CORS headers and `X-Server-Token` parsing, while `2x carbon` and `4x neon` bursts still hit upstream throttling).

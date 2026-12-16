@@ -356,3 +356,43 @@ def test_collect_events_with_disconnect_aborts_non_streaming_consumer(monkeypatc
         assert cancelled is True
 
     asyncio.run(scenario())
+
+
+def test_patch_config_toggles_web_task_approvals_and_surfaces_telemetry(monkeypatch, tmp_path):
+    from gemini_web_core.services import web_task_approvals as wta
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    try:
+        with TestClient(http_api.create_app()) as tc:
+            bad = tc.patch("/v1/gateway/config", json={"web_task_approvals_enabled": "yes"})
+            assert bad.status_code == 400
+            bad2 = tc.patch("/v1/gateway/config", json={"task_prefer_conversation_allow": 1})
+            assert bad2.status_code == 400
+
+            off = tc.patch(
+                "/v1/gateway/config",
+                json={"web_task_approvals_enabled": False, "task_prefer_conversation_allow": False},
+            )
+            assert off.status_code == 200
+            body_off = off.json()
+            assert body_off["web_task_approvals_enabled"] is False
+            assert body_off["task_prefer_conversation_allow"] is False
+
+            on = tc.patch(
+                "/v1/gateway/config",
+                json={"web_task_approvals_enabled": True, "task_prefer_conversation_allow": True},
+            )
+            assert on.status_code == 200
+            body_on = on.json()
+            assert body_on["web_task_approvals_enabled"] is True
+            assert body_on["task_prefer_conversation_allow"] is True
+
+            health = tc.get("/health").json()
+            assert "web_task_approvals" in health
+            assert health["web_task_approvals"]["enabled"] is True
+            stats = tc.get("/v1/gateway/stats").json()
+            assert "web_task_approvals" in stats
+            assert stats["web_task_approvals"]["prefer_conversation_allow"] is True
+    finally:
+        wta.set_web_task_approvals_enabled(None)
