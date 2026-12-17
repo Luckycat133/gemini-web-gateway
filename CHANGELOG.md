@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.14 (2026-12-17)
+
+- Unlock safe higher concurrency across all Gemini 4 models on `/v1/processSession`: raise default `max_concurrency` from `2` to `6`, decouple fileless `carbon` and `neon` from the legacy `StreamGenerate` `Semaphore(1)` into independent per-model lanes (`hydrogen`: up to `max_concurrency`, `neon`: `GEMINI_API_NEON_CONCURRENCY` default `3`, `carbon`: `GEMINI_API_CARBON_CONCURRENCY` default `2`), and remove `_reinit_lock` from healthy hot-path `acquire_slot_client()` calls.
+- Fix P0 permanent slot and semaphore deadlock in `_await_or_disconnect()` by releasing permits / returning slots via `on_cancel_result` if acquisition completes right as a client disconnect triggers cancellation.
+- Fix P1 streaming generator / queue leaks: wrap `events` with `aclosing()` inside `_iter_with_keepalive._producer()` and cover the very first SSE `yield` with `try/finally: await events.aclose()`, make `cancel_reservation()` idempotent, and check disconnects while waiting on `StickyChatStore.request_scope()` and `acquire_cid_lock()`.
+- Fix auth & sticky lifecycle bugs: allow `ProcessSessionAuthError` (HTTP `401`/`403`) to trigger one pre-emission `try_auto_refresh_auth()`, stop `ProcessSessionContinuationRejectedError` from triggering destructive auth refresh / client reset, prevent `StickyChatStore.record()` from deleting a re-recorded active `cid`, bound `_uncertain_cids`, include `queued > 0` in `register_active_request_probe`, return HTTP `400` on malformed JSON, and record pre-stream failures + accurate `wait_ms`/Anthropic error codes in `GatewayTelemetry`.
+- Require `gemini-web-core>=0.1.12,<0.2` and `gemini-auto-approver>=0.1.5,<0.2`.
+
 ## 0.1.13 (2026-12-16)
 
 - Expose live runtime controls for Web conversation auto-approval (`web_task_approvals_enabled` and `task_prefer_conversation_allow`) in `GET/PATCH /v1/gateway/config`, dynamically starting or stopping the background `watch_web_task_approvals()` task without restarting the gateway.

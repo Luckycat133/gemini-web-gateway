@@ -63,6 +63,7 @@ from gemini_web_core.services.cleanup_scope import observe_cleanup_frames
 from gemini_web_core.services.process_session_transport import (
     ProcessSessionAttachmentError,
     ProcessSessionAttachmentScopeChanged,
+    ProcessSessionAuthError,
     ProcessSessionContinuationRejectedError,
     ProcessSessionUncertainError,
     extract_process_session_continuation,
@@ -93,11 +94,13 @@ logger = logging.getLogger(__name__)
 _STICKY_MAX_SESSIONS = 256
 _STICKY_IDLE_TTL_SECONDS = 3600.0
 _STICKY_MAX_CHECKPOINTS_PER_CHAT = 4
-_DEFAULT_MAX_CONCURRENCY = 2
+_DEFAULT_MAX_CONCURRENCY = 6
+_DEFAULT_NEON_CONCURRENCY = 3
+_DEFAULT_CARBON_CONCURRENCY = 2
 _DEFAULT_MAX_QUEUE: int | None = None
 _DEFAULT_QUEUE_TIMEOUT_SECONDS = 0.0
 _SERIALIZED_STREAM_MODELS = frozenset({"neon", "carbon"})
-_SERIALIZED_PROCESS_SESSION_MODELS = frozenset({"carbon"})
+_SERIALIZED_PROCESS_SESSION_MODELS: frozenset[str] = frozenset()
 _SWEEP_INTERVAL_SECONDS = 30.0
 _MEDIA_MAX_AGE_SECONDS = 86400.0
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
@@ -237,7 +240,7 @@ class _HttpChatCleanupLease:
         if self.closed:
             return
         self.pin(cid)
-        self.store._uncertain_cids.add((self.owner, cid))
+        self.store._mark_uncertain_cid_locked((self.owner, cid))
 
     async def release(self, *, cleanup: list[str] | tuple[str, ...] = ()) -> None:
         if self.closed:
@@ -277,7 +280,7 @@ class StickyChatStore:
         self._uncertain_requests: OrderedDict[tuple[Any, ...], str] = OrderedDict()
         self._request_locks: dict[tuple[Any, ...], tuple[asyncio.Lock, int]] = {}
         self._cid_pins: dict[tuple[str | None, str], tuple[SessionState, int]] = {}
-        self._uncertain_cids: set[tuple[str | None, str]] = set()
+        self._uncertain_cids: OrderedDict[tuple[str | None, str], None] = OrderedDict()
         self._pending_cid_cleanup: set[tuple[str | None, str]] = set()
         self._cid_counts: dict[str, int] = {}
         self._cid_keys: dict[str, list[tuple[Any, ...]]] = {}
@@ -325,11 +328,23 @@ class StickyChatStore:
             ):
                 raise ProcessSessionUncertainError("The Chat conversation could not be protected from cleanup.")
         except Exception as error:
-            self._uncertain_cids.add(key)
+            self._mark_uncertain_cid_locked(key)
             self._cid_pins[key] = (state, users)
             if isinstance(error, ProcessSessionUncertainError):
                 raise
             raise ProcessSessionUncertainError("The Chat conversation cleanup protection could not be verified.") from error
+
+    def _mark_uncertain_cid_locked(self, key: tuple[str | None, str]) -> None:
+        self._uncertain_cids[key] = None
+        self._uncertain_cids.move_to_end(key)
+        limit = max(64, self._max_sessions * 4)
+        while len(self._uncertain_cids) > limit:
+            old_key, _ = self._uncertain_cids.popitem(last=False)
+            pin = self._cid_pins.get(old_key)
+            if pin is not None and pin[1] == 0:
+                self._cid_pins.pop(old_key, None)
+                if not self._cid_protected(old_key[1]) and old_key[1] not in self._cid_counts:
+                    self._cid_locks.pop(old_key[1], None)
 
     def _unpin_cid(self, owner: str | None, cid: str) -> bool:
         key = (owner, cid)
@@ -446,22 +461,57 @@ class StickyChatStore:
                 self._uncertain_requests.popitem(last=False)
 
     @asynccontextmanager
+    async def acquire_cid_lock(
+        self,
+        chat_id: str | None,
+        *,
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    ) -> AsyncIterator[None]:
+        if not chat_id:
+            yield
+            return
+        lock = self.lock_for(chat_id)
+        await _await_or_disconnect(
+            lock.acquire(),
+            is_disconnected=is_disconnected,
+            on_cancel_result=lambda _acquired: lock.release(),
+        )
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @asynccontextmanager
     async def request_scope(
-        self, *, model: str, thinking_level: str, system_hash: str, fingerprints: list[str],
+        self,
+        *,
+        model: str,
+        thinking_level: str,
+        system_hash: str,
+        fingerprints: list[str],
+        is_disconnected: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[None]:
         """Serialize identical payloads and recheck their outcome after waiting."""
         key = (model, thinking_level, system_hash, tuple(fingerprints))
         async with self._guard:
             lock, users = self._request_locks.get(key, (asyncio.Lock(), 0))
             self._request_locks[key] = (lock, users + 1)
+        acquired = False
         try:
-            async with lock:
-                async with self._guard:
-                    uncertain = self._uncertain_requests.get(key)
-                    if uncertain is not None:
-                        raise ProcessSessionUncertainError(uncertain)
-                yield
+            await _await_or_disconnect(
+                lock.acquire(),
+                is_disconnected=is_disconnected,
+                on_cancel_result=lambda _res: lock.release(),
+            )
+            acquired = True
+            async with self._guard:
+                uncertain = self._uncertain_requests.get(key)
+                if uncertain is not None:
+                    raise ProcessSessionUncertainError(uncertain)
+            yield
         finally:
+            if acquired:
+                lock.release()
             async with self._guard:
                 _, users = self._request_locks[key]
                 if users == 1:
@@ -516,6 +566,7 @@ class StickyChatStore:
                     source="http_api:sticky",
                     reschedule_pending=True,
                 )
+        evict_cids = [c for c in evict_cids if c != cid and c not in self._cid_counts]
         await _cleanup_chat_ids(evict_cids)
         return cid
 
@@ -795,12 +846,24 @@ async def _await_or_disconnect(
     *,
     deadline: float | None = None,
     is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    on_cancel_result: Callable[[Any], None] | None = None,
 ) -> Any:
     """Await a semaphore/queue acquisition while checking for client disconnect and deadline."""
     if is_disconnected is None:
-        if deadline is not None:
-            return await asyncio.wait_for(awaitable, timeout=max(0.001, deadline - time.monotonic()))
-        return await awaitable
+        if deadline is None:
+            return await awaitable
+        task = asyncio.ensure_future(awaitable)
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=max(0.001, deadline - time.monotonic()))
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+            if on_cancel_result is not None and task.done() and not task.cancelled() and task.exception() is None:
+                with suppress(Exception):
+                    on_cancel_result(task.result())
+            raise
 
     if await is_disconnected():
         if hasattr(awaitable, "close"):
@@ -828,6 +891,9 @@ async def _await_or_disconnect(
             task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await task
+        if on_cancel_result is not None and task.done() and not task.cancelled() and task.exception() is None:
+            with suppress(Exception):
+                on_cancel_result(task.result())
         raise
 
 
@@ -1219,6 +1285,10 @@ class _ConcurrencyLimiter:
         self._next_slot_id = self.max_concurrent
         self._retired_slots = 0
         self._heavy_model_sem = asyncio.Semaphore(1)
+        self._ps_model_sems: dict[str, asyncio.Semaphore] = {
+            "neon": asyncio.Semaphore(_ps_model_concurrency("neon", _DEFAULT_NEON_CONCURRENCY)),
+            "carbon": asyncio.Semaphore(_ps_model_concurrency("carbon", _DEFAULT_CARBON_CONCURRENCY)),
+        }
         self._reinit_lock = asyncio.Lock()
         self._sg_1095_cooldown_until = 0.0
         self._sg_pace_until = 0.0
@@ -1353,10 +1423,12 @@ class _ConcurrencyLimiter:
         return ticket_id
 
     def cancel_reservation(self, ticket_id: str | None = None) -> None:
-        if self._queued > 0:
+        if ticket_id is None:
+            if self._queued > 0:
+                self._queued -= 1
+            return
+        if self._entries.pop(ticket_id, None) is not None and self._queued > 0:
             self._queued -= 1
-        if ticket_id is not None:
-            self._entries.pop(ticket_id, None)
 
     def health_signals(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -1399,11 +1471,12 @@ class _ConcurrencyLimiter:
         }
 
     async def acquire_slot_client(self, _slot_id: int, *, reset: bool = False) -> Any:
-        """Return a manager-ready client, sharing initialization and its failures."""
+        """Return a manager-ready client, sharing initialization without serializing healthy hot-path turns."""
+        if not reset:
+            return await initialize_client()
         async with self._reinit_lock:
-            if reset:
-                with suppress(Exception):
-                    await recover_client_connection(refresh_browser_cookie=False)
+            with suppress(Exception):
+                await recover_client_connection(refresh_browser_cookie=False)
             return await initialize_client()
 
     async def close(self) -> None:
@@ -1429,7 +1502,9 @@ class _ConcurrencyLimiter:
         # while Hydrogen /v1/processSession runs safely in parallel in the remaining slot.
         need_serial = serialized if serialized is not None else bool(model and model in _SERIALIZED_STREAM_MODELS)
         need_sg_cooldown = need_serial if check_sg_cooldown is None else check_sg_cooldown
+        model_sem = None if need_serial or not model else self._ps_model_sems.get(model)
         heavy_acquired = False
+        model_sem_acquired = False
         slot_id: int | None = None
         deadline = (time.monotonic() + self.queue_timeout) if self.queue_timeout > 0 else None
         try:
@@ -1438,6 +1513,7 @@ class _ConcurrencyLimiter:
                     self._heavy_model_sem.acquire(),
                     deadline=deadline,
                     is_disconnected=is_disconnected,
+                    on_cancel_result=lambda _res: self._heavy_model_sem.release(),
                 )
                 heavy_acquired = True
                 if need_sg_cooldown:
@@ -1463,10 +1539,19 @@ class _ConcurrencyLimiter:
                             await _sleep_or_disconnect(min(ps_pace_rem, rem_wait), is_disconnected=is_disconnected)
                         else:
                             await _sleep_or_disconnect(ps_pace_rem, is_disconnected=is_disconnected)
+            elif model_sem is not None:
+                await _await_or_disconnect(
+                    model_sem.acquire(),
+                    deadline=deadline,
+                    is_disconnected=is_disconnected,
+                    on_cancel_result=lambda _res, sem=model_sem: sem.release(),
+                )
+                model_sem_acquired = True
             slot_id = await _await_or_disconnect(
                 self._slot_queue.get(),
                 deadline=deadline,
                 is_disconnected=is_disconnected,
+                on_cancel_result=self._slot_queue.put_nowait,
             )
             self._queued = max(0, self._queued - 1)
             self._active += 1
@@ -1494,6 +1579,8 @@ class _ConcurrencyLimiter:
                     self._retired_slots -= 1
                 else:
                     self._slot_queue.put_nowait(slot_id)
+            if model_sem_acquired and model_sem is not None:
+                model_sem.release()
             if heavy_acquired:
                 self._heavy_model_sem.release()
 
@@ -1510,9 +1597,17 @@ class _ConcurrencyLimiter:
 def _max_concurrency() -> int:
     raw = os.environ.get("GEMINI_API_MAX_CONCURRENCY", "").strip()
     try:
-        return max(1, int(raw)) if raw else _DEFAULT_MAX_CONCURRENCY
+        return max(1, min(16, int(raw))) if raw else _DEFAULT_MAX_CONCURRENCY
     except ValueError:
         return _DEFAULT_MAX_CONCURRENCY
+
+
+def _ps_model_concurrency(model: str, default: int) -> int:
+    raw = os.environ.get(f"GEMINI_API_{model.upper()}_CONCURRENCY", "").strip()
+    try:
+        return max(1, min(16, int(raw))) if raw else default
+    except ValueError:
+        return default
 
 
 def _max_queue() -> int | None:
@@ -2439,9 +2534,12 @@ async def _iter_with_keepalive(
 
     async def _producer() -> None:
         try:
-            async for item in events:
-                await queue.put(("event", item))
+            async with aclosing(events) as stream:
+                async for item in stream:
+                    await queue.put(("event", item))
             await queue.put(("eof", None))
+        except asyncio.CancelledError:
+            raise
         except BaseException as exc:  # noqa: BLE001
             await queue.put(("error", exc))
 
@@ -2688,7 +2786,7 @@ async def _execute_gemini_stream(
 
                         # Serialize per-session turns before acquiring a global concurrency slot
                         # so concurrent requests on the same chat never starve other sessions.
-                        async with store.lock_for(prev_cid):
+                        async with store.acquire_cid_lock(prev_cid, is_disconnected=is_disconnected):
                             # A prior turn may become uncertain after this
                             # continuation matched and queued behind its lock.
                             store.require_verified_previous_turn(cleanup_lease.owner, prev_cid)
@@ -2972,11 +3070,6 @@ async def _execute_gemini_stream(
                                             if error.actual_cid and error.actual_cid not in observed_cids:
                                                 observed_cids.append(error.actual_cid)
                                             await _discard_attempt_chat(active_chat, final_response)
-                                            if not auth_refreshed:
-                                                with suppress(Exception):
-                                                    if await try_auto_refresh_auth(SDKAuthError(str(error))):
-                                                        auth_refreshed = True
-                                                        client = await limiter.acquire_slot_client(slot_id, reset=False)
                                             active_chat = None
                                             final_response = None
                                             retry_requested = True
@@ -2990,6 +3083,8 @@ async def _execute_gemini_stream(
                                         raise
                                     elif isinstance(error, _ChatUpstreamError):
                                         raise
+                                    elif isinstance(error, ProcessSessionAuthError):
+                                        pass
                                     elif use_ps:
                                         raise _ChatUpstreamError(str(error), original_error=error) from error
                                     if retry_requested:
@@ -3246,8 +3341,10 @@ async def _execute_gemini_stream(
             if telemetry is not None and not telemetry_recorded:
                 telemetry_recorded = True
                 elapsed_ms = int((time.monotonic() - started) * 1000)
-                wait_ms = int((slot_acquired_at - started) * 1000) if slot_acquired_at is not None else 0
-                status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=False)
+                wait_ms = int((slot_acquired_at - started) * 1000) if slot_acquired_at is not None else elapsed_ms
+                status_code, err_type, _msg, _hdrs = _api_error_response_parts(
+                    err, anthropic=(endpoint == "/v1/messages")
+                )
                 telemetry.record(
                     RequestRecord(
                         id=ticket_id,
@@ -3302,7 +3399,11 @@ async def _execute_gemini_stream(
         entered = False
         try:
             async with store.request_scope(
-                model=model, thinking_level=thinking_level, system_hash=system_hash, fingerprints=fingerprints,
+                model=model,
+                thinking_level=thinking_level,
+                system_hash=system_hash,
+                fingerprints=fingerprints,
+                is_disconnected=is_disconnected,
             ):
                 entered = True
                 async with aclosing(run_stream_locked()) as stream:
@@ -3584,9 +3685,25 @@ def create_app() -> Starlette:
             return JSONResponse({"error": "Media not found"}, status_code=404)
         return FileResponse(target)
 
+    async def _read_json_object(request: Request, *, anthropic: bool) -> tuple[Mapping[str, Any] | None, JSONResponse | None]:
+        try:
+            body = await request.json()
+        except Exception:
+            err_body: dict[str, Any] = {"error": {"type": "invalid_request_error", "message": "Malformed JSON request body"}}
+            if anthropic:
+                err_body["type"] = "error"
+            return None, JSONResponse(err_body, status_code=400)
+        if not isinstance(body, Mapping):
+            err_body = {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}}
+            if anthropic:
+                err_body["type"] = "error"
+            return None, JSONResponse(err_body, status_code=400)
+        return body, None
+
     async def count_tokens(request: Request) -> JSONResponse:
-        body = await request.json()
-        body_map: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+        body_map, err_resp = await _read_json_object(request, anthropic=True)
+        if err_resp is not None or body_map is None:
+            return err_resp or JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "Expected JSON object"}}, status_code=400)
         sys_text, msgs = _prepare_conversation(body_map)
         tools, choice_mode = _extract_tools(body_map)
         effective_system = "\n\n".join(p for p in (sys_text, _format_tools_instructions(tools, choice_mode)) if p)
@@ -3594,12 +3711,9 @@ def create_app() -> Starlette:
         return JSONResponse({"input_tokens": max(1, total)})
 
     async def anthropic_messages(request: Request) -> Response:
-        body = await request.json()
-        if not isinstance(body, Mapping):
-            return JSONResponse(
-                {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}},
-                status_code=400,
-            )
+        body, err_resp = await _read_json_object(request, anthropic=True)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "Expected JSON object"}}, status_code=400)
         system_text, messages = _prepare_conversation(body)
         if not messages:
             return JSONResponse(
@@ -3650,6 +3764,29 @@ def create_app() -> Starlette:
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=True)
+            status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=True)
+            telemetry.record(
+                RequestRecord(
+                    id=f"req_{uuid.uuid4().hex[:12]}",
+                    timestamp=time.time(),
+                    endpoint="/v1/messages",
+                    model=model,
+                    thinking_level=thinking_level,
+                    transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                    temporary=temporary_chat,
+                    sticky_hit=False,
+                    tools_count=len(allowed_tools),
+                    tool_calls_count=0,
+                    input_tokens_est=total_input_tokens,
+                    output_tokens_est=0,
+                    cached_tokens_est=0,
+                    wait_ms=0,
+                    elapsed_ms=0,
+                    status="error",
+                    error_type=err_type,
+                    error_code=str(status_code),
+                )
+            )
             return JSONResponse(error_body, status_code=code, headers=err_hdrs)
 
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
@@ -3674,27 +3811,27 @@ def create_app() -> Starlette:
 
         if body.get("stream"):
             async def sse_gen() -> AsyncIterator[bytes]:
-                yield _anthropic_sse("message_start", {
-                    "type": "message_start",
-                    "message": {
-                        "id": msg_id,
-                        "type": "message",
-                        "role": "assistant",
-                        "model": requested_model,
-                        "content": [],
-                        "stop_reason": None,
-                        "stop_sequence": None,
-                        "usage": {**anthropic_input_usage, "output_tokens": 0},
-                    },
-                })
-                block_idx = 0
-                thinking_open = False
-                text_open = False
-                text_idx = 0
-                out_text = ""
-                tool_count = 0
-                tool_arg_chars = 0
                 try:
+                    yield _anthropic_sse("message_start", {
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": requested_model,
+                            "content": [],
+                            "stop_reason": None,
+                            "stop_sequence": None,
+                            "usage": {**anthropic_input_usage, "output_tokens": 0},
+                        },
+                    })
+                    block_idx = 0
+                    thinking_open = False
+                    text_open = False
+                    text_idx = 0
+                    out_text = ""
+                    tool_count = 0
+                    tool_arg_chars = 0
                     async for kind, payload in _iter_with_keepalive(events):
                         if kind == "keepalive":
                             yield _anthropic_sse("ping", {"type": "ping"})
@@ -3800,6 +3937,9 @@ def create_app() -> Starlette:
                 except Exception as err:
                     _code, error_body, _hdrs = _chat_error(err, anthropic=True)
                     yield _anthropic_sse("error", error_body)
+                finally:
+                    with suppress(Exception):
+                        await events.aclose()  # type: ignore[attr-defined]
 
             return StreamingResponse(sse_gen(), media_type="text/event-stream", headers=headers)
 
@@ -3820,6 +3960,29 @@ def create_app() -> Starlette:
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=True)
+            status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=True)
+            telemetry.record(
+                RequestRecord(
+                    id=f"req_{uuid.uuid4().hex[:12]}",
+                    timestamp=time.time(),
+                    endpoint="/v1/messages",
+                    model=model,
+                    thinking_level=thinking_level,
+                    transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                    temporary=temporary_chat,
+                    sticky_hit=False,
+                    tools_count=len(allowed_tools),
+                    tool_calls_count=0,
+                    input_tokens_est=total_input_tokens,
+                    output_tokens_est=0,
+                    cached_tokens_est=0,
+                    wait_ms=0,
+                    elapsed_ms=0,
+                    status="error",
+                    error_type=err_type,
+                    error_code=str(status_code),
+                )
+            )
             return JSONResponse(error_body, status_code=code, headers=err_hdrs)
         if done_info.get("chat_id"):
             headers["X-Gemini-Chat-Id"] = str(done_info["chat_id"])
@@ -3861,9 +4024,9 @@ def create_app() -> Starlette:
         )
 
     async def openai_chat_completions(request: Request) -> Response:
-        body = await request.json()
-        if not isinstance(body, Mapping):
-            return JSONResponse({"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400)
+        body, err_resp = await _read_json_object(request, anthropic=False)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse({"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400)
         system_text, messages = _prepare_conversation(body)
         if not messages:
             return JSONResponse({"error": {"message": "messages must not be empty", "type": "invalid_request_error"}}, status_code=400)
@@ -3908,6 +4071,29 @@ def create_app() -> Starlette:
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=False)
+            status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=False)
+            telemetry.record(
+                RequestRecord(
+                    id=f"req_{uuid.uuid4().hex[:12]}",
+                    timestamp=time.time(),
+                    endpoint="/v1/chat/completions",
+                    model=model,
+                    thinking_level=thinking_level,
+                    transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                    temporary=temporary_chat,
+                    sticky_hit=False,
+                    tools_count=len(allowed_tools),
+                    tool_calls_count=0,
+                    input_tokens_est=prompt_tokens,
+                    output_tokens_est=0,
+                    cached_tokens_est=0,
+                    wait_ms=0,
+                    elapsed_ms=0,
+                    status="error",
+                    error_type=err_type,
+                    error_code=str(status_code),
+                )
+            )
             return JSONResponse(error_body, status_code=code, headers=err_hdrs)
 
         req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -3919,17 +4105,17 @@ def create_app() -> Starlette:
 
         if body.get("stream"):
             async def oai_sse() -> AsyncIterator[bytes]:
-                yield _openai_sse({
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": requested_model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
-                })
-                tool_idx = 0
-                out_text = ""
-                tool_arg_chars = 0
                 try:
+                    yield _openai_sse({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": requested_model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    })
+                    tool_idx = 0
+                    out_text = ""
+                    tool_arg_chars = 0
                     async for kind, payload in _iter_with_keepalive(events):
                         if kind == "keepalive":
                             yield b": keepalive\n\n"
@@ -4000,6 +4186,9 @@ def create_app() -> Starlette:
                     _code, error_body, _hdrs = _chat_error(err, anthropic=False)
                     yield _openai_sse(error_body)
                     yield _openai_sse("[DONE]")
+                finally:
+                    with suppress(Exception):
+                        await events.aclose()  # type: ignore[attr-defined]
 
             return StreamingResponse(oai_sse(), media_type="text/event-stream", headers=headers)
 
@@ -4017,6 +4206,29 @@ def create_app() -> Starlette:
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=False)
+            status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=False)
+            telemetry.record(
+                RequestRecord(
+                    id=f"req_{uuid.uuid4().hex[:12]}",
+                    timestamp=time.time(),
+                    endpoint="/v1/chat/completions",
+                    model=model,
+                    thinking_level=thinking_level,
+                    transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                    temporary=temporary_chat,
+                    sticky_hit=False,
+                    tools_count=len(allowed_tools),
+                    tool_calls_count=0,
+                    input_tokens_est=prompt_tokens,
+                    output_tokens_est=0,
+                    cached_tokens_est=0,
+                    wait_ms=0,
+                    elapsed_ms=0,
+                    status="error",
+                    error_type=err_type,
+                    error_code=str(status_code),
+                )
+            )
             return JSONResponse(error_body, status_code=code, headers=err_hdrs)
         if done_info.get("chat_id"):
             headers["X-Gemini-Chat-Id"] = str(done_info["chat_id"])
@@ -4059,8 +4271,10 @@ def create_app() -> Starlette:
         )
 
     async def openai_images_generations(request: Request) -> JSONResponse:
-        body = await request.json()
-        if not isinstance(body, Mapping) or not str(body.get("prompt") or "").strip():
+        body, err_resp = await _read_json_object(request, anthropic=False)
+        if err_resp is not None or body is None:
+            return err_resp or JSONResponse({"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400)
+        if not str(body.get("prompt") or "").strip():
             return JSONResponse({"error": {"message": "prompt must not be empty"}}, status_code=400)
         prompt = f"Generate an image: {str(body['prompt']).strip()}"
         model, _ = _resolve_model_and_thinking(str(body.get("model") or "gemini-4-hydrogen"))
@@ -4127,7 +4341,7 @@ def create_app() -> Starlette:
         warmup_task: asyncio.Task[None] | None = None
         sweep_task: asyncio.Task[None] | None = None
         approval_task: asyncio.Task[None] | None = None
-        register_active_request_probe(lambda: limiter.snapshot()["active"] > 0)
+        register_active_request_probe(lambda: (snap := limiter.snapshot())["active"] > 0 or snap["queued"] > 0)
         if os.environ.get("GEMINI_API_SKIP_WARMUP") != "1":
             warmup_task = asyncio.create_task(_warmup_client())
             if web_task_approvals_enabled():

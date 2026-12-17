@@ -1305,7 +1305,7 @@ def test_cloud_api_prompt_cache_10m_ttl_and_usage_reporting(monkeypatch, tmp_pat
     with TestClient(http_api.create_app()) as tc:
         h = tc.get("/health").json()
         assert h["prompt_cache_ttl_seconds"] == 3600
-        assert h["concurrency"]["max"] == 2
+        assert h["concurrency"]["max"] == 6
 
         # Turn 1 (miss): creates cache for system prompt.
         r1 = tc.post("/v1/messages", json={
@@ -3398,7 +3398,7 @@ def test_repeated_transient_failure_and_truncated_unclosed_tool_call_trigger_ret
 
 
 def test_fileless_neon_process_session_runs_concurrently_while_carbon_serializes(monkeypatch, tmp_path):
-    """Fileless Neon /v1/processSession should use max_concurrency instead of Semaphore(1), while Carbon stays serialized."""
+    """Fileless Neon and Carbon /v1/processSession run concurrently via per-model lanes instead of global Semaphore(1)."""
     requested_lanes: list[tuple[str, bool]] = []
     orig_slot = http_api._ConcurrencyLimiter.slot
 
@@ -3436,7 +3436,130 @@ def test_fileless_neon_process_session_runs_concurrently_while_carbon_serializes
         assert r_neon.status_code == 200
         assert r_carbon.status_code == 200
         assert ("neon", False) in requested_lanes
-        assert ("carbon", True) in requested_lanes
+        assert ("carbon", False) in requested_lanes
+
+
+def test_await_or_disconnect_releases_acquired_permit_on_disconnect_race():
+    async def scenario():
+        sem = asyncio.Semaphore(1)
+        await sem.acquire()
+        released_on_cancel = []
+
+        async def is_disconnected():
+            # Simulate permit becoming available right as disconnect triggers.
+            sem.release()
+            await asyncio.sleep(0)
+            return True
+
+        with pytest.raises(asyncio.CancelledError):
+            await http_api._await_or_disconnect(
+                sem.acquire(),
+                is_disconnected=is_disconnected,
+                on_cancel_result=lambda _res: (released_on_cancel.append(True), sem.release()),
+            )
+        # Semaphore must not be permanently deadlocked!
+        await asyncio.wait_for(sem.acquire(), timeout=0.5)
+        sem.release()
+
+    asyncio.run(scenario())
+
+
+def test_sticky_store_record_same_cid_does_not_delete_active_chat(monkeypatch):
+    deleted: list[str] = []
+
+    async def fake_cleanup(cids, **_kwargs):
+        deleted.extend(cids)
+
+    monkeypatch.setattr(http_api, "_cleanup_chat_ids", fake_cleanup)
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *a, **k: None)
+
+    async def scenario():
+        store = http_api.StickyChatStore()
+        await store.record(
+            model="neon",
+            thinking_level="medium",
+            system_hash="sys",
+            fingerprints=["fp1"],
+            metadata=["c_same000000000001", "r_1", "rc_1", "ps:tok1"],
+        )
+        await store.record(
+            model="neon",
+            thinking_level="medium",
+            system_hash="sys",
+            fingerprints=["fp1"],
+            metadata=["c_same000000000001", "r_2", "rc_2", "ps:tok2"],
+        )
+        assert "c_same000000000001" not in deleted
+
+    asyncio.run(scenario())
+
+
+def test_malformed_json_returns_400_instead_of_500(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    with TestClient(http_api.create_app()) as tc:
+        for path in ("/v1/messages", "/v1/messages/count_tokens", "/v1/chat/completions", "/v1/images/generations"):
+            resp = tc.post(path, content=b"{invalid json", headers={"Content-Type": "application/json"})
+            assert resp.status_code == 400, f"{path} returned {resp.status_code}"
+
+
+def test_continuation_rejection_retries_fresh_without_auth_refresh(monkeypatch, tmp_path):
+    from gemini_web_core.services.process_session_transport import ProcessSessionContinuationRejectedError
+
+    auth_refresh_calls = 0
+
+    async def fake_refresh(*_args, **_kwargs):
+        nonlocal auth_refresh_calls
+        auth_refresh_calls += 1
+        return True
+
+    attempts = 0
+
+    async def fake_stream_ps(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1 and kwargs.get("continuation") is not None:
+            raise ProcessSessionContinuationRejectedError(
+                "rejected",
+                expected_cid="c_old0000000000001",
+                actual_cid="c_orphan0000000001",
+            )
+        yield SimpleNamespace(
+            text="fresh-ok",
+            thoughts="",
+            metadata=["c_new0000000000002", "r_2", "rc_2", "ps:tok2"],
+            images=[],
+            is_final=True,
+        )
+
+    fake_client = SimpleNamespace(_running=True, build_label="boq_test", cookies={"SAPISID": "x"})
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+    monkeypatch.setattr(http_api, "try_auto_refresh_auth", fake_refresh)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *a, **k: None)
+
+    with TestClient(http_api.create_app()) as tc:
+        r1 = tc.post("/v1/chat/completions", json={
+            "model": "gemini-4-neon",
+            "messages": [{"role": "user", "content": "turn 1"}],
+        })
+        assert r1.status_code == 200
+        attempts = 0
+        r2 = tc.post("/v1/chat/completions", json={
+            "model": "gemini-4-neon",
+            "messages": [
+                {"role": "user", "content": "turn 1"},
+                {"role": "assistant", "content": "fresh-ok"},
+                {"role": "user", "content": "turn 2"},
+            ],
+        })
+        assert r2.status_code == 200
+        assert attempts == 2
+        assert auth_refresh_calls == 0
 
 
 def test_canned_refusal_regex_catches_text_ai_variant():

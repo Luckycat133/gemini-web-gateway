@@ -210,7 +210,7 @@ def test_cancelled_request_is_recorded_in_telemetry_and_logged(monkeypatch, capl
     monkeypatch.setattr(http_api, "_DISCONNECT_POLL_SECONDS", 0.02)
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
     store = http_api.StickyChatStore()
-    limiter = http_api._ConcurrencyLimiter(max_concurrent=2, max_queued=None)
+    limiter = http_api._ConcurrencyLimiter(max_concurrent=1, max_queued=None)
     telemetry = GatewayTelemetry()
 
     class DummyClient:
