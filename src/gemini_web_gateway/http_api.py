@@ -263,6 +263,23 @@ class _HttpChatCleanupLease:
             await _cleanup_chat_ids(targets, retry_delay=1.5, owner_account=self.owner)
 
 
+_UNCERTAIN_REQUEST_TTL_SECONDS = 60.0
+_MAX_BASE64_ATTACHMENT_BYTES = 50 * 1024 * 1024
+_DEFAULT_CORS_ORIGIN_REGEX = r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$"
+_DEFAULT_CORS_DISPLAY = ["http://127.0.0.1:*", "http://localhost:*"]
+
+
+def _uncertain_fence_ttl_seconds() -> float:
+    raw = os.environ.get("GEMINI_API_UNCERTAIN_FENCE_TTL_SECONDS", "").strip()
+    if not raw:
+        return _UNCERTAIN_REQUEST_TTL_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return _UNCERTAIN_REQUEST_TTL_SECONDS
+    return parsed if math.isfinite(parsed) and parsed > 0 else _UNCERTAIN_REQUEST_TTL_SECONDS
+
+
 class StickyChatStore:
     """Bounded LRU store mapping conversation prefixes to active Gemini ChatSession metadata."""
 
@@ -272,23 +289,70 @@ class StickyChatStore:
         max_sessions: int = _STICKY_MAX_SESSIONS,
         idle_ttl_seconds: float = _STICKY_IDLE_TTL_SECONDS,
         max_checkpoints_per_chat: int = _STICKY_MAX_CHECKPOINTS_PER_CHAT,
+        uncertain_fence_ttl_seconds: float | None = None,
     ) -> None:
         self._max_sessions = max_sessions
         self._idle_ttl_seconds = idle_ttl_seconds
         self._max_checkpoints_per_chat = max(1, max_checkpoints_per_chat)
+        self._uncertain_fence_ttl_override = uncertain_fence_ttl_seconds
         self._entries: OrderedDict[tuple[Any, ...], _StickyEntry] = OrderedDict()
-        self._uncertain_requests: OrderedDict[tuple[Any, ...], str] = OrderedDict()
+        self._uncertain_requests: OrderedDict[tuple[Any, ...], tuple[str, float]] = OrderedDict()
         self._request_locks: dict[tuple[Any, ...], tuple[asyncio.Lock, int]] = {}
         self._cid_pins: dict[tuple[str | None, str], tuple[SessionState, int]] = {}
-        self._uncertain_cids: OrderedDict[tuple[str | None, str], None] = OrderedDict()
+        self._uncertain_cids: OrderedDict[tuple[str | None, str], float] = OrderedDict()
         self._pending_cid_cleanup: set[tuple[str | None, str]] = set()
         self._cid_counts: dict[str, int] = {}
         self._cid_keys: dict[str, list[tuple[Any, ...]]] = {}
         self._cid_locks: dict[str, asyncio.Lock] = {}
+        self._cid_lock_users: dict[str, int] = {}
         self._spilled_cids: set[str] = set()
+        self._last_fence_log_at: float = 0.0
         self._hits = 0
         self._misses = 0
         self._guard = asyncio.Lock()
+
+    def _uncertain_fence_ttl(self) -> float:
+        if self._uncertain_fence_ttl_override is not None:
+            return self._uncertain_fence_ttl_override
+        return _uncertain_fence_ttl_seconds()
+
+    def _get_uncertain_request_locked(self, key: tuple[Any, ...]) -> str | None:
+        entry = self._uncertain_requests.get(key)
+        if entry is None:
+            return None
+        error, expires_at = entry
+        if time.monotonic() >= expires_at:
+            self._uncertain_requests.pop(key, None)
+            return None
+        return error
+
+    def _expire_uncertain_cid_locked(self, key: tuple[str | None, str]) -> None:
+        self._uncertain_cids.pop(key, None)
+        pin = self._cid_pins.get(key)
+        if pin is not None and pin[1] == 0:
+            self._cid_pins.pop(key, None)
+        cid = key[1]
+        for entry_key in self._cid_keys.pop(cid, []):
+            self._entries.pop(entry_key, None)
+        self._cid_counts.pop(cid, None)
+        self._spilled_cids.discard(cid)
+        if not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
+            self._cid_locks.pop(cid, None)
+
+    def _prune_uncertain_locked(self) -> None:
+        now = time.monotonic()
+        expired_reqs = [k for k, (_, exp) in self._uncertain_requests.items() if now >= exp]
+        for k in expired_reqs:
+            self._uncertain_requests.pop(k, None)
+        expired_cids = [k for k, exp in self._uncertain_cids.items() if now >= exp]
+        for k in expired_cids:
+            self._expire_uncertain_cid_locked(k)
+
+    def _log_uncertain_fence_hit(self, *, reason: str) -> None:
+        now = time.monotonic()
+        if now - self._last_fence_log_at >= 30.0:
+            self._last_fence_log_at = now
+            logger.warning("Blocking retry under active uncertain-turn fence reason=%s ttl_s=%.0f", reason, self._uncertain_fence_ttl())
 
     def mark_spilled(self, cid: str | None) -> None:
         if cid:
@@ -304,8 +368,13 @@ class StickyChatStore:
         return any(key[1] == cid for key in self._cid_pins)
 
     def require_verified_previous_turn(self, owner: str | None, cid: str | None) -> None:
-        if cid and (owner, cid) in self._uncertain_cids:
-            raise ProcessSessionUncertainError("The original Chat turn has no verified outcome.")
+        if cid:
+            exp = self._uncertain_cids.get((owner, cid))
+            if exp is not None:
+                if time.monotonic() >= exp:
+                    self._expire_uncertain_cid_locked((owner, cid))
+                else:
+                    raise ProcessSessionUncertainError("The original Chat turn has no verified outcome.")
         if cid and (owner, cid) in self._pending_cid_cleanup:
             raise ProcessSessionUncertainError("The queued Chat conversation was retired before dispatch.")
 
@@ -335,16 +404,12 @@ class StickyChatStore:
             raise ProcessSessionUncertainError("The Chat conversation cleanup protection could not be verified.") from error
 
     def _mark_uncertain_cid_locked(self, key: tuple[str | None, str]) -> None:
-        self._uncertain_cids[key] = None
+        self._uncertain_cids[key] = time.monotonic() + self._uncertain_fence_ttl()
         self._uncertain_cids.move_to_end(key)
         limit = max(64, self._max_sessions * 4)
         while len(self._uncertain_cids) > limit:
             old_key, _ = self._uncertain_cids.popitem(last=False)
-            pin = self._cid_pins.get(old_key)
-            if pin is not None and pin[1] == 0:
-                self._cid_pins.pop(old_key, None)
-                if not self._cid_protected(old_key[1]) and old_key[1] not in self._cid_counts:
-                    self._cid_locks.pop(old_key[1], None)
+            self._expire_uncertain_cid_locked(old_key)
 
     def _unpin_cid(self, owner: str | None, cid: str) -> bool:
         key = (owner, cid)
@@ -352,13 +417,16 @@ class StickyChatStore:
         if users > 1:
             self._cid_pins[key] = (state, users - 1)
             return False
-        if key in self._uncertain_cids:
+        exp = self._uncertain_cids.get(key)
+        if exp is not None and time.monotonic() < exp:
             self._cid_pins[key] = (state, 0)
             return False
+        if exp is not None:
+            self._uncertain_cids.pop(key, None)
         self._cid_pins.pop(key)
         if self._cid_protected(cid):
             return False
-        if cid not in self._cid_counts:
+        if cid not in self._cid_counts and self._cid_lock_users.get(cid, 0) == 0:
             self._cid_locks.pop(cid, None)
         cleanup = key in self._pending_cid_cleanup
         self._pending_cid_cleanup.discard(key)
@@ -368,7 +436,8 @@ class StickyChatStore:
             for entry_key in self._cid_keys.pop(cid, []):
                 self._entries.pop(entry_key, None)
             self._cid_counts.pop(cid, None)
-            self._cid_locks.pop(cid, None)
+            if self._cid_lock_users.get(cid, 0) == 0:
+                self._cid_locks.pop(cid, None)
             self._spilled_cids.discard(cid)
         with suppress(Exception):
             schedule_remote_chat_cleanup(
@@ -425,8 +494,10 @@ class StickyChatStore:
         expired_cids: list[str] = []
         matched: tuple[int, tuple[str, ...], str | None] | None = None
         async with self._guard:
-            uncertain = self._uncertain_requests.get((model, thinking_level, system_hash, tuple(fingerprints)))
+            self._prune_uncertain_locked()
+            uncertain = self._get_uncertain_request_locked((model, thinking_level, system_hash, tuple(fingerprints)))
             if uncertain is not None:
+                self._log_uncertain_fence_hit(reason="match_prefix")
                 raise ProcessSessionUncertainError(uncertain)
             expired_cids.extend(self._prune_expired_locked())
             for split_idx in range(len(fingerprints) - 1, 0, -1):
@@ -435,6 +506,8 @@ class StickyChatStore:
                 if entry is not None:
                     owner = cleanup_lease.owner if cleanup_lease is not None else current_account_key()
                     self.require_verified_previous_turn(owner, entry.chat_id)
+                    if key not in self._entries:
+                        continue
                     entry.updated_at = time.monotonic()
                     self._entries.move_to_end(key)
                     matched = (split_idx, entry.metadata, entry.chat_id)
@@ -455,7 +528,8 @@ class StickyChatStore:
         """Fence automatic client retries of a turn without a verified outcome."""
         key = (model, thinking_level, system_hash, tuple(fingerprints))
         async with self._guard:
-            self._uncertain_requests[key] = error
+            self._prune_uncertain_locked()
+            self._uncertain_requests[key] = (error, time.monotonic() + self._uncertain_fence_ttl())
             self._uncertain_requests.move_to_end(key)
             while len(self._uncertain_requests) > self._max_sessions:
                 self._uncertain_requests.popitem(last=False)
@@ -470,16 +544,29 @@ class StickyChatStore:
         if not chat_id:
             yield
             return
-        lock = self.lock_for(chat_id)
-        await _await_or_disconnect(
-            lock.acquire(),
-            is_disconnected=is_disconnected,
-            on_cancel_result=lambda _acquired: lock.release(),
-        )
+        async with self._guard:
+            lock = self.lock_for(chat_id)
+            self._cid_lock_users[chat_id] = self._cid_lock_users.get(chat_id, 0) + 1
+        acquired = False
         try:
+            await _await_or_disconnect(
+                lock.acquire(),
+                is_disconnected=is_disconnected,
+                on_cancel_result=lambda _acquired: lock.release(),
+            )
+            acquired = True
             yield
         finally:
-            lock.release()
+            if acquired:
+                lock.release()
+            async with self._guard:
+                remaining = self._cid_lock_users.get(chat_id, 0) - 1
+                if remaining <= 0:
+                    self._cid_lock_users.pop(chat_id, None)
+                    if chat_id not in self._cid_counts and not self._cid_protected(chat_id):
+                        self._cid_locks.pop(chat_id, None)
+                else:
+                    self._cid_lock_users[chat_id] = remaining
 
     @asynccontextmanager
     async def request_scope(
@@ -505,8 +592,9 @@ class StickyChatStore:
             )
             acquired = True
             async with self._guard:
-                uncertain = self._uncertain_requests.get(key)
+                uncertain = self._get_uncertain_request_locked(key)
                 if uncertain is not None:
+                    self._log_uncertain_fence_hit(reason="request_scope")
                     raise ProcessSessionUncertainError(uncertain)
             yield
         finally:
@@ -577,8 +665,10 @@ class StickyChatStore:
             for key in self._cid_keys.pop(cid, []):
                 self._entries.pop(key, None)
             self._cid_counts.pop(cid, None)
+            self._spilled_cids.discard(cid)
             if not self._cid_protected(cid):
-                self._cid_locks.pop(cid, None)
+                if self._cid_lock_users.get(cid, 0) == 0:
+                    self._cid_locks.pop(cid, None)
             else:
                 self._pending_cid_cleanup.update(key for key in self._cid_pins if key[1] == cid)
         if not self._cid_protected(cid):
@@ -593,10 +683,13 @@ class StickyChatStore:
             for cid in all_cids:
                 self._cid_counts.pop(cid, None)
                 self._cid_keys.pop(cid, None)
-                self._cid_locks.pop(cid, None)
+                self._spilled_cids.discard(cid)
+                if self._cid_lock_users.get(cid, 0) == 0:
+                    self._cid_locks.pop(cid, None)
         await _cleanup_chat_ids(all_cids)
 
     def _prune_expired_locked(self) -> list[str]:
+        self._prune_uncertain_locked()
         cutoff = time.monotonic() - self._idle_ttl_seconds
         stale_keys = [k for k, v in self._entries.items() if v.updated_at < cutoff
                       and not (v.chat_id and self._cid_protected(v.chat_id))]
@@ -621,7 +714,8 @@ class StickyChatStore:
         if count <= 0:
             self._cid_counts.pop(cid, None)
             self._cid_keys.pop(cid, None)
-            if not self._cid_protected(cid):
+            self._spilled_cids.discard(cid)
+            if not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
                 self._cid_locks.pop(cid, None)
             out.append(cid)
         else:
@@ -650,13 +744,22 @@ def _gateway_api_keys() -> tuple[str, ...]:
     return tuple(k.strip() for k in raw.split(",") if k.strip())
 
 
-def _cors_origins() -> list[str]:
-    raw = os.environ.get("GEMINI_API_CORS_ORIGINS", "*").strip()
+def _cors_policy() -> tuple[list[str], str | None, list[str]]:
+    """Return (allow_origins, allow_origin_regex, display_origins)."""
+    raw_env = os.environ.get("GEMINI_API_CORS_ORIGINS")
+    if raw_env is None:
+        return [], _DEFAULT_CORS_ORIGIN_REGEX, list(_DEFAULT_CORS_DISPLAY)
+    raw = raw_env.strip()
     if not raw or raw.lower() in {"0", "false", "no", "off", "none"}:
-        return []
+        return [], None, []
     if raw == "*":
-        return ["*"]
-    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+        return ["*"], None, ["*"]
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    return origins, None, origins
+
+
+def _cors_origins() -> list[str]:
+    return _cors_policy()[2]
 
 
 def gateway_runtime_summary() -> dict[str, Any]:
@@ -1708,7 +1811,7 @@ def _resolve_model_and_thinking(
 
 
 def _sha256_text(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
 
 
 _BILLING_HEADER_LINE_RE = re.compile(r"^x-anthropic-billing-header\s*:", re.IGNORECASE)
@@ -1922,12 +2025,16 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
 
 
 def _decode_base64_attachment(media_type: str | None, data_b64: str) -> tuple[bytes, str] | None:
+    if len(data_b64) > (_MAX_BASE64_ATTACHMENT_BYTES * 4) // 3 + 64:
+        raise ValueError("Attachment exceeds maximum allowed size (50 MiB)")
     try:
         raw = base64.b64decode(data_b64, validate=False)
     except Exception:
         return None
     if not raw:
         return None
+    if len(raw) > _MAX_BASE64_ATTACHMENT_BYTES:
+        raise ValueError("Attachment exceeds maximum allowed size (50 MiB)")
     ext = mimetypes.guess_extension((media_type or "").split(";")[0].strip()) or ".bin"
     if ext == ".jpe":
         ext = ".jpg"
@@ -2192,30 +2299,40 @@ class _StreamTagFilter:
 
             lower = self._buf.lower()
             if lower.startswith("<followup"):
-                consumed = self._consume_followup(final=final)
-                if consumed is None:
-                    break
-                self._pending_ws = ""
-                self._last_was_stripped_tag = True
-                self._buf = self._buf[consumed:]
-                continue
-
-            if self._allowed_tools and lower.startswith("<tool_call"):
-                consumed, parsed_events = self._consume_tool_call(final=final)
-                if consumed is None:
-                    break
-                if parsed_events and all(k == "tool_use" for k, _ in parsed_events):
+                after_name = self._buf[9:10]
+                if not after_name:
+                    if not final:
+                        break
+                elif after_name.isspace() or after_name in {"/", ">"}:
+                    consumed = self._consume_followup(final=final)
+                    if consumed is None:
+                        break
                     self._pending_ws = ""
                     self._last_was_stripped_tag = True
-                    out.extend(parsed_events)
-                else:
-                    for ev_kind, ev_payload in parsed_events:
-                        if ev_kind == "text":
-                            self._emit_text_events(str(ev_payload), out)
-                        else:
-                            out.append((ev_kind, ev_payload))
-                self._buf = self._buf[consumed:]
-                continue
+                    self._buf = self._buf[max(1, consumed):]
+                    continue
+
+            if self._allowed_tools and lower.startswith("<tool_call"):
+                after_name = self._buf[10:11]
+                if not after_name:
+                    if not final:
+                        break
+                elif after_name.isspace() or after_name == ">":
+                    consumed, parsed_events = self._consume_tool_call(final=final)
+                    if consumed is None:
+                        break
+                    if parsed_events and all(k == "tool_use" for k, _ in parsed_events):
+                        self._pending_ws = ""
+                        self._last_was_stripped_tag = True
+                        out.extend(parsed_events)
+                    else:
+                        for ev_kind, ev_payload in parsed_events:
+                            if ev_kind == "text":
+                                self._emit_text_events(str(ev_payload), out)
+                            else:
+                                out.append((ev_kind, ev_payload))
+                    self._buf = self._buf[max(1, consumed):]
+                    continue
 
             if not final and self._is_possible_tag_prefix(lower):
                 break
@@ -2563,6 +2680,46 @@ async def _iter_with_keepalive(
             await task
 
 
+class _StreamLease:
+    """Async iterable wrapper guaranteeing slot and cleanup release even if never started."""
+
+    def __init__(
+        self,
+        stream: AsyncIterator[tuple[str, Any]],
+        *,
+        on_unstarted_close: Callable[[], Awaitable[None]],
+        telemetry_state: dict[str, bool],
+    ) -> None:
+        self._stream = stream
+        self._on_unstarted_close = on_unstarted_close
+        self._telemetry_state = telemetry_state
+        self._started = False
+        self._closed = False
+
+    @property
+    def telemetry_recorded(self) -> bool:
+        return bool(self._telemetry_state.get("recorded"))
+
+    def __aiter__(self) -> AsyncIterator[tuple[str, Any]]:
+        return self
+
+    async def __anext__(self) -> tuple[str, Any]:
+        self._started = True
+        return await self._stream.__anext__()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            close_fn = getattr(self._stream, "aclose", None)
+            if callable(close_fn):
+                await close_fn()
+        finally:
+            if not self._started:
+                await self._on_unstarted_close()
+
+
 async def _execute_gemini_stream(
     *,
     store: StickyChatStore,
@@ -2632,12 +2789,12 @@ async def _execute_gemini_stream(
         raise
 
     total_input_tokens_est = _estimate_tokens(effective_system) + sum(_estimate_tokens(m.text) for m in messages)
+    telemetry_state = {"recorded": False}
 
     async def run_stream_locked() -> AsyncGenerator[tuple[str, Any], None]:
         nonlocal client, prev_cid, existing_meta, prompt_text, attach_msgs
         started = time.monotonic()
         slot_acquired_at: float | None = None
-        telemetry_recorded = False
         upstream_timeout = _upstream_timeout(thinking_level, model=model)
         thought_acc = _FieldDeltaAccumulator("thoughts_delta", "thoughts")
         visible_text_parts: list[str] = []
@@ -3097,10 +3254,7 @@ async def _execute_gemini_stream(
                                         and classified.error.code in {DomainErrorCode.AUTH_EXPIRED, DomainErrorCode.AUTH_REQUIRED}
                                         and await try_auto_refresh_auth(error)
                                     ):
-                                        if slot_id > 0:
-                                            client = await limiter.acquire_slot_client(slot_id, reset=True)
-                                        else:
-                                            client = get_gemini_client()
+                                        client = await initialize_client()
                                         auth_refreshed = True
                                         retry_requested = True
                                     elif (
@@ -3239,8 +3393,8 @@ async def _execute_gemini_stream(
             elapsed_ms = int((time.monotonic() - started) * 1000)
             wait_ms = int((slot_acquired_at - started) * 1000) if slot_acquired_at is not None else 0
             transport_label = "process_session" if used_process_session else "stream_generate"
-            if telemetry is not None and not telemetry_recorded:
-                telemetry_recorded = True
+            if telemetry is not None and not telemetry_state["recorded"]:
+                telemetry_state["recorded"] = True
                 out_tokens_est = _estimate_tokens(full_visible) + sum(
                     _estimate_tokens(json.dumps(call.get("input", {}), ensure_ascii=False))
                     for call in tool_calls
@@ -3304,8 +3458,8 @@ async def _execute_gemini_stream(
         except asyncio.CancelledError:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             wait_ms = int((slot_acquired_at - started) * 1000) if slot_acquired_at is not None else elapsed_ms
-            if telemetry is not None and not telemetry_recorded:
-                telemetry_recorded = True
+            if telemetry is not None and not telemetry_state["recorded"]:
+                telemetry_state["recorded"] = True
                 telemetry.record(
                     RequestRecord(
                         id=ticket_id,
@@ -3338,8 +3492,8 @@ async def _execute_gemini_stream(
             )
             raise
         except Exception as err:
-            if telemetry is not None and not telemetry_recorded:
-                telemetry_recorded = True
+            if telemetry is not None and not telemetry_state["recorded"]:
+                telemetry_state["recorded"] = True
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 wait_ms = int((slot_acquired_at - started) * 1000) if slot_acquired_at is not None else elapsed_ms
                 status_code, err_type, _msg, _hdrs = _api_error_response_parts(
@@ -3414,7 +3568,20 @@ async def _execute_gemini_stream(
                 limiter.cancel_reservation(ticket_id)
             await cleanup_lease.release()
 
-    return sticky_hit, prev_cid, cached_tokens, run_stream()
+    async def _release_unstarted() -> None:
+        limiter.cancel_reservation(ticket_id)
+        await cleanup_lease.release()
+
+    return (
+        sticky_hit,
+        prev_cid,
+        cached_tokens,
+        _StreamLease(
+            run_stream(),
+            on_unstarted_close=_release_unstarted,
+            telemetry_state=telemetry_state,
+        ),
+    )
 
 
 def create_app() -> Starlette:
@@ -3574,9 +3741,15 @@ def create_app() -> Starlette:
         q_timeout: float | None = None
         if "queue_timeout_seconds" in body:
             raw_qt = body["queue_timeout_seconds"]
-            if isinstance(raw_qt, bool) or not isinstance(raw_qt, (int, float)) or raw_qt < 0 or raw_qt > 3600:
+            if (
+                isinstance(raw_qt, bool)
+                or not isinstance(raw_qt, (int, float))
+                or not math.isfinite(raw_qt)
+                or raw_qt < 0
+                or raw_qt > 3600
+            ):
                 return JSONResponse(
-                    {"error": {"type": "invalid_request_error", "message": "queue_timeout_seconds must be a number between 0 and 3600"}},
+                    {"error": {"type": "invalid_request_error", "message": "queue_timeout_seconds must be a finite number between 0 and 3600"}},
                     status_code=400,
                 )
             q_timeout = float(raw_qt)
@@ -3686,25 +3859,32 @@ def create_app() -> Starlette:
         return FileResponse(target)
 
     async def _read_json_object(request: Request, *, anthropic: bool) -> tuple[Mapping[str, Any] | None, JSONResponse | None]:
+        def _invalid(message: str) -> JSONResponse:
+            err_body: dict[str, Any] = {"error": {"type": "invalid_request_error", "message": message}}
+            if anthropic:
+                err_body["type"] = "error"
+            return JSONResponse(err_body, status_code=400)
+
         try:
             body = await request.json()
         except Exception:
-            err_body: dict[str, Any] = {"error": {"type": "invalid_request_error", "message": "Malformed JSON request body"}}
-            if anthropic:
-                err_body["type"] = "error"
-            return None, JSONResponse(err_body, status_code=400)
+            return None, _invalid("Malformed JSON request body")
         if not isinstance(body, Mapping):
-            err_body = {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}}
-            if anthropic:
-                err_body["type"] = "error"
-            return None, JSONResponse(err_body, status_code=400)
+            return None, _invalid("Expected JSON object")
+        try:
+            json.dumps(body, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            return None, _invalid("Request JSON contains invalid lone UTF-16 surrogate code points")
         return body, None
 
     async def count_tokens(request: Request) -> JSONResponse:
         body_map, err_resp = await _read_json_object(request, anthropic=True)
         if err_resp is not None or body_map is None:
             return err_resp or JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "Expected JSON object"}}, status_code=400)
-        sys_text, msgs = _prepare_conversation(body_map)
+        try:
+            sys_text, msgs = _prepare_conversation(body_map)
+        except ValueError as exc:
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}, status_code=400)
         tools, choice_mode = _extract_tools(body_map)
         effective_system = "\n\n".join(p for p in (sys_text, _format_tools_instructions(tools, choice_mode)) if p)
         total = _estimate_tokens(effective_system) + sum(_estimate_tokens(m.text) for m in msgs)
@@ -3714,10 +3894,13 @@ def create_app() -> Starlette:
         body, err_resp = await _read_json_object(request, anthropic=True)
         if err_resp is not None or body is None:
             return err_resp or JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "Expected JSON object"}}, status_code=400)
-        system_text, messages = _prepare_conversation(body)
+        try:
+            system_text, messages = _prepare_conversation(body)
+        except ValueError as exc:
+            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}, status_code=400)
         if not messages:
             return JSONResponse(
-                {"error": {"type": "invalid_request_error", "message": "messages must not be empty"}},
+                {"type": "error", "error": {"type": "invalid_request_error", "message": "messages must not be empty"}},
                 status_code=400,
             )
         tools, choice_mode = _extract_tools(body)
@@ -3730,7 +3913,8 @@ def create_app() -> Starlette:
         out_cfg: Mapping[str, Any] = raw_out_cfg if isinstance(raw_out_cfg, Mapping) else {}
         think_cfg: Mapping[str, Any] = raw_think_cfg if isinstance(raw_think_cfg, Mapping) else {}
         requested_model = str(body.get("model") or "gemini-4-hydrogen")
-        raw_max_tokens = body.get("max_tokens") if isinstance(body.get("max_tokens"), int) else None
+        raw_max_val = body.get("max_tokens")
+        raw_max_tokens = raw_max_val if (isinstance(raw_max_val, int) and not isinstance(raw_max_val, bool)) else None
         model, thinking_level = _resolve_model_and_thinking(
             requested_model,
             effort=str(out_cfg.get("effort") or "") or None,
@@ -3960,29 +4144,30 @@ def create_app() -> Starlette:
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=True)
-            status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=True)
-            telemetry.record(
-                RequestRecord(
-                    id=f"req_{uuid.uuid4().hex[:12]}",
-                    timestamp=time.time(),
-                    endpoint="/v1/messages",
-                    model=model,
-                    thinking_level=thinking_level,
-                    transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
-                    temporary=temporary_chat,
-                    sticky_hit=False,
-                    tools_count=len(allowed_tools),
-                    tool_calls_count=0,
-                    input_tokens_est=total_input_tokens,
-                    output_tokens_est=0,
-                    cached_tokens_est=0,
-                    wait_ms=0,
-                    elapsed_ms=0,
-                    status="error",
-                    error_type=err_type,
-                    error_code=str(status_code),
+            if not getattr(events, "telemetry_recorded", False):
+                status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=True)
+                telemetry.record(
+                    RequestRecord(
+                        id=f"req_{uuid.uuid4().hex[:12]}",
+                        timestamp=time.time(),
+                        endpoint="/v1/messages",
+                        model=model,
+                        thinking_level=thinking_level,
+                        transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                        temporary=temporary_chat,
+                        sticky_hit=False,
+                        tools_count=len(allowed_tools),
+                        tool_calls_count=0,
+                        input_tokens_est=total_input_tokens,
+                        output_tokens_est=0,
+                        cached_tokens_est=0,
+                        wait_ms=0,
+                        elapsed_ms=0,
+                        status="error",
+                        error_type=err_type,
+                        error_code=str(status_code),
+                    )
                 )
-            )
             return JSONResponse(error_body, status_code=code, headers=err_hdrs)
         if done_info.get("chat_id"):
             headers["X-Gemini-Chat-Id"] = str(done_info["chat_id"])
@@ -4027,7 +4212,10 @@ def create_app() -> Starlette:
         body, err_resp = await _read_json_object(request, anthropic=False)
         if err_resp is not None or body is None:
             return err_resp or JSONResponse({"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400)
-        system_text, messages = _prepare_conversation(body)
+        try:
+            system_text, messages = _prepare_conversation(body)
+        except ValueError as exc:
+            return JSONResponse({"error": {"message": str(exc), "type": "invalid_request_error"}}, status_code=400)
         if not messages:
             return JSONResponse({"error": {"message": "messages must not be empty", "type": "invalid_request_error"}}, status_code=400)
         tools, choice_mode = _extract_tools(body)
@@ -4037,8 +4225,13 @@ def create_app() -> Starlette:
 
         requested_model = str(body.get("model") or "gemini-4-hydrogen")
         raw_oai_max = body.get("max_completion_tokens")
-        if not isinstance(raw_oai_max, int):
-            raw_oai_max = body.get("max_tokens") if isinstance(body.get("max_tokens"), int) else None
+        if not (isinstance(raw_oai_max, int) and not isinstance(raw_oai_max, bool)):
+            raw_oai_fallback = body.get("max_tokens")
+            raw_oai_max = (
+                raw_oai_fallback
+                if (isinstance(raw_oai_fallback, int) and not isinstance(raw_oai_fallback, bool))
+                else None
+            )
         model, thinking_level = _resolve_model_and_thinking(
             requested_model,
             effort=str(body.get("reasoning_effort") or "") or None,
@@ -4206,29 +4399,30 @@ def create_app() -> Starlette:
             )
         except Exception as err:
             code, error_body, err_hdrs = _chat_error(err, anthropic=False)
-            status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=False)
-            telemetry.record(
-                RequestRecord(
-                    id=f"req_{uuid.uuid4().hex[:12]}",
-                    timestamp=time.time(),
-                    endpoint="/v1/chat/completions",
-                    model=model,
-                    thinking_level=thinking_level,
-                    transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
-                    temporary=temporary_chat,
-                    sticky_hit=False,
-                    tools_count=len(allowed_tools),
-                    tool_calls_count=0,
-                    input_tokens_est=prompt_tokens,
-                    output_tokens_est=0,
-                    cached_tokens_est=0,
-                    wait_ms=0,
-                    elapsed_ms=0,
-                    status="error",
-                    error_type=err_type,
-                    error_code=str(status_code),
+            if not getattr(events, "telemetry_recorded", False):
+                status_code, err_type, _msg, _hdrs = _api_error_response_parts(err, anthropic=False)
+                telemetry.record(
+                    RequestRecord(
+                        id=f"req_{uuid.uuid4().hex[:12]}",
+                        timestamp=time.time(),
+                        endpoint="/v1/chat/completions",
+                        model=model,
+                        thinking_level=thinking_level,
+                        transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                        temporary=temporary_chat,
+                        sticky_hit=False,
+                        tools_count=len(allowed_tools),
+                        tool_calls_count=0,
+                        input_tokens_est=prompt_tokens,
+                        output_tokens_est=0,
+                        cached_tokens_est=0,
+                        wait_ms=0,
+                        elapsed_ms=0,
+                        status="error",
+                        error_type=err_type,
+                        error_code=str(status_code),
+                    )
                 )
-            )
             return JSONResponse(error_body, status_code=code, headers=err_hdrs)
         if done_info.get("chat_id"):
             headers["X-Gemini-Chat-Id"] = str(done_info["chat_id"])
@@ -4406,13 +4600,14 @@ def create_app() -> Starlette:
             await self.app(scope, receive, send)
 
     middlewares: list[Middleware] = [Middleware(_GatewayAuthMiddleware)]
-    cors_origins = _cors_origins()
-    if cors_origins:
+    allow_origins, allow_origin_regex, _ = _cors_policy()
+    if allow_origins or allow_origin_regex:
         middlewares.insert(
             0,
             Middleware(
                 CORSMiddleware,
-                allow_origins=cors_origins,
+                allow_origins=allow_origins,
+                allow_origin_regex=allow_origin_regex,
                 allow_methods=["*"],
                 allow_headers=["*"],
                 expose_headers=[

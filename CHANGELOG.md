@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.15 (2026-12-17)
+
+- Fix permanent sticky-fence wedging in `StickyChatStore`: add a configurable TTL (`GEMINI_API_UNCERTAIN_FENCE_TTL_SECONDS`, default `60s`) to `_uncertain_requests` and `_uncertain_cids` so immediate SDK retries remain blocked while later user/cron turns recover cleanly instead of failing with `0ms` HTTP 502 forever, evict poisoned checkpoints on fence expiry, prune `_spilled_cids`, refcount `acquire_cid_lock()`, and emit rate-limited warning logs on fence hits.
+- Fix infinite loop (100% CPU hang / OOM) in `_StreamTagFilter` on inputs like `<followup_notes>hi`, `<followup` at EOF, `<tool_call_id>123`, and `<tool_call` at EOF.
+- Fix unstarted async-generator resource leak on early SSE client disconnects via `_StreamLease` so `await events.aclose()` always cancels queued tickets and releases `_HttpChatCleanupLease` even before the first `next()`.
+- Fix double `GatewayTelemetry` error recording on failed non-streaming `/v1/messages` and `/v1/chat/completions` calls, and stop `slot_id > 0` from resetting the freshly refreshed client after `try_auto_refresh_auth()`.
+- Harden security and input validation: restrict default CORS policy to localhost origins (`http(s)://127.0.0.1:*`, `localhost:*`, `[::1]:*`; explicit `GEMINI_API_CORS_ORIGINS="*"` still supported), reject `NaN`/`Inf` `queue_timeout_seconds` in `PATCH /v1/gateway/config`, reject lone UTF-16 surrogates with HTTP 400 (plus `surrogatepass` in `_sha256_text`), ignore boolean `max_tokens`/`max_completion_tokens`, cap base64 attachments at 50 MiB, and include `"type": "error"` on Anthropic empty-messages HTTP 400 responses.
+- Require `gemini-web-core>=0.1.14,<0.2` and `gemini-auto-approver>=0.1.7,<0.2`.
+
 ## 0.1.14 (2026-12-17)
 
 - Unlock safe higher concurrency across all Gemini 4 models on `/v1/processSession`: raise default `max_concurrency` from `2` to `6`, decouple fileless `carbon` and `neon` from the legacy `StreamGenerate` `Semaphore(1)` into independent per-model lanes (`hydrogen`: up to `max_concurrency`, `neon`: `GEMINI_API_NEON_CONCURRENCY` default `3`, `carbon`: `GEMINI_API_CARBON_CONCURRENCY` default `2`), and remove `_reinit_lock` from healthy hot-path `acquire_slot_client()` calls.

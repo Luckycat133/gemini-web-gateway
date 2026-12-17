@@ -2798,8 +2798,19 @@ def test_gateway_cors_model_lookup_and_optional_api_key(monkeypatch, tmp_path):
     monkeypatch.delenv("GEMINI_API_CORS_ORIGINS", raising=False)
 
     with TestClient(http_api.create_app()) as tc:
-        # CORS preflight works out-of-the-box for browser-based UIs
-        preflight = tc.options(
+        # Default CORS allows localhost browser UIs while blocking arbitrary third-party websites
+        local_preflight = tc.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
+        assert local_preflight.status_code == 200
+        assert local_preflight.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+        foreign_preflight = tc.options(
             "/v1/chat/completions",
             headers={
                 "Origin": "https://chat.example.com",
@@ -2807,8 +2818,7 @@ def test_gateway_cors_model_lookup_and_optional_api_key(monkeypatch, tmp_path):
                 "Access-Control-Request-Headers": "authorization,content-type",
             },
         )
-        assert preflight.status_code == 200
-        assert preflight.headers.get("access-control-allow-origin") == "*"
+        assert foreign_preflight.headers.get("access-control-allow-origin") is None
 
         # Single-model retrieval resolves canonical IDs and short aliases, 404 on unknown
         m_canon = tc.get("/v1/models/gemini-4-neon")
@@ -2825,10 +2835,26 @@ def test_gateway_cors_model_lookup_and_optional_api_key(monkeypatch, tmp_path):
 
         h = tc.get("/health").json()
         assert h["auth_required"] is False
-        assert h["cors_origins"] == ["*"]
+        assert h["cors_origins"] == ["http://127.0.0.1:*", "http://localhost:*"]
         assert h["auth_status"] in {"ready", "expired", "uninitialized"}
         assert "auth_reason" in h
         assert h["mac_app_ax_backend"] in {"native", "cua-driver", "unavailable", "unsupported"}
+
+    # Explicit GEMINI_API_CORS_ORIGINS="*" opt-in restores wildcard CORS
+    monkeypatch.setenv("GEMINI_API_CORS_ORIGINS", "*")
+    with TestClient(http_api.create_app()) as tc:
+        preflight = tc.options(
+            "/v1/chat/completions",
+            headers={
+                "Origin": "https://chat.example.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "*"
+        assert tc.get("/health").json()["cors_origins"] == ["*"]
+    monkeypatch.delenv("GEMINI_API_CORS_ORIGINS", raising=False)
 
     # Optional GEMINI_GATEWAY_API_KEY enforces Bearer or x-api-key while keeping /health & OPTIONS open
     monkeypatch.setenv("GEMINI_GATEWAY_API_KEY", "secret-key-1, secret-key-2")
@@ -3566,3 +3592,187 @@ def test_canned_refusal_regex_catches_text_ai_variant():
     assert http_api._CANNED_REFUSAL_RE.match("我是一个文本 AI，这超出了我的能力范围。")
     assert http_api._CANNED_REFUSAL_RE.match("我只是一个语言模型，无法提供这方面的帮助。")
     assert http_api._is_retryable_canned_refusal("我是一个文本 AI，这超出了我的能力范围。")
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "<followup_notes>hi</followup_notes>",
+        "<followup",
+        "prefix <followup_item>ok",
+        "<tool_call_id>123</tool_call_id>",
+        "<tool_call",
+        "before <tool_call_meta>after",
+    ],
+)
+def test_stream_tag_filter_never_loops_on_similar_tag_prefixes(sample):
+    flt = http_api._StreamTagFilter({"Read", "Bash"})
+    events = flt.feed(sample) + flt.finalize()
+    reconstructed = "".join(str(payload) for kind, payload in events if kind == "text")
+    assert reconstructed == sample
+
+
+def test_uncertain_fence_expires_after_ttl_and_unblocks_retries(monkeypatch):
+    from gemini_web_core.services.process_session_transport import ProcessSessionUncertainError
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(http_api.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *a, **k: None)
+    store = http_api.StickyChatStore(uncertain_fence_ttl_seconds=60.0)
+
+    async def run():
+        await store.record(
+            model="carbon",
+            thinking_level="high",
+            system_hash="sys",
+            fingerprints=["u1", "a1"],
+            metadata=["c_0000000000000099", "r_1", "rc_1", "ps:tok"],
+        )
+        await store.retain_uncertain_request(
+            model="carbon",
+            thinking_level="high",
+            system_hash="sys",
+            fingerprints=["u1", "a1", "u2"],
+            error="noop stall",
+        )
+        store._mark_uncertain_cid_locked((None, "c_0000000000000099"))
+
+        # Within 60s TTL: both exact retry and continuation are blocked
+        with pytest.raises(ProcessSessionUncertainError):
+            await store.match_prefix(
+                model="carbon",
+                thinking_level="high",
+                system_hash="sys",
+                fingerprints=["u1", "a1", "u2"],
+            )
+        with pytest.raises(ProcessSessionUncertainError):
+            await store.match_prefix(
+                model="carbon",
+                thinking_level="high",
+                system_hash="sys",
+                fingerprints=["u1", "a1", "u3"],
+            )
+
+        # After 60s TTL: retry is unblocked and poisoned CID checkpoints were evicted
+        fake_now[0] += 61.0
+        matched = await store.match_prefix(
+            model="carbon",
+            thinking_level="high",
+            system_hash="sys",
+            fingerprints=["u1", "a1", "u2"],
+        )
+        assert matched is None
+        assert store.active_count == 0
+
+    asyncio.run(run())
+
+
+def test_unstarted_stream_lease_aclose_releases_ticket_and_cleanup_pin(monkeypatch, tmp_path):
+    fake_client = SimpleNamespace(_running=True, build_label="boq_test", cookies={"SAPISID": "x"})
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *a, **k: None)
+
+    store = http_api.StickyChatStore()
+    limiter = http_api._ConcurrencyLimiter(max_concurrent=2, max_queued=4, queue_timeout=5.0)
+
+    async def run():
+        await store.record(
+            model="hydrogen",
+            thinking_level="medium",
+            system_hash=http_api._sha256_text(""),
+            fingerprints=[http_api._prepare_conversation({"messages": [{"role": "user", "content": "hi"}]})[1][0].fingerprint],
+            metadata=["c_00000000000000aa", "r_1", "rc_1", "ps:tok"],
+        )
+        _sys, msgs = http_api._prepare_conversation({
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "follow-up"},
+            ]
+        })
+        _hit, _cid, _cached, events = await http_api._execute_gemini_stream(
+            store=store,
+            limiter=limiter,
+            endpoint="/v1/messages",
+            model="hydrogen",
+            thinking_level="medium",
+            effective_system="",
+            messages=msgs,
+            allowed_tools=set(),
+            media_dir=tmp_path,
+            base_url="http://127.0.0.1:18090",
+        )
+        assert limiter.snapshot()["queued"] == 1
+        # Close WITHOUT ever calling __anext__()
+        await events.aclose()
+        assert limiter.snapshot()["queued"] == 0
+        assert not store._cid_pins
+
+    asyncio.run(run())
+
+
+def test_non_streaming_failure_records_telemetry_exactly_once(monkeypatch, tmp_path):
+    async def failing_stream_ps(**_kwargs):
+        raise RuntimeError("boom upstream")
+        yield  # pragma: no cover
+
+    fake_client = SimpleNamespace(_running=True, build_label="boq_test", cookies={"SAPISID": "x"})
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=fake_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "_stream_process_session", failing_stream_ps)
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *a, **k: None)
+
+    with TestClient(http_api.create_app()) as tc:
+        r1 = tc.post("/v1/messages", json={
+            "model": "gemini-4-hydrogen",
+            "messages": [{"role": "user", "content": "hello"}],
+        })
+        assert r1.status_code == 502
+        r2 = tc.post("/v1/chat/completions", json={
+            "model": "gemini-4-hydrogen",
+            "messages": [{"role": "user", "content": "hello 2"}],
+        })
+        assert r2.status_code == 502
+        stats = tc.get("/v1/gateway/stats").json()
+        assert stats["totals"]["requests_total"] == 2
+        assert stats["totals"]["requests_failed"] == 2
+
+
+def test_gateway_input_validation_hardening(monkeypatch, tmp_path):
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+
+    with TestClient(http_api.create_app()) as tc:
+        # 1. NaN / Inf queue_timeout_seconds rejected with 400
+        bad_nan = tc.patch(
+            "/v1/gateway/config",
+            content=b'{"queue_timeout_seconds": NaN}',
+            headers={"content-type": "application/json"},
+        )
+        assert bad_nan.status_code == 400
+        bad_inf = tc.patch(
+            "/v1/gateway/config",
+            content=b'{"queue_timeout_seconds": Infinity}',
+            headers={"content-type": "application/json"},
+        )
+        assert bad_inf.status_code == 400
+
+        # 2. Lone UTF-16 surrogate rejected with 400 (never 500 UnicodeEncodeError)
+        bad_surr = tc.post(
+            "/v1/messages",
+            content=b'{"model":"gemini-4-hydrogen","messages":[{"role":"user","content":"\\ud800"}]}',
+            headers={"content-type": "application/json"},
+        )
+        assert bad_surr.status_code == 400
+        assert bad_surr.json()["type"] == "error"
+
+        # 3. Anthropic empty messages returns {"type": "error", "error": ...}
+        empty_msg = tc.post("/v1/messages", json={"model": "gemini-4-hydrogen", "messages": []})
+        assert empty_msg.status_code == 400
+        assert empty_msg.json()["type"] == "error"
+
+        # 4. Oversized base64 attachment rejected with 400 before decoding
+        with pytest.raises(ValueError, match="50 MiB"):
+            http_api._decode_base64_attachment("image/png", "A" * (70 * 1024 * 1024))
