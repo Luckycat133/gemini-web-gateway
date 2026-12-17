@@ -19,6 +19,11 @@ from starlette.routing import Route
 from gemini_auto_approver import __version__ as mac_app_approver_version
 from gemini_auto_approver import prefer_conversation_allow_enabled
 from gemini_web_core.client_wrapper import get_gemini_client, initialize_client
+from gemini_web_core.constants import DEPRECATED_MODEL_MIGRATIONS
+from gemini_web_core.services.gemini_api_models import (
+    list_gemini_api_models,
+    resolve_gemini_api_model,
+)
 from gemini_web_core.services.process_session_transport import (
     process_session_enabled,
     process_session_models,
@@ -36,7 +41,11 @@ from gemini_web_core.services.web_task_approvals import (
 
 from . import __version__
 from .concurrency import _ConcurrencyLimiter
-from .protocol import _ADVERTISED_MODELS, _MODEL_BASE_ALIASES, _SAFE_MEDIA_NAME
+from .protocol import (
+    _MODEL_BASE_ALIASES,
+    _SAFE_MEDIA_NAME,
+    build_live_advertised_models,
+)
 from .sticky_store import StickyChatStore
 from .telemetry import GatewayTelemetry
 
@@ -50,6 +59,24 @@ def _http_api_attr(name: str, default: Any) -> Any:
     if mod is not None and hasattr(mod, name):
         return getattr(mod, name)
     return default
+
+
+def _query_truthy(request: Request, name: str) -> bool:
+    raw = (request.query_params.get(name) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _peek_initialized_client() -> Any | None:
+    """Return an already-initialized Gemini client without triggering blocking auth/init."""
+    get_client_fn = _http_api_attr("get_gemini_client", get_gemini_client)
+    if get_client_fn is not get_gemini_client:
+        with suppress(Exception):
+            return get_client_fn()
+        return None
+    from gemini_web_core import client_wrapper
+
+    cm = getattr(client_wrapper, "_client_manager", None)
+    return getattr(cm, "_client", None)
 
 
 def _ps_max_prompt_bytes() -> int:
@@ -355,15 +382,46 @@ def build_gateway_routes(
         items = telemetry.recent_requests(limit=limit, model=model_filter, status=status_filter)
         return JSONResponse({"count": len(items), "requests": items})
 
-    async def list_models(_request: Request) -> JSONResponse:
-        return JSONResponse({"object": "list", "data": list(_ADVERTISED_MODELS)})
+    async def list_models(request: Request) -> JSONResponse:
+        build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
+        data = list(build_live_fn(_peek_initialized_client()))
+        if _query_truthy(request, "include_api_catalog"):
+            include_restricted = _query_truthy(request, "include_restricted")
+            seen_ids = {str(item.get("id") or "").lower() for item in data}
+            for api_model in list_gemini_api_models(include_restricted=include_restricted):
+                mid = str(api_model.get("id") or "").lower()
+                if mid and mid not in seen_ids:
+                    data.append(api_model)
+                    seen_ids.add(mid)
+        return JSONResponse({"object": "list", "data": data})
+
+    async def gateway_catalog(request: Request) -> JSONResponse:
+        build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
+        include_restricted = _query_truthy(request, "include_restricted")
+        modality = (request.query_params.get("modality") or "").strip() or None
+        return JSONResponse({
+            "web_models": build_live_fn(_peek_initialized_client()),
+            "api_models": list_gemini_api_models(modality=modality, include_restricted=include_restricted),
+            "deprecated_migrations": dict(DEPRECATED_MODEL_MIGRATIONS),
+        })
 
     async def get_model(request: Request) -> JSONResponse:
         raw_id = str(request.path_params.get("model_id") or "").strip().lower()
+        build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
+        live_models = build_live_fn(_peek_initialized_client())
         canonical_base = _MODEL_BASE_ALIASES.get(raw_id)
-        for item in _ADVERTISED_MODELS:
-            if item["id"].lower() == raw_id or (canonical_base and item["id"].lower() == f"gemini-4-{canonical_base}"):
+        for item in live_models:
+            item_id = str(item.get("id") or "").lower()
+            upstream_id = str(item.get("upstream_model_id") or "").lower()
+            if (
+                item_id == raw_id
+                or (upstream_id and upstream_id == raw_id)
+                or (canonical_base and item_id == f"gemini-4-{canonical_base}")
+            ):
                 return JSONResponse(dict(item))
+        api_spec = resolve_gemini_api_model(raw_id)
+        if api_spec is not None:
+            return JSONResponse(api_spec.to_dict())
         return JSONResponse(
             {"error": {"type": "invalid_request_error", "message": f"Model '{raw_id}' not found", "code": "model_not_found"}},
             status_code=404,
@@ -396,6 +454,7 @@ def build_gateway_routes(
         Route("/v1/gateway/config", gateway_patch_config, methods=["PATCH"]),
         Route("/v1/gateway/stats", gateway_stats, methods=["GET"]),
         Route("/v1/gateway/requests", gateway_requests, methods=["GET"]),
+        Route("/v1/gateway/catalog", gateway_catalog, methods=["GET"]),
         Route("/v1/models", list_models, methods=["GET"]),
         Route("/v1/models/{model_id:path}", get_model, methods=["GET"]),
         Route("/v1/quota", quota, methods=["GET"]),

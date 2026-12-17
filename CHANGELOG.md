@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.16 (2026-12-17)
+
+- Add `gemini-4-auto` (`Gemini 4 Auto`, `effort_levels: ["low"]`) to advertised Gemini Web models, expand `_MODEL_BASE_ALIASES` for `auto`/`自动`/`gemini-4-auto` and Google's Dec 15, 2026 `argon`/`gemini-4-argon` -> `carbon` migration, and route `auto` cleanly over non-heavy open `/v1/processSession` slots.
+- Add live model catalog discovery via `build_live_advertised_models(client)` in `GET /v1/models` and `GET /v1/models/{model_id:path}` (without triggering blocking client initialization), automatically exposing newly discovered Gemini Web models alongside canonical families.
+- Expose the Dec 2026 official Gemini API catalog via `GET /v1/models?include_api_catalog=true`, `GET /v1/models/{model_id:path}` fallback (e.g., `gemini-nano-banana-3`, `lyria-4`, `gemini-decision-2`), and a new `GET /v1/gateway/catalog` endpoint returning `web_models`, `api_models`, and `deprecated_migrations`.
+- Require `gemini-web-core>=0.1.15,<0.2`.
+
 ## 0.1.15 (2026-12-17)
 
 - Fix permanent sticky-fence wedging in `StickyChatStore`: add a configurable TTL (`GEMINI_API_UNCERTAIN_FENCE_TTL_SECONDS`, default `60s`) to `_uncertain_requests` and `_uncertain_cids` so immediate SDK retries remain blocked while later user/cron turns recover cleanly instead of failing with `0ms` HTTP 502 forever, evict poisoned checkpoints on fence expiry, prune `_spilled_cids`, refcount `acquire_cid_lock()`, and emit rate-limited warning logs on fence hits.

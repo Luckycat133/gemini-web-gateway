@@ -142,6 +142,7 @@ from .protocol import (
     _sha256_text,
     _spill_large_prompt_to_file,
     _strip_client_billing_headers as _strip_client_billing_headers,
+    build_live_advertised_models as build_live_advertised_models,
 )
 from .routes_gateway import (
     _DEFAULT_CORS_DISPLAY as _DEFAULT_CORS_DISPLAY,
