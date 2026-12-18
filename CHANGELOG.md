@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.20 (2026-12-18)
+
+- Fix intermittent tool-calling refusals on `gemini-4-neon` (both inline `/v1/processSession` and `message.txt`-spilled sessions) by replacing bracketed `[System Instructions]` / `[Local Client Tools Bridge]` headers with natural `Session Context:` and honest top-level `Output Protocol (Client-Side Tool Execution):` framing that clarifies `<tool_call>` blocks are structured requests parsed and executed by the caller's local client rather than model-side claims of shell access.
+- Inject concise client-parser tool reminders on non-spilled fresh turns and multi-turn sticky follow-ups (`split_idx >= 2`), preventing tool-protocol drift across turns.
+
 ## 0.1.19 (2026-12-18)
 
 - Add OpenAI-compatible `POST /v1/images/edits` (supporting both `multipart/form-data` with `image`/`image[]` uploads and JSON base64/data-URL payloads, up to 10 images) routed through Gemini Web image Mode `14` (`client.image_generation_scope(...)`, **Nano Banana 3**) with `size`, `aspect_ratio`, `resolution` (`1K`/`2K`), `output_format` (`image`/`gif`), and `response_format` (`url`/`b64_json`).
