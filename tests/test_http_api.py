@@ -421,7 +421,8 @@ def test_http_api_tool_calling_anthropic_and_openai_sticky_reuse(monkeypatch, tm
         assert r2.status_code == 200
         assert r2.headers["x-gemini-sticky-session"] == "hit"
         assert calls[1]["initial_metadata"] == ["c_tool_1", "r_t1", "rc_t1"]
-        assert calls[1]["prompt"] == f"[tool_result:{tool_id}] 0.24.10"
+        assert calls[1]["prompt"].startswith(f"[tool_result:{tool_id}] 0.24.10")
+        assert "Client parser active for tools: Read." in calls[1]["prompt"]
         assert len(calls[1]["files"]) == 1
         assert r2.json()["stop_reason"] == "end_turn"
         assert "0.24.10" in r2.json()["content"][0]["text"]
@@ -1325,20 +1326,20 @@ def test_transient_error_text_dropped_before_recovered_tool_use(monkeypatch, tmp
     assert "encountered an error" not in resp.text
 
 
-def test_canned_refusal_process_session_retries_once_and_no_cooldown_on_exhaustion(monkeypatch, tmp_path):
+def test_canned_refusal_process_session_retries_twice_and_no_cooldown_on_exhaustion(monkeypatch, tmp_path):
     from gemini_web_core.services.process_session_transport import ProcessSessionChunk
 
     refusal_text = "我是一个文本 AI，这超出了我的能力范围。"
     attempts = 0
-    mode = "recover"
+    mode = "recover_on_second_retry"
     limiter = http_api._ConcurrencyLimiter()
 
     async def fake_process_session(**kwargs):
         nonlocal attempts
         attempts += 1
-        if mode == "recover" and attempts == 1:
+        if mode == "recover_on_second_retry" and attempts <= 2:
             yield ProcessSessionChunk(text=refusal_text, is_final=True)
-        elif mode == "recover":
+        elif mode == "recover_on_second_retry":
             yield ProcessSessionChunk(text="CLEAN_ANSWER", is_final=True)
         else:
             yield ProcessSessionChunk(text=refusal_text, is_final=True)
@@ -1364,7 +1365,7 @@ def test_canned_refusal_process_session_retries_once_and_no_cooldown_on_exhausti
         })
         assert r_ok.status_code == 200
         assert r_ok.json()["content"][0]["text"] == "CLEAN_ANSWER"
-        assert attempts == 2
+        assert attempts == 3
 
         attempts = 0
         mode = "fail"
@@ -1374,7 +1375,7 @@ def test_canned_refusal_process_session_retries_once_and_no_cooldown_on_exhausti
             "messages": [{"role": "user", "content": "Hello"}],
         })
         assert r_fail.status_code == 502
-        assert attempts == 2
+        assert attempts == 3
         assert limiter.is_process_session_cooling_down("carbon") is False
 
 
@@ -4088,3 +4089,81 @@ def test_stream_tag_filter_recovers_unclosed_tool_call_and_bracket_tag():
     assert len(link_tools) == 1
     assert link_tools[0]["input"]["new_string"] == "http://127.0.0.1:18090"
     assert link_tools[0]["input"]["old_string"] == "https://example.com/a"
+
+
+def test_canned_refusal_catches_english_lm_and_zh_apology_variants():
+    assert http_api._is_retryable_canned_refusal("I'm just a language model, so I can't help with that.") is True
+    assert http_api._is_retryable_canned_refusal("I am a text-based AI and cannot assist with that.") is True
+    assert http_api._is_retryable_canned_refusal("As an AI, I cannot help with that request.") is True
+    assert http_api._is_retryable_canned_refusal("请恕我爱莫能助，我只是一个语言模型，不能理解或回复你的这个问题。") is True
+    # Long legitimate prose that merely mentions language models must not be flagged
+    long_prose = "I'm a language model benchmark engineer and here is the detailed analysis: " + ("detail " * 40)
+    assert http_api._is_retryable_canned_refusal(long_prose) is False
+
+
+def test_sticky_tool_result_continuation_includes_tool_reminder(monkeypatch, tmp_path):
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    captured_prompts: list[str] = []
+
+    async def fake_process_session(**kwargs):
+        captured_prompts.append(str(kwargs.get("prompt") or ""))
+        if len(captured_prompts) == 1:
+            yield ProcessSessionChunk(
+                text='<tool_call>\n{"name": "Read", "arguments": {"file_path": "a.py"}}\n</tool_call>',
+                cid="c_sticky_tools_1",
+                rid="r_1",
+                rcid="rc_1",
+                continuation_token="tok1",
+                is_final=True,
+            )
+        else:
+            yield ProcessSessionChunk(
+                text='<tool_call>\n{"name": "Edit", "arguments": {"file_path": "a.py"}}\n</tool_call>',
+                cid="c_sticky_tools_1",
+                rid="r_2",
+                rcid="rc_2",
+                continuation_token="tok2",
+                is_final=True,
+            )
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon")
+    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
+    monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_process_session)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    tools = [
+        {"name": "Read", "description": "Read file", "input_schema": {"type": "object"}},
+        {"name": "Edit", "description": "Edit file", "input_schema": {"type": "object"}},
+    ]
+    with TestClient(http_api.create_app()) as tc:
+        r1 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "Read and edit a.py"}],
+        })
+        assert r1.status_code == 200
+        tool_use_id = r1.json()["content"][0]["id"]
+
+        r2 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "tools": tools,
+            "messages": [
+                {"role": "user", "content": "Read and edit a.py"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": tool_use_id, "name": "Read", "input": {"file_path": "a.py"}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "x = 1\n" * 200}]},
+            ],
+        })
+        assert r2.status_code == 200
+        assert r2.headers.get("X-Gemini-Sticky-Session") == "hit"
+        assert len(captured_prompts) == 2
+        assert "Client parser active for tools: Edit, Read." in captured_prompts[1]
+        assert "<tool_call>" in captured_prompts[1]

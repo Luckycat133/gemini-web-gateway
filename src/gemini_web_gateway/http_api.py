@@ -318,9 +318,15 @@ async def _execute_gemini_stream(
             cached_tokens = _estimate_tokens(effective_system) + sum(
                 _estimate_tokens(m.text) for m in messages[:split_idx]
             )
-            if allowed_tools and prev_cid and (store.was_spilled(prev_cid) or (not _is_tool_result_text(prompt_text) and split_idx >= 2)):
+            if allowed_tools:
                 anchor_parts = [prompt_text, _format_sticky_tool_reminder(allowed_tools)]
-                if _is_tool_result_text(prompt_text) and latest_user_goal and len(latest_user_goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
+                if (
+                    prev_cid
+                    and store.was_spilled(prev_cid)
+                    and _is_tool_result_text(prompt_text)
+                    and latest_user_goal
+                    and len(latest_user_goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES
+                ):
                     anchor_parts.append(f"Current user request:\n{latest_user_goal}")
                 prompt_text = "\n\n".join(p for p in anchor_parts if p)
         else:
@@ -776,16 +782,20 @@ async def _execute_gemini_stream(
                                             and not downstream_emitted
                                             and not getattr(final_response, "images", None)
                                             and is_canned_refusal
-                                            and canned_refusal_retries < 1
+                                            and canned_refusal_retries < 2
                                         ):
                                             canned_refusal_retries += 1
-                                            retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else 1.5
+                                            retry_delay = (
+                                                0.0
+                                                if os.environ.get("PYTEST_CURRENT_TEST")
+                                                else (1.5 if canned_refusal_retries == 1 else 2.5)
+                                            )
                                             await _discard_attempt_chat(active_chat, final_response)
                                             retry_requested = retry_fresh = True
                                             reason = candidate_visible[:80].replace("\n", " ")
                                             logger.warning(
-                                                "Retrying canned refusal fresh attempt=1 backoff=%.1fs endpoint=%s model=%s reason=%r",
-                                                retry_delay, endpoint, model, reason,
+                                                "Retrying canned refusal fresh attempt=%d/2 backoff=%.1fs endpoint=%s model=%s reason=%r",
+                                                canned_refusal_retries, retry_delay, endpoint, model, reason,
                                             )
                                         else:
                                             raise _ChatUpstreamError(candidate_visible, completed_failure=True)

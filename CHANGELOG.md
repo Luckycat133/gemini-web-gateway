@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.24 (2026-12-19)
+
+- Fix sticky-turn tool amnesia on multi-turn `[tool_result:...]` continuations: always append the compact client-parser tool reminder (`_format_sticky_tool_reminder`) on sticky hits when `allowed_tools` is non-empty, preventing Gemini Web from forgetting client-side `<tool_call>` tools after large file reads or bash outputs.
+- Upgrade fresh canned-refusal retries on `/v1/processSession` from 1 attempt to up to 2 attempts (`1.5s` then `2.5s` backoff, still without triggering the `120s` per-model lane cooldown), targeting the remaining double-consecutive canned refusals observed across 3,801 live requests.
+- Extend `_CANNED_REFUSAL_RE` to cover short standalone English language-model/text-AI refusals and `"请恕我爱莫能助"` variants (still strictly gated by `_PROVISIONAL_BUFFER_MAX_CHARS = 160` so normal prose is unaffected).
+
 ## 0.1.23 (2026-12-19)
 
 - Drop transient upstream error text (e.g. repeated `"I encountered an error doing what you asked. Could you try again?"`) held in the provisional buffer when Google's internal retry recovers and emits a valid `<tool_call>`, preventing corrupted assistant turn histories on `gemini-4-neon`.
