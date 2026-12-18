@@ -1,11 +1,22 @@
 # gemini-web-gateway
 
-Local Anthropic (`/v1/messages`) + OpenAI (`/v1/chat/completions`) HTTP API gateway backed by
-Gemini Web sessions via `gemini-web-core`.
+Local **Anthropic** (`/v1/messages`) and **OpenAI** (`/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`, `/v1/models`) HTTP API gateway backed by Gemini Web sessions via [`gemini-web-core`](https://github.com/Luckycat133/gemini-web-core).
+
+> Disclaimer: Technical research and educational project interacting with reverse-engineered Gemini Web behavior. It may violate Google Terms of Service and carry account restriction risk. Use at your own discretion.
+
+## Highlights
+
+- **Anthropic & OpenAI API compatible**: Plug directly into Claude Code, Codex, Cherry Studio, OpenWebUI, LobeChat, or any standard Anthropic/OpenAI SDK (`http://127.0.0.1:18090`).
+- **Gemini 4 Web Chat (`/v1/processSession`)**: Supports `gemini-4-hydrogen` (default), `gemini-4-neon`, `gemini-4-carbon`, and `gemini-4-auto` with native Temporary Chat, 10-minute sticky-session prompt caching, and bounded per-model concurrency lanes.
+- **Nano Banana 3 Image Generation & Editing**:
+  - `POST /v1/images/generations` — Gemini Web Mode `14` with `size`, `aspect_ratio` (`1:1`, `9:16`, `3:4`, `4:3`, `16:9`), `resolution` (`1K`/`2K`), and `output_format` (`image`/`gif`).
+  - `POST /v1/images/edits` — Supports both `multipart/form-data` (`image` / `image[]`, up to 10 images) and JSON base64/data URLs.
+- **Open Control Plane HTTP API v1**: Built-in `/health`, `/v1/gateway/stats`, `/v1/gateway/queue`, `/v1/gateway/config` (hot-reload `max_concurrency`, `max_queue`, `queue_timeout_seconds`, auto-approval controls), and `/v1/gateway/logs` — powering [**Gemini Web Studio**](https://github.com/Luckycat133/gemini-web-app) (macOS SwiftUI app) and open to community **Windows / Web / TUI** clients ([Control Plane Spec](https://github.com/Luckycat133/gemini-web-app/blob/main/docs/CONTROL_PLANE_SPEC.md)).
+- **Local-only & Privacy-first**: Binds to `127.0.0.1`, zero telemetry, zero prompt/cookie logging.
 
 ## Installation
 
-Use matching local checkouts or wheels for `gemini-auto-approver` 0.1.1 and `gemini-web-core` 0.1.2 or compatible later 0.1.x versions.
+Use matching checkouts or wheels for `gemini-auto-approver>=0.1.7,<0.2` and `gemini-web-core>=0.1.18,<0.2`:
 
 ```bash
 uv venv
@@ -18,7 +29,13 @@ uv pip install --python .venv/bin/python -e ../gemini-auto-approver -e ../gemini
 gemini-web-gateway --host 127.0.0.1 --port 18090
 ```
 
-## Task approvals
+Connect **Claude Code**:
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:18090 ANTHROPIC_API_KEY=local claude
+```
+
+## Task Approvals
 
 Set `GEMINI_TASK_PREFER_CONVERSATION_ALLOW=true` in the gateway environment to prefer a verified conversation grant, falling back to a one-time grant. Leave just one approval watcher running. A local Mac action requires Gemini.app to be open.
 
@@ -32,3 +49,14 @@ Check `GET /health` to distinguish the configured policy from the current watche
 | `mac_app_approver_version` | Version of the loaded standalone approval library. |
 
 A running watcher can still be waiting for authentication or a readable Mac window. The backend field identifies the selected driver. Use `gemini-auto-approve doctor --backend cua-driver` to check window access when that driver is selected.
+
+## Gemini Web Ecosystem
+
+- [**Gemini Web Studio** (`gemini-web-app`)](https://github.com/Luckycat133/gemini-web-app) — Native macOS SwiftUI desktop & menu bar control center + Open Control Plane Spec for Windows/Web/TUI clients
+- [**gemini-web-mcp**](https://github.com/Luckycat133/gemini-web-mcp) — Official MCP Python SDK v2 server (8 tools) + account CLI
+- [**gemini-web-core**](https://github.com/Luckycat133/gemini-web-core) — Shared Gemini Web protocol, auth, and transport core
+- [**gemini-auto-approver**](https://github.com/Luckycat133/gemini-auto-approver) — macOS Accessibility auto-approver for Gemini.app confirmation cards
+
+## License
+
+[`AGPL-3.0-only`](LICENSE)
