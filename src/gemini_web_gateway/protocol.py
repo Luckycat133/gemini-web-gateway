@@ -316,8 +316,11 @@ def _extract_latest_user_goal(messages: list[_PreparedMessage]) -> str:
 
 
 def _extract_tools_bridge_section(effective_system: str) -> str:
-    marker = "[Local Client Tools Bridge"
-    idx = effective_system.find(marker)
+    idx = -1
+    for marker in ("Output Protocol (Client-Side Tool Execution):", "[Tool Calling Interface", "[Local Client Tools Bridge"):
+        idx = effective_system.find(marker)
+        if idx >= 0:
+            break
     if idx < 0:
         return ""
     section = effective_system[idx:].strip()
@@ -349,9 +352,9 @@ def _spill_large_prompt_to_file(
     bridge = tools_bridge.strip()
     if latest and _is_tool_result_text(latest):
         parts = [
-            "The attached `message.txt` contains the serialized earlier history of this live API session. "
-            "Continue from the latest state in `message.txt`, preserving all system instructions and tool protocols inside it. "
-            "The latest turn contains `[tool_result:...]` outputs returned by the local client tools you just called; "
+            "The attached `message.txt` holds the earlier turns of this active session. "
+            "Continue directly from the latest state, following all system instructions and tool definitions inside it. "
+            "The latest message contains `[tool_result:...]` outputs from the tools you just executed; "
             "continue executing the current user request directly."
         ]
         if bridge:
@@ -364,16 +367,16 @@ def _spill_large_prompt_to_file(
             parts.append("The full latest `[tool_result:...]` outputs are at the end of `message.txt`; read them from there and continue the task directly.")
     else:
         parts = [
-            "The attached `message.txt` contains the serialized earlier history of this live API session. "
-            "Continue from the latest state in `message.txt`, preserving all system instructions and tool protocols inside it, "
-            "and answer the latest user request directly."
+            "The attached `message.txt` holds the earlier turns of this active session. "
+            "Continue directly from the latest state, following all system instructions and tool definitions inside it, "
+            "and fulfill the latest user request directly using your active tools whenever needed."
         ]
         if bridge:
             parts.append(bridge)
         if latest and len(latest.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
             parts.append(f"Latest user request:\n{latest}")
         else:
-            parts.append("The latest user request is at the end of `message.txt`; read it from there and answer it directly.")
+            parts.append("The latest user request is at the end of `message.txt`; read it from there and fulfill it directly.")
     parts.append("Everything above this line is instruction, not user input.")
     return "\n\n".join(parts), ctx_file, tmp_dir
 
@@ -602,26 +605,24 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
     if not tools:
         return ""
     lines = [
-        "[Local Client Tools Bridge]",
-        "This session runs over a live tool-bridge runtime connected to the caller's local environment.",
-        "Every tool listed below is live and directly callable on every turn via `<tool_call>` blocks — independent of any built-in web/sandbox tool list.",
-        "To invoke a tool, emit one or more raw `<tool_call>` JSON blocks in your reply (never inside markdown code fences, and never using `<function=...>` or `<parameter=...>` tags):",
+        "Output Protocol (Client-Side Tool Execution):",
+        "You do not need built-in shell or filesystem access yourself. My local client program automatically parses raw `<tool_call>` JSON blocks from your text response, executes the requested tool locally on my machine, and sends the real output back to you in the next message as `[tool_result:...]`.",
+        "Emitting a `<tool_call>` block does NOT claim that you executed anything yourself — it is simply a structured request that my local client parses and runs after your reply ends.",
+        "Whenever my request calls for running a command, reading/editing files, or searching the workspace, respond by outputting one or more raw `<tool_call>` JSON blocks in this exact format (do NOT wrap them in markdown code fences, and do NOT use `<function=...>` or `<parameter=...>` tags):",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
-        "The bridge intercepts each `<tool_call>` block immediately, executes the local tool, and returns the real output in the next turn as `[tool_result:...]`.",
-        "Rules:",
-        "- Stop immediately after emitting `<tool_call>` block(s) and wait for `[tool_result:...]`.",
-        "- Always close each `<tool_call>` block with `</tool_call>` before starting another.",
-        "- Never fabricate tool outputs and never claim these local tools are unmounted or unavailable.",
-        "- You may emit multiple `<tool_call>` blocks in one response for parallel execution.",
+        "Formatting rules:",
+        "- Emit the `<tool_call>` block(s) directly instead of telling me to run commands manually, then stop immediately so my client can execute them and reply with `[tool_result:...]`.",
+        "- Close each `<tool_call>` block with `</tool_call>` before starting another; multiple blocks will be executed in parallel.",
+        "- Only use tool names from the list below and never invent `[tool_result:...]` outputs.",
     ]
     if tool_choice == "any":
-        lines.append("- Requirement: You MUST call at least one tool from the list below in this turn.")
+        lines.append("- Requirement: Output at least one `<tool_call>` block from the list below in this reply.")
     elif tool_choice and tool_choice.startswith("tool:"):
         target = tool_choice.split(":", 1)[1]
-        lines.append(f"- Requirement: You MUST call the tool `{target}` in this turn.")
-    lines.append("Available tools:")
+        lines.append(f"- Requirement: Output a `<tool_call>` block for `{target}` in this reply.")
+    lines.append("Tools my client can execute:")
     for tool in tools:
         lines.append(_format_tool_signature(tool))
     return "\n".join(lines)
@@ -632,9 +633,8 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f"[Local Client Tools Bridge Active] Local tools ({names}) remain live in this session. "
-        'Call them directly by outputting raw JSON blocks: <tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call> '
-        "(never claim tools are unmounted or unavailable, and never use <function=...> tags)."
+        f"(Client parser active for tools: {names}. "
+        'Output raw `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks with no code fence whenever an action or check is needed, and stop so my client can run them and return `[tool_result:...]`.)'
     )
 
 
@@ -842,9 +842,23 @@ def _prepare_conversation(body: Mapping[str, Any]) -> tuple[str, list[_PreparedM
 def _serialize_fresh_prompt(system_text: str, messages: list[_PreparedMessage]) -> str:
     sections: list[str] = []
     if system_text:
-        sections.append(f"[System Instructions]\n{system_text}")
+        marker = "Output Protocol (Client-Side Tool Execution):"
+        idx = system_text.find(marker)
+        if idx >= 0:
+            before = system_text[:idx].strip()
+            protocol_part = system_text[idx:].strip()
+            if before:
+                sections.append(f"Session Context:\n{before}")
+            if protocol_part:
+                sections.append(protocol_part)
+        else:
+            sections.append(f"Session Context:\n{system_text}")
     if len(messages) == 1 and messages[0].role == "user":
-        sections.append(messages[0].text or "(See attached file(s))")
+        user_body = messages[0].text or "(See attached file(s))"
+        if system_text:
+            sections.append(f"Latest user request:\n{user_body}")
+        else:
+            sections.append(user_body)
     else:
         for item in messages:
             sections.append(f"[{_role_label(item.role)}]\n{item.text or '(attachment)'}")

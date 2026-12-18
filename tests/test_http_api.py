@@ -3041,7 +3041,7 @@ def test_spill_large_prompt_preserves_tools_bridge_and_user_goal(monkeypatch):
     )
     try:
         assert ctx_path is not None and ctx_path.is_file()
-        assert "[Local Client Tools Bridge" in wrapper
+        assert "Output Protocol (Client-Side Tool Execution):" in wrapper
         assert "Current user request:\n请更新所有 provider 配置并全程使用中文" in wrapper
         assert "[tool_result:...]" in wrapper
         assert "language" not in wrapper.lower()
@@ -3348,6 +3348,8 @@ def test_tool_bridge_instructions_avoid_prompt_injection_triggers():
     assert "Bash, Edit, Read" in reminder
     assert "<tool_call>" in reminder
     assert "ignore " not in reminder.lower()
+    assert "bridge" not in reminder.lower()
+    assert "unmounted" not in reminder.lower()
 
     tools_inst = http_api._format_tools_instructions(
         [{"name": "Bash", "description": "Run shell", "input_schema": {"type": "object"}}],
@@ -3355,6 +3357,17 @@ def test_tool_bridge_instructions_avoid_prompt_injection_triggers():
     )
     assert "<tool_call>" in tools_inst
     assert "ignore " not in tools_inst.lower()
+    assert "bridge" not in tools_inst.lower()
+    assert "sandbox" not in tools_inst.lower()
+    assert "unmounted" not in tools_inst.lower()
+
+    fresh = http_api._serialize_fresh_prompt(
+        f"You are Claude Code.\n\n{tools_inst}",
+        [http_api._PreparedMessage(role="user", fingerprint="fp1", text="check ffmpeg", attachments=(), user_text="check ffmpeg")],
+    )
+    assert "[System Instructions]" not in fresh
+    assert "Output Protocol (Client-Side Tool Execution):" in fresh
+    assert "Latest user request:\ncheck ffmpeg" in fresh
 
 
 def test_stream_tag_filter_unwraps_self_linkified_urls_inside_tool_args():

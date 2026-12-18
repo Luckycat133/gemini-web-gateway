@@ -317,7 +317,7 @@ async def _execute_gemini_stream(
             cached_tokens = _estimate_tokens(effective_system) + sum(
                 _estimate_tokens(m.text) for m in messages[:split_idx]
             )
-            if allowed_tools and prev_cid and store.was_spilled(prev_cid):
+            if allowed_tools and prev_cid and (store.was_spilled(prev_cid) or (not _is_tool_result_text(prompt_text) and split_idx >= 2)):
                 anchor_parts = [prompt_text, _format_sticky_tool_reminder(allowed_tools)]
                 if _is_tool_result_text(prompt_text) and latest_user_goal and len(latest_user_goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
                     anchor_parts.append(f"Current user request:\n{latest_user_goal}")
@@ -486,6 +486,10 @@ async def _execute_gemini_stream(
                             tools_bridge=tools_bridge,
                         )
                         used_spilled_file = ctx_file_path is not None
+                        if not used_spilled_file and allowed_tools and existing_meta is None:
+                            reminder = _format_sticky_tool_reminder(allowed_tools)
+                            if reminder and reminder not in attempt_prompt:
+                                attempt_prompt = f"{attempt_prompt}\n\n{reminder}"
                         file_paths = await _materialize_attachments(temp_dir, attach_msgs)
                         if ctx_file_path is not None:
                             file_paths.append(str(ctx_file_path))
