@@ -1078,6 +1078,16 @@ async def _execute_gemini_stream(
                         error_code=str(status_code),
                     )
                 )
+                logger.warning(
+                    "gateway_request_error status=%s err=%s endpoint=%s model=%s wait_ms=%d elapsed_ms=%d detail=%s",
+                    status_code,
+                    err_type or type(err).__name__,
+                    endpoint,
+                    model,
+                    max(0, wait_ms),
+                    max(0, elapsed_ms),
+                    str(err)[:240],
+                )
                 if wait_ms >= _SLOW_WAIT_WARNING_MS or elapsed_ms >= _SLOW_ELAPSED_WARNING_MS:
                     logger.warning(
                         "gateway_slow_request status=error code=%s err=%s endpoint=%s model=%s wait_ms=%d elapsed_ms=%d",

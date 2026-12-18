@@ -111,6 +111,12 @@ def _is_retryable_canned_refusal(text: str) -> bool:
     )
 
 
+_TRANSIENT_FAILURE_PREFIX_RE = re.compile(
+    r"\A(?:\s*(?:" + "|".join(re.escape(p) for p in _TRANSIENT_FAILURE_PHRASES) + r")[.?!]?\s*)+",
+    re.IGNORECASE,
+)
+
+
 def _is_transient_generation_failure(text: str) -> bool:
     normalized = " ".join(text.split()).strip()
     if not normalized:
@@ -119,6 +125,13 @@ def _is_transient_generation_failure(text: str) -> bool:
         return True
     if _TRANSIENT_FAILURE_REPEAT_RE.match(normalized):
         return True
+    # Also catch 1+ complete error phrases followed by a truncated repeat prefix
+    # (e.g. "...something else instead?I'm having a hard").
+    prefix_match = _TRANSIENT_FAILURE_PREFIX_RE.match(normalized)
+    if prefix_match is not None:
+        tail = normalized[prefix_match.end():].strip().lower()
+        if not tail or any(p.lower().startswith(tail) for p in _TRANSIENT_FAILURE_PHRASES):
+            return True
     # Also catch an unclosed <tool_call> aborted mid-stream with a trailing Google error phrase.
     lower = normalized.lower()
     if "<tool_call" in lower and "</tool_call>" not in lower and _TRANSIENT_FAILURE_SUFFIX_RE.search(normalized):
@@ -200,13 +213,18 @@ class _StreamTagFilter:
         out: list[tuple[str, Any]] = []
         while self._buf:
             lt = self._buf.find("<")
-            if lt < 0:
+            lb = self._buf.find("[") if self._allowed_tools else -1
+            if lt < 0 and lb < 0:
                 self._emit_text_events(self._buf, out)
                 self._buf = ""
                 break
-            if lt > 0:
-                self._emit_text_events(self._buf[:lt], out)
-                self._buf = self._buf[lt:]
+            if lt >= 0 and lb >= 0:
+                marker_pos = min(lt, lb)
+            else:
+                marker_pos = lt if lt >= 0 else lb
+            if marker_pos > 0:
+                self._emit_text_events(self._buf[:marker_pos], out)
+                self._buf = self._buf[marker_pos:]
 
             lower = self._buf.lower()
             if lower.startswith("<followup"):
@@ -223,13 +241,15 @@ class _StreamTagFilter:
                     self._buf = self._buf[max(1, consumed):]
                     continue
 
-            if self._allowed_tools and lower.startswith("<tool_call"):
+            if self._allowed_tools and (lower.startswith("<tool_call") or lower.startswith("[tool_call")):
+                is_bracket = lower.startswith("[")
+                close_delim = "]" if is_bracket else ">"
                 after_name = self._buf[10:11]
                 if not after_name:
                     if not final:
                         break
-                elif after_name.isspace() or after_name == ">":
-                    consumed, parsed_events = self._consume_tool_call(final=final)
+                elif after_name.isspace() or after_name == close_delim:
+                    consumed, parsed_events = self._consume_tool_call(final=final, is_bracket=is_bracket)
                     if consumed is None:
                         break
                     if parsed_events and all(k == "tool_use" for k, _ in parsed_events):
@@ -253,7 +273,7 @@ class _StreamTagFilter:
         return out
 
     def _is_possible_tag_prefix(self, lower: str) -> bool:
-        prefixes = ["<followup", "<tool_call"] if self._allowed_tools else ["<followup"]
+        prefixes = ["<followup", "<tool_call", "[tool_call"] if self._allowed_tools else ["<followup"]
         return any(target.startswith(lower) for target in prefixes)
 
     def _consume_followup(self, *, final: bool) -> int | None:
@@ -276,24 +296,42 @@ class _StreamTagFilter:
 
     @staticmethod
     def _find_next_tool_call_open(lower_buf: str, start: int) -> int:
-        pos = start
-        while True:
-            idx = lower_buf.find("<tool_call", pos)
-            if idx < 0:
-                return -1
-            after = lower_buf[idx + 10 : idx + 11]
-            if not after or after.isspace() or after == ">":
-                return idx
-            pos = idx + 10
+        best = -1
+        for needle, close_ch in (("<tool_call", ">"), ("[tool_call", "]")):
+            pos = start
+            while True:
+                idx = lower_buf.find(needle, pos)
+                if idx < 0:
+                    break
+                after = lower_buf[idx + 10 : idx + 11]
+                if not after or after.isspace() or after == close_ch:
+                    if best < 0 or idx < best:
+                        best = idx
+                    break
+                pos = idx + 10
+        return best
 
-    def _consume_tool_call(self, *, final: bool) -> tuple[int | None, list[tuple[str, Any]]]:
+    @staticmethod
+    def _find_next_tool_call_close(lower_buf: str, start: int) -> tuple[int, int]:
+        best_idx = -1
+        best_len = 0
+        for tag in ("</tool_call>", "[/tool_call]"):
+            idx = lower_buf.find(tag, start)
+            if idx >= 0 and (best_idx < 0 or idx < best_idx):
+                best_idx = idx
+                best_len = len(tag)
+        return best_idx, best_len
+
+    def _consume_tool_call(self, *, final: bool, is_bracket: bool = False) -> tuple[int | None, list[tuple[str, Any]]]:
+        close_delim = "]" if is_bracket else ">"
         after_name = self._buf[10:11]
         if not after_name:
             return (0, []) if final else (None, [])
-        if not (after_name.isspace() or after_name == ">"):
-            return (0, [("text", "<tool_call")]) if final else (0, [("text", "<")])
+        if not (after_name.isspace() or after_name == close_delim):
+            open_tok = "[tool_call" if is_bracket else "<tool_call"
+            return (0, [("text", open_tok)]) if final else (0, [("text", self._buf[0])])
 
-        open_end, _ = self._find_open_tag_end(self._buf)
+        open_end, _ = self._find_open_tag_end(self._buf, close_char=close_delim)
         if open_end is None:
             if final:
                 raw = self._buf
@@ -303,8 +341,9 @@ class _StreamTagFilter:
         lower_buf = self._buf.lower()
         search_from = open_end
         first_close_idx = -1
+        first_close_len = len("</tool_call>")
         while True:
-            close_idx = lower_buf.find("</tool_call>", search_from)
+            close_idx, close_len = self._find_next_tool_call_close(lower_buf, search_from)
             if close_idx < 0:
                 if final:
                     next_open = self._find_next_tool_call_open(lower_buf, open_end)
@@ -314,7 +353,7 @@ class _StreamTagFilter:
                             return next_open, [("tool_use", parsed_before)]
                         return next_open, [("text", self._buf[:next_open])]
                     if first_close_idx >= 0:
-                        end_idx = first_close_idx + len("</tool_call>")
+                        end_idx = first_close_idx + first_close_len
                         return end_idx, [("text", self._buf[:end_idx])]
                     parsed_eof = self._parse_tool_call_json(self._buf[open_end:])
                     if parsed_eof is not None:
@@ -324,10 +363,18 @@ class _StreamTagFilter:
                 return None, []
             if first_close_idx < 0:
                 first_close_idx = close_idx
-            end_idx = close_idx + len("</tool_call>")
+                first_close_len = close_len
+            end_idx = close_idx + close_len
             parsed = self._parse_tool_call_json(self._buf[open_end:close_idx])
             if parsed is not None:
                 return self._skip_surrounding_blank_lines(end_idx), [("tool_use", parsed)]
+            # If the model forgot </tool_call> on the first call and started another <tool_call>/[tool_call]
+            # before this closing tag, try parsing up to the next open tag so neither call is lost.
+            next_open = self._find_next_tool_call_open(lower_buf, open_end)
+            if 0 <= next_open < close_idx:
+                parsed_before = self._parse_tool_call_json(self._buf[open_end:next_open])
+                if parsed_before is not None:
+                    return next_open, [("tool_use", parsed_before)]
             search_from = end_idx
 
     def _skip_surrounding_blank_lines(self, pos: int) -> int:
@@ -336,7 +383,7 @@ class _StreamTagFilter:
         return pos
 
     @staticmethod
-    def _find_open_tag_end(text: str) -> tuple[int | None, bool]:
+    def _find_open_tag_end(text: str, *, close_char: str = ">") -> tuple[int | None, bool]:
         in_quote: str | None = None
         escaped = False
         for i in range(1, len(text)):
@@ -353,7 +400,7 @@ class _StreamTagFilter:
                 elif in_quote == ch:
                     in_quote = None
                 continue
-            if ch == ">" and in_quote is None:
+            if ch == close_char and in_quote is None:
                 self_closing = i > 0 and text[i - 1] == "/"
                 return i + 1, self_closing
         return None, False

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.22 (2026-12-18)
+
+- Fix truncated repeated Google upstream error strings (e.g. two full `"I'm having a hard time fulfilling your request..."` copies followed by a cut-off `"I'm having a hard"` tail) bypassing `_is_transient_generation_failure()` and leaking to clients.
+- Harden `_StreamTagFilter` to recognize `[tool_call]`/`[/tool_call]` bracketed tags alongside `<tool_call>`/`</tool_call>` and cleanly recover consecutive tool calls even when the first `<tool_call>` omits its closing tag before the next call starts.
+- Log every non-200 gateway error via `gateway_request_error` (not only requests exceeding `_SLOW_ELAPSED_WARNING_MS`) so fast upstream failures are always observable in `gemini-web-api.log`.
+- Pair with `gemini-web-core 0.1.20` pre-dispatch `InitProto` / TLS connect retries.
+
 ## 0.1.21 (2026-12-18)
 
 - Prevent repeated upstream transient error replies (e.g. `"I seem to be encountering an error. Can I try something else for you?"` repeated past `_PROVISIONAL_BUFFER_MAX_CHARS = 160`) from flushing downstream before retry detection by guarding provisional buffer flushes with `_is_transient_failure_prefix()`.

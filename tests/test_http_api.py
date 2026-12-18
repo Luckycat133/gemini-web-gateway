@@ -3959,3 +3959,25 @@ def test_gateway_catalog_exposes_only_web_models_and_migrations(monkeypatch, tmp
         ]
         assert cat_json["deprecated_migrations"]["gemini-4-argon"] == "gemini-4-carbon"
         assert cat_json["deprecated_migrations"]["argon"] == "carbon"
+
+
+def test_stream_tag_filter_recovers_unclosed_tool_call_and_bracket_tag():
+    from gemini_web_gateway.stream_filter import _StreamTagFilter, _is_transient_generation_failure
+
+    flt = _StreamTagFilter({"Edit", "Bash"})
+    raw = (
+        '<tool_call>\n{"name": "Edit", "arguments": {"file_path": "/tmp/a.swift"}}\n'
+        '[tool_call]\n{"name": "Bash", "arguments": {"command": "swift test"}}\n</tool_call>'
+    )
+    events = flt.feed(raw) + flt.finalize()
+    tool_events = [payload for kind, payload in events if kind == "tool_use"]
+    assert [t["name"] for t in tool_events] == ["Edit", "Bash"]
+    assert all(kind == "tool_use" for kind, _ in events)
+
+    # Repeated transient failure phrase truncated mid-sentence on the final repeat must still be caught
+    garbled = (
+        "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+        "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+        "I'm having a hard"
+    )
+    assert _is_transient_generation_failure(garbled) is True
