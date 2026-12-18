@@ -875,6 +875,22 @@ async def _materialize_attachments(
     return paths
 
 
+def _sniff_image_suffix(path: Path) -> str | None:
+    try:
+        header = path.read_bytes()[:12]
+    except OSError:
+        return None
+    if header.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
 async def _save_generated_images(
     response: Any,
     client: Any,
@@ -892,7 +908,16 @@ async def _save_generated_images(
         except Exception as err:
             logger.debug("Skipping unsaved generated image error_type=%s", type(err).__name__)
             continue
-        actual_name = Path(saved_path).name if saved_path else name
+        actual_path = Path(saved_path) if saved_path else (media_dir / name)
+        sniffed = _sniff_image_suffix(actual_path)
+        if sniffed and actual_path.suffix.lower() != sniffed and actual_path.exists():
+            renamed = actual_path.with_suffix(sniffed)
+            try:
+                actual_path.rename(renamed)
+                actual_path = renamed
+            except OSError:
+                pass
+        actual_name = actual_path.name
         saved.append({
             "filename": actual_name,
             "local_path": str(media_dir / actual_name),

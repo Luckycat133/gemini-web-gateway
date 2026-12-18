@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -44,6 +45,107 @@ from .routes_gateway import _temporary_chat_enabled
 from .sticky_store import StickyChatStore, _cleanup_chat_ids
 from .stream_filter import _iter_with_keepalive
 from .telemetry import GatewayTelemetry, RequestRecord
+
+_IMAGE_SIZE_MAP: dict[str, tuple[str | None, str | None]] = {
+    "1024x1024": ("1:1", "1K"),
+    "2048x2048": ("1:1", "2K"),
+    "1792x1024": ("16:9", None),
+    "1344x768": ("16:9", None),
+    "1920x1080": ("16:9", "2K"),
+    "2560x1440": ("16:9", "2K"),
+    "1024x1792": ("9:16", None),
+    "768x1344": ("9:16", None),
+    "1080x1920": ("9:16", "2K"),
+    "1440x2560": ("9:16", "2K"),
+    "1536x1024": ("4:3", None),
+    "1200x896": ("4:3", None),
+    "1152x896": ("4:3", None),
+    "1024x768": ("4:3", None),
+    "1024x1536": ("3:4", None),
+    "896x1200": ("3:4", None),
+    "896x1152": ("3:4", None),
+    "768x1024": ("3:4", None),
+    "1k": (None, "1K"),
+    "2k": (None, "2K"),
+    "1:1": ("1:1", None),
+    "9:16": ("9:16", None),
+    "3:4": ("3:4", None),
+    "4:3": ("4:3", None),
+    "16:9": ("16:9", None),
+}
+_VALID_IMAGE_ASPECTS = frozenset({"1:1", "9:16", "3:4", "4:3", "16:9"})
+_VALID_IMAGE_RESOLUTIONS = frozenset({"1K", "2K"})
+_VALID_IMAGE_FORMATS = frozenset({"image", "gif"})
+
+
+def _parse_image_generation_options(
+    body: dict[str, Any],
+) -> tuple[str | None, str | None, str | None, str | None]:
+    aspect_ratio: str | None = None
+    resolution: str | None = None
+    size_raw = body.get("size")
+    if size_raw is not None:
+        size_key = str(size_raw).strip().lower()
+        if size_key:
+            mapped = _IMAGE_SIZE_MAP.get(size_key)
+            if mapped is None:
+                return (
+                    None,
+                    None,
+                    None,
+                    "Unsupported size. Use 1024x1024, 2048x2048, 1792x1024, 1024x1792, 1536x1024, 1024x1536, 1K, 2K, or an aspect ratio.",
+                )
+            aspect_ratio, resolution = mapped
+    aspect_raw = body.get("aspect_ratio")
+    if aspect_raw is not None:
+        aspect_ratio = str(aspect_raw).strip()
+        if aspect_ratio not in _VALID_IMAGE_ASPECTS:
+            return None, None, None, "aspect_ratio must be one of '1:1', '9:16', '3:4', '4:3', or '16:9'."
+    res_raw = body.get("resolution") if body.get("resolution") is not None else body.get("image_size")
+    explicit_resolution = res_raw is not None
+    if res_raw is not None:
+        resolution = str(res_raw).strip().upper()
+        if resolution not in _VALID_IMAGE_RESOLUTIONS:
+            return None, None, None, "resolution must be '1K' or '2K'."
+    fmt_raw = body.get("output_format")
+    output_format: str | None = None
+    if fmt_raw is not None:
+        output_format = str(fmt_raw).strip().lower()
+        if output_format not in _VALID_IMAGE_FORMATS:
+            return None, None, None, "output_format must be 'image' or 'gif'."
+    if output_format == "gif":
+        if explicit_resolution:
+            return None, None, None, "resolution is not supported when output_format is 'gif'."
+        resolution = None
+        if aspect_ratio is not None and aspect_ratio not in {"16:9", "9:16"}:
+            return None, None, None, "aspect_ratio for GIF images must be '16:9' or '9:16'."
+    return aspect_ratio, resolution, output_format, None
+
+
+def _enter_image_scope(
+    client: Any,
+    *,
+    aspect_ratio: str | None,
+    resolution: str | None,
+    output_format: str | None,
+) -> Any:
+    scope_factory = getattr(client, "image_generation_scope", None)
+    if not callable(scope_factory):
+        return nullcontext()
+    try:
+        params = inspect.signature(scope_factory).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    for name, value in (
+        ("aspect_ratio", aspect_ratio),
+        ("resolution", resolution),
+        ("output_format", output_format),
+    ):
+        if value is not None and (name in params or has_var_kw):
+            kwargs[name] = value
+    return scope_factory(**kwargs)
 
 
 def _http_api_attr(name: str, default: Any) -> Any:
@@ -740,9 +842,17 @@ def build_inference_routes(
         body, err_resp = await _read_json_object(request, anthropic=False)
         if err_resp is not None or body is None:
             return err_resp or JSONResponse({"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400)
-        if not str(body.get("prompt") or "").strip():
-            return JSONResponse({"error": {"message": "prompt must not be empty"}}, status_code=400)
-        prompt = f"Generate an image: {str(body['prompt']).strip()}"
+        raw_prompt = str(body.get("prompt") or "").strip()
+        if not raw_prompt:
+            return JSONResponse({"error": {"message": "prompt must not be empty", "type": "invalid_request_error"}}, status_code=400)
+        aspect_ratio, resolution, output_format, opt_err = _parse_image_generation_options(body)
+        if opt_err is not None:
+            return JSONResponse({"error": {"message": opt_err, "type": "invalid_request_error"}}, status_code=400)
+        prompt = (
+            f"Generate a GIF: {raw_prompt}"
+            if output_format == "gif"
+            else f"Generate an image: {raw_prompt}"
+        )
         model, _ = _resolve_model_and_thinking(str(body.get("model") or "gemini-4-hydrogen"))
         base_url = str(request.base_url).rstrip("/")
         init_client_fn = _http_api_attr("initialize_client", initialize_client)
@@ -754,13 +864,19 @@ def build_inference_routes(
                 if not getattr(client, "_running", True):
                     client = await limiter.acquire_slot_client(slot_id)
                 chat = client.start_chat(model=model)
-                response = await client.generate_content(
-                    prompt=prompt,
-                    model=model,
-                    chat=chat,
-                    temporary=temp_fn(),
-                    timeout=timeout_fn(model=model),
-                )
+                with _enter_image_scope(
+                    client,
+                    aspect_ratio=aspect_ratio,
+                    resolution=resolution,
+                    output_format=output_format,
+                ):
+                    response = await client.generate_content(
+                        prompt=prompt,
+                        model=model,
+                        chat=chat,
+                        temporary=temp_fn(),
+                        timeout=timeout_fn(model=model),
+                    )
         except Exception as err:
             code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
             return JSONResponse({"error": {"message": msg, "type": err_type}}, status_code=code, headers=err_hdrs)

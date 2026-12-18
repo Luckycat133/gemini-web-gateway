@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.18 (2026-12-18)
+
+- Upgrade `POST /v1/images/generations` to execute inside `client.image_generation_scope(...)` (Gemini Web image Mode `14`) instead of plain text chat, mapping `size`, `aspect_ratio` (`1:1`, `9:16`, `3:4`, `4:3`, `16:9`), `resolution` (`1K`/`2K`), and `output_format` (`image`/`gif`) directly to live Web companion options while enforcing GIF mutual-exclusion rules with HTTP `400`.
+- Sniff actual image bytes in `_save_generated_images()` so GIF/PNG/JPEG/WebP responses keep their true file extensions (`.gif`, `.png`, `.jpg`, `.webp`).
+- Require `gemini-web-core>=0.1.17,<0.2`.
+
 ## 0.1.17 (2026-12-18)
 
 - Remove official Gemini API model catalog exposure (`include_api_catalog`, `api_models`, and `/v1/models/{id}` official API lookup) so `gemini-web-gateway` strictly exposes reverse-engineered Gemini Web models and live account discovery only.
