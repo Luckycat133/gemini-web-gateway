@@ -634,6 +634,7 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
     names = ", ".join(sorted(allowed_tools))
     return (
         f"(Client parser active for tools: {names}. "
+        "Emitting `<tool_call>` is only a structured request for my local client to execute, not a claim that you ran it directly. "
         'Output raw `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks with no code fence whenever an action or check is needed, and stop so my client can run them and return `[tool_result:...]`.)'
     )
 

@@ -3397,6 +3397,10 @@ def test_repeated_transient_failure_and_truncated_unclosed_tool_call_trigger_ret
     assert http_api._is_truncated_unclosed_tool_call(
         '<tool_call>\n{"name": "Bash", "arguments": {"command": "echo hi'
     ) is True
+    assert http_api._is_transient_failure_prefix(
+        "I seem to be encountering an error. Can I try something else for you?" * 4
+    ) is True
+    assert http_api._is_transient_failure_prefix("Here is the normal answer for your request.") is False
     assert http_api._is_truncated_unclosed_tool_call("Normal long answer without tool call.") is False
 
     attempts = [0]

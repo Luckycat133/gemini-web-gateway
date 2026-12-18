@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.21 (2026-12-18)
+
+- Prevent repeated upstream transient error replies (e.g. `"I seem to be encountering an error. Can I try something else for you?"` repeated past `_PROVISIONAL_BUFFER_MAX_CHARS = 160`) from flushing downstream before retry detection by guarding provisional buffer flushes with `_is_transient_failure_prefix()`.
+- Strengthen `_format_sticky_tool_reminder()` with the explicit client-execution honesty clarification so multi-turn agent sessions after `[tool_result]` turns stay locked into `<tool_call>` mode.
+- Pair with `gemini-web-core 0.1.19` resilient `processSession` handshake retries.
+
 ## 0.1.20 (2026-12-18)
 
 - Fix intermittent tool-calling refusals on `gemini-4-neon` (both inline `/v1/processSession` and `message.txt`-spilled sessions) by replacing bracketed `[System Instructions]` / `[Local Client Tools Bridge]` headers with natural `Session Context:` and honest top-level `Output Protocol (Client-Side Tool Execution):` framing that clarifies `<tool_call>` blocks are structured requests parsed and executed by the caller's local client rather than model-side claims of shell access.

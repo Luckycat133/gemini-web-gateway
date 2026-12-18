@@ -126,6 +126,21 @@ def _is_transient_generation_failure(text: str) -> bool:
     return False
 
 
+def _is_transient_failure_prefix(text: str) -> bool:
+    """Return True while streamed text still consists exclusively of known transient error phrasing."""
+    normalized = " ".join(text.split()).strip()
+    if not normalized:
+        return False
+    if _is_transient_generation_failure(normalized):
+        return True
+    lower = normalized.lower()
+    for phrase in _TRANSIENT_FAILURE_PHRASES:
+        pl = phrase.lower()
+        if lower.startswith(pl) or pl.startswith(lower):
+            return True
+    return False
+
+
 def _is_truncated_unclosed_tool_call(text: str) -> bool:
     """Detect a mid-stream aborted <tool_call> block dumped as raw text without closing tag."""
     stripped = text.strip()

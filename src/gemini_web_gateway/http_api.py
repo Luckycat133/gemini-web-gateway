@@ -188,6 +188,7 @@ from .stream_filter import (
     _StreamLease,
     _StreamTagFilter,
     _is_retryable_canned_refusal,
+    _is_transient_failure_prefix,
     _is_transient_generation_failure,
     _is_truncated_unclosed_tool_call,
     _iter_with_keepalive as _iter_with_keepalive,
@@ -647,7 +648,10 @@ async def _execute_gemini_stream(
                                                         if provisional_mode:
                                                             provisional_events.append((ev_kind, ev_payload))
                                                             provisional_chars += len(piece_str)
-                                                            if provisional_chars > _PROVISIONAL_BUFFER_MAX_CHARS:
+                                                            if (
+                                                                provisional_chars > _PROVISIONAL_BUFFER_MAX_CHARS
+                                                                and not _is_transient_failure_prefix("".join(visible_text_parts))
+                                                            ):
                                                                 for ev in _flush_provisional():
                                                                     yield ev
                                                         else:
