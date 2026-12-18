@@ -414,7 +414,7 @@ class _StreamTagFilter:
         re.DOTALL | re.IGNORECASE,
     )
     _CITE_MARKER_RE = re.compile(r"\[cite:\s*[0-9,\s]+\]")
-    _SELF_LINK_RE = re.compile(r"\[((?:https?://)[^\]\s]+)\]\(\1\)")
+    _SELF_LINK_RE = re.compile(r"\[?((?:https?://)[^\]\s\"']+?)\]\(\1\)")
 
     @classmethod
     def _unwrap_self_links(cls, value: Any) -> Any:

@@ -859,5 +859,5 @@ def test_process_session_health_cooldowns_and_refusal_preserve_native_chat(monke
         })
         assert r.status_code == 502
         assert r.json()["error"]["message"] == "I can't help with that."
-        assert ps_attempts == 1
+        assert ps_attempts == 2
         assert sg_attempts == 0

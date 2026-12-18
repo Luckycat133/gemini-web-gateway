@@ -1283,6 +1283,101 @@ def test_canned_refusal_after_thinking_returns_original_error_without_retry(monk
         assert next(event["error"]["message"] for event in events if event.get("type") == "error") == "由于程序代码的局限，我没法办到。"
 
 
+def test_transient_error_text_dropped_before_recovered_tool_use(monkeypatch, tmp_path):
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    calls: list[dict] = []
+
+    async def fake_process_session(**kwargs):
+        calls.append(kwargs)
+        err_msg = "I encountered an error doing what you asked. Could you try again?"
+        yield ProcessSessionChunk(text=err_msg * 3, is_final=False)
+        tool_xml = (
+            '<tool_call>{"id":"toolu_recovered_1","name":"Read",'
+            '"input":{"file_path":"README.md"}}</tool_call>'
+        )
+        yield ProcessSessionChunk(text=err_msg * 3 + tool_xml, is_final=True)
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon")
+    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
+    monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_process_session)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "Read README"}],
+        })
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["content"]) == 1
+    assert body["content"][0]["type"] == "tool_use"
+    assert body["content"][0]["name"] == "Read"
+    assert body["content"][0]["input"] == {"file_path": "README.md"}
+    assert "encountered an error" not in resp.text
+
+
+def test_canned_refusal_process_session_retries_once_and_no_cooldown_on_exhaustion(monkeypatch, tmp_path):
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+    refusal_text = "我是一个文本 AI，这超出了我的能力范围。"
+    attempts = 0
+    mode = "recover"
+    limiter = http_api._ConcurrencyLimiter()
+
+    async def fake_process_session(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if mode == "recover" and attempts == 1:
+            yield ProcessSessionChunk(text=refusal_text, is_final=True)
+        elif mode == "recover":
+            yield ProcessSessionChunk(text="CLEAN_ANSWER", is_final=True)
+        else:
+            yield ProcessSessionChunk(text=refusal_text, is_final=True)
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "carbon,neon")
+    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
+    monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_process_session)
+    monkeypatch.setattr(http_api, "_ConcurrencyLimiter", lambda **_kwargs: limiter)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    app = http_api.create_app()
+    with TestClient(app) as tc:
+        r_ok = tc.post("/v1/messages", json={
+            "model": "gemini-4-carbon",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hello"}],
+        })
+        assert r_ok.status_code == 200
+        assert r_ok.json()["content"][0]["text"] == "CLEAN_ANSWER"
+        assert attempts == 2
+
+        attempts = 0
+        mode = "fail"
+        r_fail = tc.post("/v1/messages", json={
+            "model": "gemini-4-carbon",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hello"}],
+        })
+        assert r_fail.status_code == 502
+        assert attempts == 2
+        assert limiter.is_process_session_cooling_down("carbon") is False
+
+
 def test_cloud_api_prompt_cache_10m_ttl_and_usage_reporting(monkeypatch, tmp_path):
     class FakeChat:
         def __init__(self, metadata=None, model=None):
@@ -3981,3 +4076,15 @@ def test_stream_tag_filter_recovers_unclosed_tool_call_and_bracket_tag():
         "I'm having a hard"
     )
     assert _is_transient_generation_failure(garbled) is True
+
+    # Half-bracketed and full self-links inside tool arguments must be unwrapped cleanly
+    link_raw = (
+        '<tool_call>{"name": "Edit", "arguments": {'
+        '"new_string": "http://127.0.0.1:18090](http://127.0.0.1:18090)", '
+        '"old_string": "[https://example.com/a](https://example.com/a)"}}</tool_call>'
+    )
+    link_events = flt.feed(link_raw) + flt.finalize()
+    link_tools = [payload for kind, payload in link_events if kind == "tool_use"]
+    assert len(link_tools) == 1
+    assert link_tools[0]["input"]["new_string"] == "http://127.0.0.1:18090"
+    assert link_tools[0]["input"]["old_string"] == "https://example.com/a"

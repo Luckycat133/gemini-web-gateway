@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.23 (2026-12-19)
+
+- Drop transient upstream error text (e.g. repeated `"I encountered an error doing what you asked. Could you try again?"`) held in the provisional buffer when Google's internal retry recovers and emits a valid `<tool_call>`, preventing corrupted assistant turn histories on `gemini-4-neon`.
+- Retry confirmed canned refusals (`_is_retryable_canned_refusal`) once fresh (`1.5s` backoff) on `/v1/processSession` before returning HTTP `502`, without triggering the `120s` per-model lane cooldown on exhaustion.
+- Extend `_StreamTagFilter._SELF_LINK_RE` to also unwrap half-bracketed Gemini Web URL auto-links (`http://...](http://...)`) inside tool-call arguments.
+
 ## 0.1.22 (2026-12-18)
 
 - Fix truncated repeated Google upstream error strings (e.g. two full `"I'm having a hard time fulfilling your request..."` copies followed by a cut-off `"I'm having a hard"` tail) bypassing `_is_transient_generation_failure()` and leaking to clients.

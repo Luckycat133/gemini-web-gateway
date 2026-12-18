@@ -1,6 +1,6 @@
 [project]
 name = "gemini-web-gateway"
-version = "0.1.22"
+version = "0.1.23"
 description = "Local Anthropic + OpenAI HTTP API gateway over Gemini Web"
 requires-python = ">=3.11"
 readme = "README.md"

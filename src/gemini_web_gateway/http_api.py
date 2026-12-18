@@ -369,6 +369,7 @@ async def _execute_gemini_stream(
         generation_uncertain = False
         completed_failure_error: str | None = None
         completed_failure_retries = 0
+        canned_refusal_retries = 0
         inline_budget = _inline_prompt_max_bytes()
         ps_budget = _ps_max_prompt_bytes()
         if ps_budget > 0 and process_session_enabled() and model in process_session_models():
@@ -461,7 +462,7 @@ async def _execute_gemini_stream(
                             cleanup_lease.pin(target)
                         await cleanup_lease.release_cids(targets, cleanup=True)
 
-                def _flush_provisional() -> list[tuple[str, Any]]:
+                def _flush_provisional(*, drop_transient_error_text: bool = False) -> list[tuple[str, Any]]:
                     nonlocal provisional_mode, downstream_emitted
                     if not provisional_events:
                         provisional_mode = False
@@ -469,7 +470,21 @@ async def _execute_gemini_stream(
                     flushed = list(provisional_events)
                     provisional_events.clear()
                     provisional_mode = False
-                    downstream_emitted = True
+                    if drop_transient_error_text:
+                        combined_text = "".join(
+                            str(payload) for kind, payload in flushed if kind == "text"
+                        )
+                        if combined_text and _is_transient_failure_prefix(combined_text):
+                            flushed = [(kind, payload) for kind, payload in flushed if kind != "text"]
+                            visible_text_parts[:] = [
+                                part for part in visible_text_parts if not _is_transient_failure_prefix(part)
+                            ]
+                            emitted_blocks[:] = [
+                                blk for blk in emitted_blocks
+                                if not (blk.get("type") == "text" and _is_transient_failure_prefix(str(blk.get("text") or "")))
+                            ]
+                    if flushed:
+                        downstream_emitted = True
                     return flushed
 
                 retry_requested = False
@@ -659,7 +674,7 @@ async def _execute_gemini_stream(
                                                             yield (ev_kind, ev_payload)
                                                     elif ev_kind == "tool_use":
                                                         if provisional_mode:
-                                                            for ev in _flush_provisional():
+                                                            for ev in _flush_provisional(drop_transient_error_text=True):
                                                                 yield ev
                                                         tool_calls.append(ev_payload)
                                                         _record_emitted_tool(ev_payload)
@@ -678,7 +693,7 @@ async def _execute_gemini_stream(
                                                 yield (ev_kind, ev_payload)
                                         elif ev_kind == "tool_use":
                                             if provisional_mode:
-                                                for ev in _flush_provisional():
+                                                for ev in _flush_provisional(drop_transient_error_text=True):
                                                     yield ev
                                             tool_calls.append(ev_payload)
                                             _record_emitted_tool(ev_payload)
@@ -704,16 +719,20 @@ async def _execute_gemini_stream(
                                         and not downstream_emitted
                                         and _is_truncated_unclosed_tool_call(candidate_visible)
                                     )
+                                    is_canned_refusal = _is_retryable_canned_refusal(candidate_visible)
                                     if (
                                         not tool_calls
                                         and not saved_images
-                                        and (_is_retryable_canned_refusal(candidate_visible) or truncated_tool_failure)
+                                        and (is_canned_refusal or truncated_tool_failure)
                                     ):
+                                        is_transient_or_truncated = (
+                                            _is_transient_generation_failure(candidate_visible) or truncated_tool_failure
+                                        )
                                         if (use_ps
                                                 and getattr(final_response, "is_final", False) is True
                                                 and not downstream_emitted
                                                 and not getattr(final_response, "images", None)
-                                                and (_is_transient_generation_failure(candidate_visible) or truncated_tool_failure)):
+                                                and is_transient_or_truncated):
                                             attempts = completed_failure_retries + 1
                                             if limiter.is_process_session_cooling_down(model):
                                                 raise _ChatRetriesPaused(candidate_visible, model, attempts)
@@ -750,6 +769,23 @@ async def _execute_gemini_stream(
                                             logger.warning(
                                                 "Retrying confirmed Chat generation failure attempt=%d backoff=%.0fs endpoint=%s model=%s reason=%r",
                                                 completed_failure_retries, retry_delay, endpoint, model, fail_reason,
+                                            )
+                                        elif (
+                                            use_ps
+                                            and getattr(final_response, "is_final", False) is True
+                                            and not downstream_emitted
+                                            and not getattr(final_response, "images", None)
+                                            and is_canned_refusal
+                                            and canned_refusal_retries < 1
+                                        ):
+                                            canned_refusal_retries += 1
+                                            retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else 1.5
+                                            await _discard_attempt_chat(active_chat, final_response)
+                                            retry_requested = retry_fresh = True
+                                            reason = candidate_visible[:80].replace("\n", " ")
+                                            logger.warning(
+                                                "Retrying canned refusal fresh attempt=1 backoff=%.1fs endpoint=%s model=%s reason=%r",
+                                                retry_delay, endpoint, model, reason,
                                             )
                                         else:
                                             raise _ChatUpstreamError(candidate_visible, completed_failure=True)
