@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.19 (2026-12-18)
+
+- Add OpenAI-compatible `POST /v1/images/edits` (supporting both `multipart/form-data` with `image`/`image[]` uploads and JSON base64/data-URL payloads, up to 10 images) routed through Gemini Web image Mode `14` (`client.image_generation_scope(...)`, **Nano Banana 3**) with `size`, `aspect_ratio`, `resolution` (`1K`/`2K`), `output_format` (`image`/`gif`), and `response_format` (`url`/`b64_json`).
+- Require `gemini-web-core>=0.1.18,<0.2`.
+
 ## 0.1.18 (2026-12-18)
 
 - Upgrade `POST /v1/images/generations` to execute inside `client.image_generation_scope(...)` (Gemini Web image Mode `14`) instead of plain text chat, mapping `size`, `aspect_ratio` (`1:1`, `9:16`, `3:4`, `4:3`, `16:9`), `resolution` (`1K`/`2K`), and `output_format` (`image`/`gif`) directly to live Web companion options while enforcing GIF mutual-exclusion rules with HTTP `400`.
