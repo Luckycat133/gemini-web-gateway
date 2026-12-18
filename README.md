@@ -7,7 +7,7 @@ Local **Anthropic** (`/v1/messages`) and **OpenAI** (`/v1/chat/completions`, `/v
 ## Highlights
 
 - **Anthropic & OpenAI API compatible**: Plug directly into Claude Code, Codex, Cherry Studio, OpenWebUI, LobeChat, or any standard Anthropic/OpenAI SDK (`http://127.0.0.1:18090`).
-- **Gemini 4 Web Chat (`/v1/processSession`)**: Supports `gemini-4-hydrogen` (default), `gemini-4-neon`, `gemini-4-carbon`, and `gemini-4-auto` with native Temporary Chat, 10-minute sticky-session prompt caching, and bounded per-model concurrency lanes.
+- **Gemini 4 Web Chat (`/v1/processSession`)**: Supports `gemini-4-hydrogen` (default), `gemini-4-neon`, `gemini-4-carbon`, and `gemini-4-auto` (plus live account discovery, zero official Gemini API key needed) with native Temporary Chat, sticky-session prompt caching + sticky tool-reminder continuity, bounded per-model concurrency lanes, and automatic 2-retry fresh canned-refusal recovery without lane cooldown.
 - **Nano Banana 3 Image Generation & Editing**:
   - `POST /v1/images/generations` — Gemini Web Mode `14` with `size`, `aspect_ratio` (`1:1`, `9:16`, `3:4`, `4:3`, `16:9`), `resolution` (`1K`/`2K`), and `output_format` (`image`/`gif`).
   - `POST /v1/images/edits` — Supports both `multipart/form-data` (`image` / `image[]`, up to 10 images) and JSON base64/data URLs.
@@ -52,7 +52,7 @@ A running watcher can still be waiting for authentication or a readable Mac wind
 
 ## Gemini Web Ecosystem
 
-- [**Gemini Web Studio** (`gemini-web-app`)](https://github.com/Luckycat133/gemini-web-app) — Native macOS SwiftUI desktop & menu bar control center + Open Control Plane Spec for Windows/Web/TUI clients
+- [**Gemini Web Studio** (`gemini-web-app`)](https://github.com/Luckycat133/gemini-web-app/releases/latest) — Native macOS SwiftUI desktop & menu bar control center ([source](https://github.com/Luckycat133/gemini-web-app)) + Open Control Plane API v1 Spec (`docs/CONTROL_PLANE_SPEC.md`) for Windows/Web/TUI clients
 - [**gemini-web-mcp**](https://github.com/Luckycat133/gemini-web-mcp) — Official MCP Python SDK v2 server (8 tools) + account CLI
 - [**gemini-web-core**](https://github.com/Luckycat133/gemini-web-core) — Shared Gemini Web protocol, auth, and transport core
 - [**gemini-auto-approver**](https://github.com/Luckycat133/gemini-auto-approver) — macOS Accessibility auto-approver for Gemini.app confirmation cards
