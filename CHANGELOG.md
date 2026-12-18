@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.17 (2026-12-18)
+
+- Remove official Gemini API model catalog exposure (`include_api_catalog`, `api_models`, and `/v1/models/{id}` official API lookup) so `gemini-web-gateway` strictly exposes reverse-engineered Gemini Web models and live account discovery only.
+- Require `gemini-web-core>=0.1.16,<0.2`.
+
 ## 0.1.16 (2026-12-17)
 
 - Add `gemini-4-auto` (`Gemini 4 Auto`, `effort_levels: ["low"]`) to advertised Gemini Web models, expand `_MODEL_BASE_ALIASES` for `auto`/`自动`/`gemini-4-auto` and Google's Dec 15, 2026 `argon`/`gemini-4-argon` -> `carbon` migration, and route `auto` cleanly over non-heavy open `/v1/processSession` slots.

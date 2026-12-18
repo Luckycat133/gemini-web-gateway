@@ -3913,64 +3913,32 @@ def test_dynamic_live_models_discovery_and_nonblocking_fallback(monkeypatch, tmp
     assert init_mock.await_count == 0
 
 
-def test_models_api_catalog_and_gateway_catalog_endpoints(monkeypatch, tmp_path):
+def test_gateway_catalog_exposes_only_web_models_and_migrations(monkeypatch, tmp_path):
     monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
     monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.setattr(http_api, "get_gemini_client", lambda: None)
 
     with TestClient(http_api.create_app()) as tc:
-        # Default /v1/models excludes API-key-only models
+        # /v1/models and /v1/models/{id} strictly serve reverse-engineered Gemini Web models only
         default_ids = [m["id"] for m in tc.get("/v1/models").json()["data"]]
-        assert "gemini-nano-banana-3" not in default_ids
-        assert "lyria-4" not in default_ids
+        assert default_ids == [
+            "gemini-4-auto",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+        ]
+        assert tc.get("/v1/models/gemini-nano-banana-3").status_code == 404
+        assert tc.get("/v1/models/lyria-4").status_code == 404
 
-        # /v1/models?include_api_catalog=true dedupes web models and appends Dec 2026 API models
-        combined = tc.get("/v1/models?include_api_catalog=true").json()["data"]
-        combined_ids = [m["id"] for m in combined]
-        assert len(combined_ids) == len(set(combined_ids))
-        by_id = {m["id"]: m for m in combined}
-        assert by_id["gemini-4-carbon"]["channel"] == "gemini-web"
-        for expected_api_id in (
-            "gemini-nano-banana-3",
-            "lyria-4",
-            "veo-3.1",
-            "veo-3.1-fast",
-            "gemini-decision-2",
-            "gemini-live-1",
-            "gemini-live-duplex-1",
-            "gemini-4-live-translate",
-            "gemini-transcribe-1",
-            "gemini-transcribe-live-1",
-        ):
-            assert expected_api_id in by_id
-            assert by_id[expected_api_id]["channel"] == "gemini-api"
-            assert by_id[expected_api_id]["requires_api_key"] is True
-        assert "gemini-titanium" not in by_id
-
-        # Restricted models only appear when explicitly requested
-        with_restricted = {m["id"] for m in tc.get("/v1/models?include_api_catalog=true&include_restricted=1").json()["data"]}
-        assert "gemini-titanium" in with_restricted
-
-        # Direct /v1/models/{id} lookup returns official Gemini API specs
-        for api_id in ("gemini-nano-banana-3", "lyria-4", "gemini-decision-2"):
-            r_api = tc.get(f"/v1/models/{api_id}")
-            assert r_api.status_code == 200
-            body = r_api.json()
-            assert body["id"] == api_id
-            assert body["channel"] == "gemini-api"
-            assert body["requires_api_key"] is True
-
-        # /v1/gateway/catalog exposes web_models, api_models, and deprecated_migrations
         cat = tc.get("/v1/gateway/catalog")
         assert cat.status_code == 200
         cat_json = cat.json()
+        assert "api_models" not in cat_json
         assert [m["id"] for m in cat_json["web_models"]] == [
             "gemini-4-auto",
             "gemini-4-hydrogen",
             "gemini-4-neon",
             "gemini-4-carbon",
         ]
-        api_ids = {m["id"] for m in cat_json["api_models"]}
-        assert {"gemini-nano-banana-3", "lyria-4", "gemini-decision-2"} <= api_ids
         assert cat_json["deprecated_migrations"]["gemini-4-argon"] == "gemini-4-carbon"
         assert cat_json["deprecated_migrations"]["argon"] == "carbon"
