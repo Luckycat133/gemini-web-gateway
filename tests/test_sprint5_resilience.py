@@ -298,3 +298,90 @@ def test_p1_log_rotation_copy_truncate_preserves_inode_and_caps_backups(tmp_path
     log_file.write_bytes(b"C" * 2048)
     assert cli.rotate_gateway_log_if_needed(log_file, max_bytes=0, backups=2) is False
     assert os.stat(log_file).st_size == 2048
+
+
+def test_p0_post_emission_transient_error_followed_by_recovery_passes(monkeypatch: Any) -> None:
+    """Scoped suppression: transient post-emission error frame does not permanently latch."""
+    _setup_fake_ps_client(monkeypatch)
+    err = "I seem to be encountering an error. Can I try something else for you?"
+    tool_markup = '<tool_call>\n{"name": "Bash", "arguments": {"command": "pwd"}}\n</tool_call>'
+    recovery = f"{tool_markup}\nDone checking directory."
+
+    async def fake_stream_ps(**_kwargs: Any):
+        yield ProcessSessionChunk(text=tool_markup, cid="c_5555666677778888", rid="r_1", rcid="rc_1")
+        yield ProcessSessionChunk(text=err, cid="c_5555666677778888", rid="r_1", rcid="rc_1")
+        yield ProcessSessionChunk(
+            text=recovery,
+            cid="c_5555666677778888",
+            rid="r_1",
+            rcid="rc_1",
+            continuation_token="tok_recovered",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Check pwd"}],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [b["name"] for b in body["content"] if b["type"] == "tool_use"] == ["Bash"]
+        texts = [b["text"] for b in body["content"] if b["type"] == "text"]
+        assert any("Done checking directory." in t for t in texts)
+        assert all("encountering an error" not in t for t in texts)
+
+
+def test_log_rotation_oserror_logs_throttled_warning(tmp_path: Path, monkeypatch: Any, caplog: Any) -> None:
+    log_file = tmp_path / "gemini-web-api.log"
+    log_file.write_bytes(b"X" * 2048)
+
+    def boom(*_a: Any, **_kw: Any) -> None:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(cli.shutil, "copy2", boom)
+    monkeypatch.setattr(cli, "_last_log_rotation_warn_at", 0.0)
+    monkeypatch.setattr(cli.time, "monotonic", lambda: 1000.0)
+
+    with caplog.at_level(logging.WARNING):
+        assert cli.rotate_gateway_log_if_needed(log_file, max_bytes=512, backups=1) is False
+        assert cli.rotate_gateway_log_if_needed(log_file, max_bytes=512, backups=1) is False
+
+    warnings = [r for r in caplog.records if "Failed to rotate gateway log" in r.message]
+    assert len(warnings) == 1
+
+
+def test_tool_amnesia_client_side_execution_phrases() -> None:
+    from gemini_web_gateway.stream_filter import (
+        _is_tool_amnesia_refusal,
+        _should_hold_provisional_buffer,
+    )
+
+    phrases = (
+        "I do not have direct shell or filesystem execution in this environment. " + "Please inspect the repo manually. " * 4,
+        "Note that shell execution is client-side here, so I cannot run commands directly. " + "Please inspect the repo manually. " * 4,
+        "Once you run the client-side edits and report back, I can review the diff. " + "Please inspect the repo manually. " * 4,
+    )
+    for text in phrases:
+        assert _is_tool_amnesia_refusal(text) is True
+        assert _should_hold_provisional_buffer(text, has_tools=True) is True
+        assert _should_hold_provisional_buffer(text, has_tools=False) is False
+
+
+def test_stream_tag_filter_repairs_hex_escape_while_preserving_double_escaped_literal() -> None:
+    tag_filter = _StreamTagFilter({"Bash"})
+    raw = r'<tool_call>{"name": "Bash", "arguments": {"command": "echo \x27hi\x27 && printf \\x27"}}</tool_call>'
+    events = tag_filter.feed(raw) + tag_filter.finalize()
+    assert len(events) == 1
+    assert events[0][0] == "tool_use"
+    assert events[0][1]["name"] == "Bash"
+    assert events[0][1]["input"]["command"] == r"echo 'hi' && printf \x27"
+
+

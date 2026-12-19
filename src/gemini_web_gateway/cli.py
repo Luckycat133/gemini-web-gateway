@@ -6,11 +6,13 @@ import argparse
 from collections.abc import Sequence
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
 import stat
 import sys
+import time
 
 import uvicorn
 from gemini_web_core.client_wrapper import init_startup_infrastructure
@@ -18,8 +20,21 @@ from gemini_web_core.client_wrapper import init_startup_infrastructure
 from . import __version__
 from .http_api import create_app, gateway_runtime_summary
 
+logger = logging.getLogger(__name__)
+
 _DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
 _DEFAULT_LOG_BACKUPS = 2
+_LOG_ROTATION_WARN_INTERVAL_SECONDS = 300.0
+_last_log_rotation_warn_at: float = 0.0
+
+
+def _log_rotation_warning(message: str, exc: OSError) -> None:
+    """Emit a throttled warning log so repeated OSError rotation failures stay visible."""
+    global _last_log_rotation_warn_at
+    now = time.monotonic()
+    if now - _last_log_rotation_warn_at >= _LOG_ROTATION_WARN_INTERVAL_SECONDS:
+        _last_log_rotation_warn_at = now
+        logger.warning("%s: %s", message, exc)
 
 
 def _resolve_log_max_bytes(override: int | None = None) -> int:
@@ -81,7 +96,8 @@ def rotate_gateway_log_if_needed(
         return False
     try:
         st = target.stat()
-    except OSError:
+    except OSError as exc:
+        _log_rotation_warning("Failed to stat gateway log for rotation", exc)
         return False
     if st.st_size <= limit:
         return False
@@ -107,7 +123,8 @@ def rotate_gateway_log_if_needed(
             except (OSError, ValueError, AttributeError):
                 pass
         return True
-    except OSError:
+    except OSError as exc:
+        _log_rotation_warning("Failed to rotate gateway log", exc)
         return False
 
 

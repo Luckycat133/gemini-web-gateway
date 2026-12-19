@@ -39,9 +39,11 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|(?:(?:[A-Za-z0-9_/-]+(?:,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+)){0,5})?"
     r"(?:file[- ]?system|filesystem|file[- ]?(?:read(?:ing)?|edit(?:ing)?|writ(?:ing|e)?|access)|local|shell|bash|terminal|command[- ]?line|execution|coding|Read|Edit|Write|Bash|Grep|Glob)\s+tools?"
     r"|tools?\s+(?:(?:to|that\s+can)\s+(?:read|open|view|inspect|edit|modify|write|create|delete|search|run|execute)|available|enabled|provided|attached|in\s+this\s+(?:session|environment|conversation|chat))"
-    r"|(?:directly\s+)?(?:read|open|view|inspect|edit|modify|write|create|delete|search|run|execute)\s+"
-    r"(?:or\s+(?:read|open|view|inspect|edit|modify|write|create|delete|search|run|execute)\s+)?"
-    r"(?:your\s+|the\s+)?(?:local\s+)?(?:files?|codebase|repo(?:sitory)?|workspace|shell|bash|terminal|commands?|scripts?)"
+    r"|(?:directly\s+)?(?:read|open|view|inspect|edit|modify|write|create|delete|search|run|execute)"
+    r"(?:\s+(?:or\s+)?(?:read|open|view|inspect|edit|modify|write|create|delete|search|run|execute))*"
+    r"\s+(?:your\s+|the\s+)?(?:local\s+)?(?:files?|codebase|repo(?:sitory)?|workspace|shell|bash|terminal|commands?|scripts?)"
+    r"|(?:direct\s+)?(?:shell|bash|terminal|command[- ]?line|code)?\s*(?:and\s+(?:file[- ]?system|filesystem|local)\s+)?execution\s+in\s+(?:this|my)\s+(?:environment|session|interface|workspace)"
+    r"|(?:direct\s+)?(?:shell|bash|terminal|command[- ]?line|code)?\s*(?:or\s+(?:file[- ]?system|filesystem|local)\s+)?execution\s+in\s+(?:this|my)\s+(?:environment|session|interface|workspace)"
     r")"
     r"|\bI(?:\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)|['’]m\s+(?:not\s+able|unable)\s+to)\s+"
     r"(?:directly\s+)?"
@@ -57,6 +59,8 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|\b(?:As\s+an?\s+(?:text[- ]based\s+)?(?:AI|language\s+model)|I(?:['’]m|\s+am)\s+(?:just\s+|only\s+)?a\s+(?:text[- ]based\s+)?(?:AI|language\s+model))\b"
     r"[^.!?\n]{0,120}\b(?:cannot|can['’]t|do\s+not\s+have|don['’]t\s+have|unable\s+to|no\s+(?:direct\s+)?access)\b"
     r"[^.!?\n]{0,120}\b(?:file[- ]?system|files?|tools?|shell|bash|terminal|commands?|workspace|repo(?:sitory)?|disk|machine)\b"
+    r"|\b(?:shell|command|code)\s+execution\s+(?:is|remains)\s+(?:client[- ]?side|external|handled\s+(?:by|on)\s+(?:the\s+)?client)\b"
+    r"|\bonce\s+you\s+(?:run|execute|apply)\s+(?:the\s+)?client[- ]?side\s+(?:edits?|changes?|commands?)\b"
     r"|\b(?:there\s+are\s+|I\s+(?:currently\s+)?have\s+)?no\s+(?:available\s+|active\s+)?"
     r"(?:(?:[A-Za-z0-9_/-]+(?:,\s*|\s+(?:or|and)\s+)){0,3})?"
     r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|terminal|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?"
@@ -190,14 +194,30 @@ def _is_quoted_match(text: str, start: int) -> bool:
     return False
 
 
+def _normalize_ws(text: str) -> str:
+    return " ".join(text.split()).strip()
+
+
+def _has_transient_failure_keyword(text: str) -> bool:
+    lower = text.lower()
+    return (
+        "encountering an error" in lower
+        or "error doing what you asked" in lower
+        or "hard time fulfilling" in lower
+        or "something went wrong" in lower
+        or "<tool_call" in lower
+        or "</tool_call>" in lower
+    )
+
+
 def _is_tool_amnesia_refusal(text: str) -> bool:
     """Detect >160-char EN/ZH refusals where the model forgets client-side tools are available."""
-    normalized = " ".join(text.split()).strip()
+    normalized = _normalize_ws(text)
     if not normalized or len(normalized) > _TOOL_AMNESIA_BUFFER_MAX_CHARS:
         return False
     stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
     stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
-    lead = " ".join(stripped.split()).strip()[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
+    lead = _normalize_ws(stripped)[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
     if not lead:
         return False
     for pattern in (_TOOL_AMNESIA_EN_RE, _TOOL_AMNESIA_ZH_RE):
@@ -217,14 +237,14 @@ def _should_hold_provisional_buffer(text: str, *, has_tools: bool = False) -> bo
         return True
     if not has_tools:
         return False
-    normalized = " ".join(text.split()).strip()
+    normalized = _normalize_ws(text)
     if len(normalized) <= _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS:
         return True
     return len(normalized) <= _TOOL_AMNESIA_BUFFER_MAX_CHARS and _is_tool_amnesia_refusal(text)
 
 
 def _is_retryable_canned_refusal(text: str, *, has_tools: bool = False) -> bool:
-    normalized = " ".join(text.split()).strip()
+    normalized = _normalize_ws(text)
     if not normalized:
         return False
     gen_fail_fn = _http_api_attr("is_generation_failure_reply", is_generation_failure_reply)
@@ -246,8 +266,10 @@ _TRANSIENT_FAILURE_PREFIX_RE = re.compile(
 
 
 def _is_transient_generation_failure(text: str) -> bool:
-    normalized = " ".join(text.split()).strip()
+    normalized = _normalize_ws(text)
     if not normalized:
+        return False
+    if not _has_transient_failure_keyword(normalized):
         return False
     without_orphan_close = _ORPHAN_CLOSE_TAG_PREFIX_RE.sub("", normalized).strip()
     if not without_orphan_close:
@@ -280,17 +302,16 @@ def _strip_transient_generation_failure_suffix(text: str) -> tuple[str, str | No
     """
     if not text or not text.strip():
         return text, None
+    if not _has_transient_failure_keyword(text):
+        return text, None
     if _is_transient_generation_failure(text):
-        # Preserve non-error prefix only if this matched a <tool_call>... + suffix shape?
-        # No: when the entire segment is a transient failure (pure or orphan </tool_call> + failure),
-        # return empty unless there's a <tool_call before the suffix.
         lower = text.lower()
         if "<tool_call" not in lower:
-            return "", " ".join(text.split()).strip()
+            return "", _normalize_ws(text)
     match = _TRANSIENT_FAILURE_SUFFIX_RE.search(text)
     if match is None:
         return text, None
-    matched = " ".join(match.group(0).split()).strip()
+    matched = _normalize_ws(match.group(0))
     prefix = text[: match.start()]
     # If the error suffix immediately followed a stray orphan </tool_call> with no open tag, strip that too.
     if "<tool_call" not in prefix.lower() and "[tool_call" not in prefix.lower():
@@ -300,8 +321,10 @@ def _strip_transient_generation_failure_suffix(text: str) -> tuple[str, str | No
 
 def _is_transient_failure_prefix(text: str) -> bool:
     """Return True while streamed text still consists exclusively of known transient error phrasing."""
-    normalized = " ".join(text.split()).strip()
+    normalized = _normalize_ws(text)
     if not normalized:
+        return False
+    if not _has_transient_failure_keyword(normalized):
         return False
     if _is_transient_generation_failure(normalized):
         return True
@@ -769,7 +792,16 @@ class _StreamTagFilter:
         }
 
     @staticmethod
-    def _try_load_json_dict(raw: str) -> dict[str, Any] | None:
+    def _repair_hex_escapes(raw: str) -> str:
+        r"""Rewrite invalid JSON \xXX escapes (not double-escaped) to \u00XX."""
+        return re.sub(
+            r'(?<!\\)((?:\\\\)*)\\x([0-9a-fA-F]{2})',
+            lambda m: f"{m.group(1)}\\u00{m.group(2)}",
+            raw,
+        )
+
+    @classmethod
+    def _try_load_json_dict(cls, raw: str) -> dict[str, Any] | None:
         stripped = raw.strip()
         candidates = [raw]
         if stripped.startswith("{"):
@@ -781,6 +813,15 @@ class _StreamTagFilter:
             for strict in (True, False):
                 try:
                     loaded = json.loads(text, strict=strict)
+                except json.JSONDecodeError:
+                    repaired = cls._repair_hex_escapes(text)
+                    if repaired != text:
+                        try:
+                            loaded = json.loads(repaired, strict=strict)
+                        except Exception:
+                            continue
+                    else:
+                        continue
                 except Exception:
                     continue
                 if isinstance(loaded, dict):
