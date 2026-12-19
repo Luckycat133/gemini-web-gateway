@@ -7,7 +7,7 @@ Local **Anthropic** (`/v1/messages`) and **OpenAI** (`/v1/chat/completions`, `/v
 ## Highlights
 
 - **Anthropic & OpenAI API compatible**: Plug directly into Claude Code, Codex, Cherry Studio, OpenWebUI, LobeChat, or any standard Anthropic/OpenAI SDK (`http://127.0.0.1:18090`).
-- **Gemini 4 Web Chat (`/v1/processSession`)**: Supports `gemini-4-hydrogen` (default), `gemini-4-neon`, `gemini-4-carbon`, and `gemini-4-auto` (plus live account discovery, zero official Gemini API key needed) with native Temporary Chat, sticky-session prompt caching + sticky tool-reminder continuity, bounded per-model concurrency lanes, and automatic 2-retry fresh canned-refusal recovery without lane cooldown.
+- **Gemini 4 Web Chat (`/v1/processSession`)**: Supports `gemini-4-helium` (default; legacy `gemini-4-hydrogen` aliased cleanly), `gemini-4-neon`, `gemini-4-carbon`, and `gemini-4-auto` (plus live account discovery, zero official Gemini API key needed) with native Temporary Chat, sticky-session prompt caching + sticky tool-reminder continuity, bounded per-model concurrency lanes, and automatic 2-retry fresh canned-refusal recovery without lane cooldown.
 - **Nano Banana 3 Image Generation & Editing**:
   - `POST /v1/images/generations` — Gemini Web Mode `14` with `size`, `aspect_ratio` (`1:1`, `9:16`, `3:4`, `4:3`, `16:9`), `resolution` (`1K`/`2K`), and `output_format` (`image`/`gif`).
   - `POST /v1/images/edits` — Supports both `multipart/form-data` (`image` / `image[]`, up to 10 images) and JSON base64/data URLs.

@@ -189,7 +189,7 @@ def test_http_api_health_hello_models_and_sticky_anthropic_reuse(monkeypatch, tm
         models = tc.get("/v1/models").json()["data"]
         assert [m["id"] for m in models] == [
             "gemini-4-auto",
-            "gemini-4-hydrogen",
+            "gemini-4-helium",
             "gemini-4-neon",
             "gemini-4-carbon",
         ]
@@ -197,7 +197,7 @@ def test_http_api_health_hello_models_and_sticky_anthropic_reuse(monkeypatch, tm
         assert by_id["gemini-4-auto"]["effort_levels"] == ["low"]
         assert all(
             by_id[mid]["effort_levels"] == ["low", "medium", "high"]
-            for mid in ("gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon")
+            for mid in ("gemini-4-helium", "gemini-4-neon", "gemini-4-carbon")
         )
 
         # Turn 1 (miss) + multimodal image input + generated image output + <FollowUp/> stripped
@@ -797,7 +797,7 @@ def test_http_process_session_has_no_first_content_cutoff(monkeypatch, tmp_path,
     assert calls[0]["timeout"] == expected
 
 
-@pytest.mark.parametrize("model", ["hydrogen", "neon", "carbon"])
+@pytest.mark.parametrize("model", ["helium", "neon", "carbon"])
 @pytest.mark.parametrize("outcome", ["error", "refusal", "cooldown"])
 def test_native_http_chat_never_changes_transport_after_failure_or_cooldown(monkeypatch, tmp_path, model, outcome):
     from gemini_webapi.exceptions import APIError
@@ -867,7 +867,7 @@ def test_native_http_chat_never_changes_transport_after_failure_or_cooldown(monk
     assert sdk_calls == []
 
 
-@pytest.mark.parametrize("model", ["hydrogen", "neon", "carbon"])
+@pytest.mark.parametrize("model", ["helium", "neon", "carbon"])
 @pytest.mark.parametrize("sdk_route", ["disabled", "image"])
 def test_explicit_sdk_http_routes_disable_task_payload_slots(monkeypatch, tmp_path, model, sdk_route):
     from contextlib import contextmanager
@@ -1617,7 +1617,7 @@ def test_large_context_file_is_preserved_during_1095_retry(monkeypatch, tmp_path
         assert not path.exists()
 
 
-@pytest.mark.parametrize("model", ["neon", "carbon", "hydrogen"])
+@pytest.mark.parametrize("model", ["neon", "carbon", "helium"])
 def test_large_context_uses_native_chat_with_full_text_attachment(monkeypatch, tmp_path, model):
     from gemini_web_core.services.process_session_transport import ProcessSessionChunk
 
@@ -3912,8 +3912,10 @@ def test_auto_and_argon_model_aliases_and_auto_process_session(monkeypatch, tmp_
     for raw_argon in ("argon", "4 argon", "gemini-argon", "gemini-4-argon"):
         assert http_api._resolve_model_and_thinking(raw_argon) == ("carbon", "medium")
     assert http_api._resolve_model_and_thinking("gemini-4-argon-high") == ("carbon", "high")
-    assert http_api._resolve_model_and_thinking("gemini-hydrogen") == ("hydrogen", "medium")
-    assert http_api._resolve_model_and_thinking("4 hydrogen") == ("hydrogen", "medium")
+    for raw_helium in ("helium", "4 helium", "gemini-helium", "gemini-4-helium", "氦", "gemini-氦", "hydrogen", "4 hydrogen", "gemini-hydrogen", "gemini-4-hydrogen", "氢"):
+        assert http_api._resolve_model_and_thinking(raw_helium) == ("helium", "medium")
+    assert http_api._resolve_model_and_thinking("gemini-4-helium-high") == ("helium", "high")
+    assert http_api._resolve_model_and_thinking("gemini-4-hydrogen-high") == ("helium", "high")
     assert http_api._resolve_model_and_thinking("gemini-neon") == ("neon", "medium")
     assert http_api._resolve_model_and_thinking("4 neon") == ("neon", "medium")
     assert http_api._resolve_model_and_thinking("gemini-carbon") == ("carbon", "medium")
@@ -3952,6 +3954,11 @@ def test_auto_and_argon_model_aliases_and_auto_process_session(monkeypatch, tmp_
         assert m_argon_full.status_code == 200
         assert m_argon_full.json()["id"] == "gemini-4-carbon"
 
+        for legacy_h in ("helium", "gemini-4-helium", "hydrogen", "gemini-4-hydrogen"):
+            m_h = tc.get(f"/v1/models/{legacy_h}")
+            assert m_h.status_code == 200
+            assert m_h.json()["id"] == "gemini-4-helium"
+
         resp = tc.post("/v1/messages", json={
             "model": "gemini-4-auto",
             "max_tokens": 256,
@@ -3967,13 +3974,13 @@ def test_dynamic_live_models_discovery_and_nonblocking_fallback(monkeypatch, tmp
     init_mock = AsyncMock(side_effect=AssertionError("initialize_client must never be called by /v1/models"))
     discovered = [
         SimpleNamespace(model_id="1d44b34bcaa1c04d", model_name="gemini-自动", display_name="自动", is_available=True),
-        SimpleNamespace(model_id="56fdd199312815e2", model_name="gemini-4-hydrogen", display_name="4 Hydrogen", is_available=True),
+        SimpleNamespace(model_id="56fdd199312815e2", model_name="gemini-氦", display_name="氦", is_available=True),
         SimpleNamespace(model_id="797f3d0293f288ad", model_name="gemini-neon", display_name="4 Neon", is_available=True),
         SimpleNamespace(model_id="95a4c0abcba24364", model_name="gemini-carbon", display_name="4 Carbon", is_available=True),
         SimpleNamespace(
-            model_id="he11000000000005",
-            model_name="gemini-helium",
-            display_name="4 Helium",
+            model_id="1174000000000005",
+            model_name="gemini-lithium",
+            display_name="4 Lithium",
             description="Hypothetical 5th Gemini 4 model",
             is_available=True,
         ),
@@ -3991,35 +3998,37 @@ def test_dynamic_live_models_discovery_and_nonblocking_fallback(monkeypatch, tmp
         items = resp.json()["data"]
         assert [m["id"] for m in items] == [
             "gemini-4-auto",
-            "gemini-4-hydrogen",
+            "gemini-4-helium",
             "gemini-4-neon",
             "gemini-4-carbon",
-            "gemini-4-helium",
+            "gemini-4-lithium",
         ]
         by_id = {m["id"]: m for m in items}
         assert by_id["gemini-4-auto"]["upstream_model_id"] == "1d44b34bcaa1c04d"
         assert by_id["gemini-4-auto"]["effort_levels"] == ["low"]
         assert by_id["gemini-4-auto"]["channel"] == "gemini-web"
-        assert by_id["gemini-4-helium"]["upstream_model_id"] == "he11000000000005"
+        assert by_id["gemini-4-helium"]["upstream_model_id"] == "56fdd199312815e2"
         assert by_id["gemini-4-helium"]["channel"] == "gemini-web"
-        assert by_id["gemini-4-helium"]["context_length"] == 1048576
-        assert by_id["gemini-4-helium"]["effort_levels"] == ["low", "medium", "high"]
+        assert by_id["gemini-4-lithium"]["upstream_model_id"] == "1174000000000005"
+        assert by_id["gemini-4-lithium"]["channel"] == "gemini-web"
+        assert by_id["gemini-4-lithium"]["context_length"] == 1048576
+        assert by_id["gemini-4-lithium"]["effort_levels"] == ["low", "medium", "high"]
 
-        single_helium = tc.get("/v1/models/gemini-4-helium")
-        assert single_helium.status_code == 200
-        assert single_helium.json()["upstream_model_id"] == "he11000000000005"
+        single_lithium = tc.get("/v1/models/gemini-4-lithium")
+        assert single_lithium.status_code == 200
+        assert single_lithium.json()["upstream_model_id"] == "1174000000000005"
 
     # Uninitialized / empty client falls back cleanly without calling initialize_client()
     empty_client = SimpleNamespace(_running=False, list_models=lambda: None)
     assert [m["id"] for m in http_api.build_live_advertised_models(None)] == [
         "gemini-4-auto",
-        "gemini-4-hydrogen",
+        "gemini-4-helium",
         "gemini-4-neon",
         "gemini-4-carbon",
     ]
     assert [m["id"] for m in http_api.build_live_advertised_models(empty_client)] == [
         "gemini-4-auto",
-        "gemini-4-hydrogen",
+        "gemini-4-helium",
         "gemini-4-neon",
         "gemini-4-carbon",
     ]
@@ -4036,7 +4045,7 @@ def test_gateway_catalog_exposes_only_web_models_and_migrations(monkeypatch, tmp
         default_ids = [m["id"] for m in tc.get("/v1/models").json()["data"]]
         assert default_ids == [
             "gemini-4-auto",
-            "gemini-4-hydrogen",
+            "gemini-4-helium",
             "gemini-4-neon",
             "gemini-4-carbon",
         ]
@@ -4049,12 +4058,14 @@ def test_gateway_catalog_exposes_only_web_models_and_migrations(monkeypatch, tmp
         assert "api_models" not in cat_json
         assert [m["id"] for m in cat_json["web_models"]] == [
             "gemini-4-auto",
-            "gemini-4-hydrogen",
+            "gemini-4-helium",
             "gemini-4-neon",
             "gemini-4-carbon",
         ]
         assert cat_json["deprecated_migrations"]["gemini-4-argon"] == "gemini-4-carbon"
         assert cat_json["deprecated_migrations"]["argon"] == "carbon"
+        assert cat_json["deprecated_migrations"]["gemini-4-hydrogen"] == "gemini-4-helium"
+        assert cat_json["deprecated_migrations"]["hydrogen"] == "helium"
 
 
 def test_stream_tag_filter_recovers_unclosed_tool_call_and_bracket_tag():

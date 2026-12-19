@@ -476,7 +476,7 @@ class _ConcurrencyLimiter:
             ticket_id = self.reserve(endpoint=endpoint, model=model or "", thinking_level=thinking_level)
         # Google rejects concurrent in-flight Pro (neon/carbon) turns across BOTH
         # StreamGenerate (code 1095) and /v1/processSession (backend error refusal),
-        # while Hydrogen /v1/processSession runs safely in parallel in the remaining slot.
+        # while Helium /v1/processSession runs safely in parallel in the remaining slot.
         need_serial = serialized if serialized is not None else bool(model and model in _SERIALIZED_STREAM_MODELS)
         need_sg_cooldown = need_serial if check_sg_cooldown is None else check_sg_cooldown
         model_sem = None if need_serial or not model else self._ps_model_sems.get(model)

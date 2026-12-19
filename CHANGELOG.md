@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.25 (2026-12-19)
+
+- Adapt gateway model discovery, `/v1/models`, and default routes to **Gemini 4 Helium** (`gemini-4-helium`, upstream ID `56fdd199312815e2`, localized `gemini-氦`), replacing `gemini-4-hydrogen` in-place to match live Gemini Web.
+- Preserve full backwards compatibility for legacy `hydrogen` / `gemini-4-hydrogen` / `gemini-hydrogen` / `4 hydrogen` / `氢` aliases (resolved cleanly to `helium` / `gemini-4-helium`).
+
 ## 0.1.24 (2026-12-19)
 
 - Fix sticky-turn tool amnesia on multi-turn `[tool_result:...]` continuations: always append the compact client-parser tool reminder (`_format_sticky_tool_reminder`) on sticky hits when `allowed_tools` is non-empty, preventing Gemini Web from forgetting client-side `<tool_call>` tools after large file reads or bash outputs.

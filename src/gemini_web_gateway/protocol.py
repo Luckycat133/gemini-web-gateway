@@ -50,7 +50,7 @@ _ADVERTISED_MODELS: tuple[dict[str, Any], ...] = tuple(
     }
     for model_id, display_name, effort_levels in (
         ("gemini-4-auto", "Gemini 4 Auto", ("low",)),
-        ("gemini-4-hydrogen", "Gemini 4 Hydrogen", ("low", "medium", "high")),
+        ("gemini-4-helium", "Gemini 4 Helium", ("low", "medium", "high")),
         ("gemini-4-neon", "Gemini 4 Neon", ("low", "medium", "high")),
         ("gemini-4-carbon", "Gemini 4 Carbon", ("low", "medium", "high")),
     )
@@ -58,14 +58,14 @@ _ADVERTISED_MODELS: tuple[dict[str, Any], ...] = tuple(
 
 _ADVERTISED_MODELS_BY_FAMILY: dict[str, dict[str, Any]] = {
     "auto": _ADVERTISED_MODELS[0],
-    "hydrogen": _ADVERTISED_MODELS[1],
+    "helium": _ADVERTISED_MODELS[1],
     "neon": _ADVERTISED_MODELS[2],
     "carbon": _ADVERTISED_MODELS[3],
 }
 
 _KNOWN_UPSTREAM_MODEL_FAMILIES: dict[str, str] = {
     "1d44b34bcaa1c04d": "auto",
-    "56fdd199312815e2": "hydrogen",
+    "56fdd199312815e2": "helium",
     "797f3d0293f288ad": "neon",
     "95a4c0abcba24364": "carbon",
 }
@@ -76,11 +76,20 @@ _MODEL_BASE_ALIASES = {
     "gemini-auto": "auto",
     "gemini-4-auto": "auto",
     "gemini-自动": "auto",
-    "hydrogen": "hydrogen",
-    "4 hydrogen": "hydrogen",
-    "gemini-hydrogen": "hydrogen",
-    "gemini-4-hydrogen": "hydrogen",
-    "flash": "hydrogen",
+    "helium": "helium",
+    "4 helium": "helium",
+    "gemini-helium": "helium",
+    "gemini-4-helium": "helium",
+    "氦": "helium",
+    "gemini-氦": "helium",
+    # Google replaced gemini-4-hydrogen in-place with gemini-4-helium (56fdd199312815e2) on 2026-12-19.
+    "hydrogen": "helium",
+    "4 hydrogen": "helium",
+    "gemini-hydrogen": "helium",
+    "gemini-4-hydrogen": "helium",
+    "氢": "helium",
+    "gemini-氢": "helium",
+    "flash": "helium",
     "neon": "neon",
     "4 neon": "neon",
     "gemini-neon": "neon",
@@ -133,15 +142,25 @@ def _identify_known_web_family(item: Any) -> str | None:
             return "auto"
         family = gemini_4_model_family(low)
         if family:
-            return "carbon" if family == "argon" else family
+            if family == "argon":
+                return "carbon"
+            if family == "hydrogen":
+                return "helium"
+            return family
 
     for cand in candidates[:2]:
         low = cand.lower()
         if "自动" in low or re.search(r"\bauto\b", low):
             return "auto"
-        for fam in ("hydrogen", "neon", "carbon", "argon"):
+        if "氦" in low or "氢" in low:
+            return "helium"
+        for fam in ("helium", "hydrogen", "neon", "carbon", "argon"):
             if re.search(rf"\b{fam}\b", low):
-                return "carbon" if fam == "argon" else fam
+                if fam == "argon":
+                    return "carbon"
+                if fam == "hydrogen":
+                    return "helium"
+                return fam
     return None
 
 
@@ -403,7 +422,7 @@ def _resolve_model_and_thinking(
             cleaned = cleaned[: -len(suffix)]
             inferred_level = suffix[1:]
             break
-    model = _MODEL_BASE_ALIASES.get(cleaned, "hydrogen")
+    model = _MODEL_BASE_ALIASES.get(cleaned, "helium")
     raw_effort = (effort or "").strip().lower()
     if raw_effort in {"low", "medium", "high"}:
         thinking = raw_effort

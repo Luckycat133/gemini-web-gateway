@@ -132,15 +132,15 @@ def test_control_plane_stats_and_requests_record_telemetry_without_leaking_text(
         assert stats["totals"]["requests_total"] == 1
         assert stats["totals"]["requests_ok"] == 1
         assert stats["totals"]["requests_failed"] == 0
-        assert "hydrogen" in stats["by_model"]
-        assert stats["by_model"]["hydrogen"]["requests_ok"] == 1
+        assert "helium" in stats["by_model"]
+        assert stats["by_model"]["helium"]["requests_ok"] == 1
 
-        reqs = client.get("/v1/gateway/requests?limit=10&model=hydrogen&status=ok")
+        reqs = client.get("/v1/gateway/requests?limit=10&model=helium&status=ok")
         assert reqs.status_code == 200
         payload = reqs.json()
         assert payload["count"] == 1
         row = payload["requests"][0]
-        assert row["model"] == "hydrogen"
+        assert row["model"] == "helium"
         assert row["status"] == "ok"
         assert row["endpoint"] == "/v1/chat/completions"
         assert "SECRET_USER_PROMPT" not in reqs.text

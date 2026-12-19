@@ -218,7 +218,8 @@ def _can_use_process_session(
     """Use /v1/processSession for eligible non-Task Gemini 4 Chat turns on real initialized clients."""
     if not process_session_enabled():
         return False
-    if (model not in process_session_models() or thinking_level not in {"low", "medium", "high"}
+    canonical_model = _MODEL_BASE_ALIASES.get((model or "").strip().lower(), model)
+    if (canonical_model not in process_session_models() or thinking_level not in {"low", "medium", "high"}
             or not supports_process_session_files(file_paths)):
         return False
     max_bytes = _ps_max_prompt_bytes()
@@ -229,7 +230,7 @@ def _can_use_process_session(
     return bool(getattr(client, "_running", False) and getattr(client, "build_label", None))
 
 
-def _upstream_timeout(thinking_level: str = "medium", model: str = "hydrogen") -> float:
+def _upstream_timeout(thinking_level: str = "medium", model: str = "helium") -> float:
     """Leave generation uncapped unless an explicit positive budget is configured."""
     raw = os.environ.get("GEMINI_API_UPSTREAM_TIMEOUT", "").strip()
     if not raw:
@@ -546,8 +547,8 @@ async def _execute_gemini_stream(
                                 thinking_level=thinking_level,
                                 # Native text uploads borrow the shared SDK session.
                                 # SG error handling may close it, so uploads must
-                                # share its lane even for Hydrogen. Fileless PS
-                                # allows Hydrogen and Neon to run concurrently up
+                                # share its lane even for Helium. Fileless PS
+                                # allows Helium and Neon to run concurrently up
                                 # to max_concurrency while Carbon remains serialized.
                                 serialized=(not use_ps_hint) or bool(file_paths) or (model in _SERIALIZED_PROCESS_SESSION_MODELS),
                                 check_sg_cooldown=not use_ps_hint,

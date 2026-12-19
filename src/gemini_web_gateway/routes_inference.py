@@ -399,7 +399,7 @@ def build_inference_routes(
         raw_think_cfg = body.get("thinking")
         out_cfg: Mapping[str, Any] = raw_out_cfg if isinstance(raw_out_cfg, Mapping) else {}
         think_cfg: Mapping[str, Any] = raw_think_cfg if isinstance(raw_think_cfg, Mapping) else {}
-        requested_model = str(body.get("model") or "gemini-4-hydrogen")
+        requested_model = str(body.get("model") or "gemini-4-helium")
         raw_max_val = body.get("max_tokens")
         raw_max_tokens = raw_max_val if (isinstance(raw_max_val, int) and not isinstance(raw_max_val, bool)) else None
         model, thinking_level = _resolve_model_and_thinking(
@@ -713,7 +713,7 @@ def build_inference_routes(
         effective_system = "\n\n".join(p for p in (system_text, tools_prompt) if p)
         allowed_tools = {t["name"] for t in tools}
 
-        requested_model = str(body.get("model") or "gemini-4-hydrogen")
+        requested_model = str(body.get("model") or "gemini-4-helium")
         raw_oai_max = body.get("max_completion_tokens")
         if not (isinstance(raw_oai_max, int) and not isinstance(raw_oai_max, bool)):
             raw_oai_fallback = body.get("max_tokens")
@@ -972,7 +972,7 @@ def build_inference_routes(
             if output_format == "gif"
             else f"Generate an image: {raw_prompt}"
         )
-        model, _ = _resolve_model_and_thinking(str(body.get("model") or "gemini-4-hydrogen"))
+        model, _ = _resolve_model_and_thinking(str(body.get("model") or "gemini-4-helium"))
         base_url = str(request.base_url).rstrip("/")
         init_client_fn = _http_api_attr("initialize_client", initialize_client)
         temp_fn = _http_api_attr("_temporary_chat_enabled", _temporary_chat_enabled)
@@ -1044,7 +1044,7 @@ def build_inference_routes(
                 else "Edit this image: "
             )
         prompt = f"{prefix}{raw_prompt}"
-        model, _ = _resolve_model_and_thinking(str(fields.get("model") or "gemini-4-hydrogen"))
+        model, _ = _resolve_model_and_thinking(str(fields.get("model") or "gemini-4-helium"))
         base_url = str(request.base_url).rstrip("/")
         init_client_fn = _http_api_attr("initialize_client", initialize_client)
         temp_fn = _http_api_attr("_temporary_chat_enabled", _temporary_chat_enabled)

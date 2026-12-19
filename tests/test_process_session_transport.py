@@ -504,16 +504,16 @@ def test_sapisidhash_and_api_key_extraction():
 
 def test_process_session_models_default_and_override(monkeypatch):
     monkeypatch.delenv("GEMINI_API_PROCESS_SESSION_MODELS", raising=False)
-    assert ps.process_session_models() == frozenset({"auto", "hydrogen", "neon", "carbon"})
+    assert ps.process_session_models() == frozenset({"auto", "helium", "neon", "carbon"})
 
-    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "hydrogen,neon,carbon,unknown")
-    assert ps.process_session_models() == frozenset({"hydrogen", "neon", "carbon"})
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "helium,neon,carbon,unknown")
+    assert ps.process_session_models() == frozenset({"helium", "neon", "carbon"})
 
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "hydrogen,neon")
-    assert ps.process_session_models() == frozenset({"hydrogen", "neon"})
+    assert ps.process_session_models() == frozenset({"helium", "neon"})
 
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "hydrogen")
-    assert ps.process_session_models() == frozenset({"hydrogen"})
+    assert ps.process_session_models() == frozenset({"helium"})
 
 
 def test_init_frame_temporary_and_continuation_encoding():
@@ -768,7 +768,7 @@ def test_http_api_defaults_all_chat_models_to_process_session_and_returns_native
         # /health reports process_session_models and process_session_cooldowns
         r_health = tc.get("/health")
         assert r_health.status_code == 200
-        assert r_health.json()["process_session_models"] == ["auto", "carbon", "hydrogen", "neon"]
+        assert r_health.json()["process_session_models"] == ["auto", "carbon", "helium", "neon"]
         assert r_health.json()["chat_only"] is True
         assert r_health.json()["automatic_transport_fallback"] is False
         assert r_health.json()["process_session_cooldowns"] == {}
