@@ -38,6 +38,10 @@ def test_dogfooded_tool_amnesia_phrasings_detected_with_read_only_safety() -> No
         "here is the planned split.",
         allowed_tools=full_tools,
     )
+    assert _is_tool_amnesia_refusal(
+        "I don't have access to a `Bash` or shell execution tool in this environment, so I can't run `pwd` for you.",
+        allowed_tools=full_tools,
+    )
 
     # Read-only subagent genuinely without Write/Edit/Bash must NOT false-trigger on file-write wording:
     assert not _is_tool_amnesia_refusal(

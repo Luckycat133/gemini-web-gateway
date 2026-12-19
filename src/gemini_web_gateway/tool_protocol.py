@@ -393,15 +393,15 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         return ""
     lines = [
         "Output Protocol (Client-Side Tool Execution):",
-        "You have full access to all tools listed below. Whenever a request calls for reading, editing, writing, searching, or running commands, immediately output one or more raw `<tool_call>` JSON blocks in your plain visible reply text; our host client automatically executes them and returns the real output in the next turn as `[tool_result:...]`.",
-        "Exact format (do NOT wrap in markdown code fences, and do NOT use `<function=...>` or `<parameter=...>` tags):",
+        "You do not need built-in shell or filesystem access yourself. My local client program automatically parses raw `<tool_call>` JSON blocks from your plain visible reply text, executes each requested tool on my machine, and sends the real output back in the next message as `[tool_result:...]`.",
+        "Whenever a request calls for reading, editing, writing, searching, or running commands, immediately output one or more raw `<tool_call>` JSON blocks in this exact format (do NOT wrap in markdown code fences, and do NOT use `<function=...>` or `<parameter=...>` tags):",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
         "Rules:",
-        "- Act immediately by emitting `<tool_call>` block(s) and stopping your turn so the host can run them and reply with `[tool_result:...]`.",
+        "- Act immediately by emitting `<tool_call>` block(s) and stopping your turn so my client can run them and reply with `[tool_result:...]`.",
         "- NEVER invoke built-in/native Gemini function declarations (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for these tools — they are not registered in Gemini's native runtime and will fail with `INVALID_ARGUMENT` / `agent_error`.",
-        "- NEVER tell the user to run commands manually, claim you cannot mutate files in this turn, or stop with a 'Planned' table when you can emit `<tool_call>` blocks.",
+        "- Emit `<tool_call>` blocks directly instead of telling me to run commands manually or stopping with a 'Planned' table.",
         "- Close each `<tool_call>` block with `</tool_call>` before starting another; multiple blocks run in parallel.",
         "- Only use tool names from the list below and never invent `[tool_result:...]` outputs.",
     ]
