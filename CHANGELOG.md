@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.26 (2026-12-19)
+
+- Harden `gemini-web-gateway` against >160-char EN/ZH tool-amnesia refusals (e.g., model claiming local file-system/shell tools are unavailable after large multi-file `Read` batches): add `_is_tool_amnesia_refusal` (up to `1600`-char ceiling, `420`-char opening lead window, fenced/unclosed code-block stripping, and inline-quote exclusion) and `_should_hold_provisional_buffer(..., has_tools=...)` (`320`-char scan window on tool-enabled turns, unchanged `160`-char flush on non-tool turns).
+- Retry confirmed tool-amnesia refusals fresh on `/v1/processSession` (up to 2 attempts, evicting the poisoned sticky chat, without triggering the `120s` per-model lane cooldown) and log `Retrying tool_amnesia fresh ...` for Studio `LogTailer` classification.
+- Re-anchor `Current user request:` alongside `_format_sticky_tool_reminder` on large inline sticky `[tool_result:...]` batches (`>= 16_000` bytes), and keep `_format_sticky_tool_reminder` as fallback on spilled prompts when `tools_bridge` is empty.
+
 ## 0.1.25 (2026-12-19)
 
 - Adapt gateway model discovery, `/v1/models`, and default routes to **Gemini 4 Helium** (`gemini-4-helium`, upstream ID `56fdd199312815e2`, localized `gemini-氦`), replacing `gemini-4-hydrogen` in-place to match live Gemini Web.

@@ -179,8 +179,10 @@ from .sticky_store import (
 from .stream_filter import (
     _CANNED_REFUSAL_RE as _CANNED_REFUSAL_RE,
     _CANNED_REFUSAL_REPLIES as _CANNED_REFUSAL_REPLIES,
-    _PROVISIONAL_BUFFER_MAX_CHARS,
+    _PROVISIONAL_BUFFER_MAX_CHARS as _PROVISIONAL_BUFFER_MAX_CHARS,
     _SSE_KEEPALIVE_INTERVAL_SECONDS as _SSE_KEEPALIVE_INTERVAL_SECONDS,
+    _TOOL_AMNESIA_BUFFER_MAX_CHARS as _TOOL_AMNESIA_BUFFER_MAX_CHARS,
+    _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS as _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS,
     _TRANSIENT_FAILURE_PHRASES as _TRANSIENT_FAILURE_PHRASES,
     _TRANSIENT_FAILURE_REPEAT_RE as _TRANSIENT_FAILURE_REPEAT_RE,
     _TRANSIENT_FAILURE_SUFFIX_RE as _TRANSIENT_FAILURE_SUFFIX_RE,
@@ -188,10 +190,12 @@ from .stream_filter import (
     _StreamLease,
     _StreamTagFilter,
     _is_retryable_canned_refusal,
+    _is_tool_amnesia_refusal,
     _is_transient_failure_prefix,
     _is_transient_generation_failure,
     _is_truncated_unclosed_tool_call,
     _iter_with_keepalive as _iter_with_keepalive,
+    _should_hold_provisional_buffer,
 )
 from .telemetry import GatewayTelemetry, RequestRecord
 
@@ -199,6 +203,7 @@ logger = logging.getLogger(__name__)
 
 _CODE_1095_BACKOFF_SECONDS = (2.0,)
 _COMPLETED_FAILURE_BACKOFF_SECONDS = (2.0, 5.0)
+_LARGE_TOOL_RESULT_ANCHOR_BYTES = 16_000
 _SLOW_WAIT_WARNING_MS = 60_000
 _SLOW_ELAPSED_WARNING_MS = 180_000
 
@@ -321,10 +326,10 @@ async def _execute_gemini_stream(
             )
             if allowed_tools:
                 anchor_parts = [prompt_text, _format_sticky_tool_reminder(allowed_tools)]
+                large_tool_batch = len(prompt_text.encode("utf-8")) >= _LARGE_TOOL_RESULT_ANCHOR_BYTES
                 if (
-                    prev_cid
-                    and store.was_spilled(prev_cid)
-                    and _is_tool_result_text(prompt_text)
+                    _is_tool_result_text(prompt_text)
+                    and ((prev_cid and store.was_spilled(prev_cid)) or large_tool_batch)
                     and latest_user_goal
                     and len(latest_user_goal.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES
                 ):
@@ -448,7 +453,6 @@ async def _execute_gemini_stream(
                 active_chat = None
                 provisional_mode = not downstream_emitted
                 provisional_events: list[tuple[str, Any]] = []
-                provisional_chars = 0
 
                 async def _discard_attempt_chat(chat_obj: Any, resp_obj: Any) -> None:
                     nonlocal prev_cid, existing_meta
@@ -509,7 +513,10 @@ async def _execute_gemini_stream(
                             tools_bridge=tools_bridge,
                         )
                         used_spilled_file = ctx_file_path is not None
-                        if not used_spilled_file and allowed_tools and existing_meta is None:
+                        if allowed_tools and (
+                            (not used_spilled_file and existing_meta is None)
+                            or (used_spilled_file and not tools_bridge)
+                        ):
                             reminder = _format_sticky_tool_reminder(allowed_tools)
                             if reminder and reminder not in attempt_prompt:
                                 attempt_prompt = f"{attempt_prompt}\n\n{reminder}"
@@ -649,7 +656,6 @@ async def _execute_gemini_stream(
                                                             tool_calls.clear()
                                                             emitted_blocks.clear()
                                                             provisional_events = [ev for ev in provisional_events if ev[0] == "thinking"]
-                                                            provisional_chars = 0
                                                             ps_last_text = raw_ps_text
                                                         elif _is_transient_generation_failure(raw_ps_text):
                                                             ps_last_text = raw_ps_text
@@ -669,10 +675,9 @@ async def _execute_gemini_stream(
                                                         _record_emitted_text(piece_str)
                                                         if provisional_mode:
                                                             provisional_events.append((ev_kind, ev_payload))
-                                                            provisional_chars += len(piece_str)
-                                                            if (
-                                                                provisional_chars > _PROVISIONAL_BUFFER_MAX_CHARS
-                                                                and not _is_transient_failure_prefix("".join(visible_text_parts))
+                                                            if not _should_hold_provisional_buffer(
+                                                                "".join(visible_text_parts),
+                                                                has_tools=bool(allowed_tools),
                                                             ):
                                                                 for ev in _flush_provisional():
                                                                     yield ev
@@ -726,7 +731,14 @@ async def _execute_gemini_stream(
                                         and not downstream_emitted
                                         and _is_truncated_unclosed_tool_call(candidate_visible)
                                     )
-                                    is_canned_refusal = _is_retryable_canned_refusal(candidate_visible)
+                                    is_tool_amnesia = (
+                                        bool(allowed_tools)
+                                        and not tool_calls
+                                        and not saved_images
+                                        and not downstream_emitted
+                                        and _is_tool_amnesia_refusal(candidate_visible)
+                                    )
+                                    is_canned_refusal = _is_retryable_canned_refusal(candidate_visible) or is_tool_amnesia
                                     if (
                                         not tool_calls
                                         and not saved_images
@@ -794,9 +806,10 @@ async def _execute_gemini_stream(
                                             await _discard_attempt_chat(active_chat, final_response)
                                             retry_requested = retry_fresh = True
                                             reason = candidate_visible[:80].replace("\n", " ")
+                                            refusal_kind = "tool_amnesia" if is_tool_amnesia else "canned_refusal"
                                             logger.warning(
-                                                "Retrying canned refusal fresh attempt=%d/2 backoff=%.1fs endpoint=%s model=%s reason=%r",
-                                                canned_refusal_retries, retry_delay, endpoint, model, reason,
+                                                "Retrying %s fresh attempt=%d/2 backoff=%.1fs endpoint=%s model=%s reason=%r",
+                                                refusal_kind, canned_refusal_retries, retry_delay, endpoint, model, reason,
                                             )
                                         else:
                                             raise _ChatUpstreamError(candidate_visible, completed_failure=True)
