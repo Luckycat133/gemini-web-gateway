@@ -758,7 +758,30 @@ async def _execute_gemini_stream(
                                     elif isinstance(error, ProcessSessionAuthError):
                                         pass
                                     elif use_ps:
-                                        raise _ChatUpstreamError(str(error), original_error=error) from error
+                                        is_empty_output = (
+                                            type(error).__name__ == "ProcessSessionEmptyOutputError"
+                                            or "completed without output" in str(error).lower()
+                                        )
+                                        if (
+                                            is_empty_output
+                                            and not downstream_emitted
+                                            and not tool_calls
+                                            and completed_failure_retries < 1
+                                        ):
+                                            completed_failure_retries += 1
+                                            last_retry_reason = "empty_output"
+                                            retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else 1.5
+                                            logger.warning(
+                                                "processSession completed without output; evicting sticky chat and retrying once fresh endpoint=%s model=%s",
+                                                endpoint,
+                                                model,
+                                            )
+                                            await _discard_attempt_chat(active_chat, final_response)
+                                            active_chat = None
+                                            final_response = None
+                                            retry_requested = retry_fresh = True
+                                        else:
+                                            raise _ChatUpstreamError(str(error), original_error=error) from error
                                     code_1095_schedule = _resolve_hook("_CODE_1095_BACKOFF_SECONDS", _CODE_1095_BACKOFF_SECONDS)
                                     if retry_requested:
                                         pass

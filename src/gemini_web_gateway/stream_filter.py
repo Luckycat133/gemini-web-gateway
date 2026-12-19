@@ -41,6 +41,9 @@ _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"|\b(?:calling\s+[A-Za-z0-9_.:-]+|(?:the\s+)?(?:initial\s+)?(?:read|status|bash|edit|write|tool|function)(?:\s*/\s*(?:read|status|bash|edit|write|tool|function))*\s+calls?|ToolSearch|tool\s+declarations?)\b[^.!?\n]{0,45}\b(?:returned|failed\s+with)\b[^.!?\n]{0,30}\b(?:INVALID_ARGUMENT|agent_error)\b"
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
+    r"|\bclient[- ]side\s+tools?\s+(?:not|were\s+not|cannot\s+be)\s+executed\s+in\s+this\s+(?:runtime|environment|session|turn)\b"
+    r"|\bno\s+client\s+\[tool_result\][^\n.!?)）]{0,40}\bwere\s+executed\b"
+    r"|\bwithout\s+direct\s+(?:filesystem|file[- ]?system|file[- ]?write|shell)(?:\s*/\s*(?:filesystem|file[- ]?system|file[- ]?write|shell|execution))*\s+execution\b"
     r")",
     re.IGNORECASE,
 )
@@ -72,8 +75,12 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"(?:your\s+|the\s+)?(?:local\s+(?:files?|codebase|repo(?:sitory)?|workspace|file[- ]?system)"
     r"|files?\s+(?:directly|on\s+your\s+(?:local\s+)?(?:machine|computer|system|disk)|in\s+your\s+(?:local\s+)?(?:workspace|repo(?:sitory)?|file[- ]?system)))"
     r"|(?:run|execute)\s+(?:or\s+(?:run|execute)\s+)?(?:local\s+|shell\s+|bash\s+|terminal\s+)(?:commands?|scripts?|tools?)"
+    r"|(?:execute|run|invoke|call|use)\s+(?:(?:Write|Edit|Bash|Read|Grep|Glob|MultiEdit|NotebookEdit)(?:\s*[,/]\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+)?){1,6}\s+(?:directly|in\s+this\s+(?:turn|session|environment|runtime)|from\s+this\s+(?:environment|session|runtime)|on\s+)"
+    r"|(?:locally\s+)?(?:mutate|modify|edit|write)\s+(?:files?|/[^\s]+)\s+(?:in\s+this\s+(?:turn|session|environment)|from\s+this\s+(?:environment|session|runtime))"
     r"|use\s+(?:any\s+)?(?:local\s+|file[- ]?system\s+|shell\s+|bash\s+)?tools?"
     r")"
+    r"|\bI\s+did\s+not\s+apply\s+edits\b[^.!?\n]{0,80}\bin\s+this\s+turn\s*\(\s*no\s+client\b"
+    r"|\b(?:this|the)\s+(?:current\s+)?(?:session|environment|runtime)\s+(?:does\s+not|doesn['’]t)\s+have\s+direct\s+(?:file[- ]?write|filesystem|file[- ]?system|shell)\s+execution\b"
     r"|\b(?:As\s+an?\s+(?:text[- ]based\s+)?(?:AI|language\s+model)|I(?:['’]m|\s+am)\s+(?:just\s+|only\s+)?a\s+(?:text[- ]based\s+)?(?:AI|language\s+model))\b"
     r"[^.!?\n]{0,120}\b(?:cannot|can['’]t|do\s+not\s+have|don['’]t\s+have|unable\s+to|no\s+(?:direct\s+)?access)\b"
     r"[^.!?\n]{0,120}\b(?:file[- ]?system|files?|tools?|shell|bash|terminal|commands?|workspace|repo(?:sitory)?|disk|machine)\b"
@@ -233,7 +240,7 @@ def _has_transient_failure_keyword(text: str) -> bool:
 
 
 _CAP_SHELL_RE = re.compile(r"(?:\b(?:shell|bash|terminal|git|command|exec(?:ution)?)\b|终端|命令行|命令执行)", re.IGNORECASE)
-_CAP_WRITE_RE = re.compile(r"(?:\b(?:edit(?:ing)?|writ(?:e|ing)|modify|patch|create|delete)\b|修改|编辑|写入)", re.IGNORECASE)
+_CAP_WRITE_RE = re.compile(r"(?:\b(?:edit(?:ing)?|writ(?:e|ing)|file[- ]?write|mutate|modify|patch|create|delete)\b|修改|编辑|写入)", re.IGNORECASE)
 _CAP_READ_OR_FS_RE = re.compile(
     r"(?:\b(?:file[- ]?system|filesystem|read(?:ing)?|open|view|inspect|access|any\s+tools?)\b|文件系统|文件读写|读取|查看|访问)",
     re.IGNORECASE,
@@ -527,19 +534,51 @@ class _StreamTagFilter:
                     continue
 
             lower = self._buf.lower()
-            if lower.startswith("<followup"):
-                after_name = self._buf[9:10]
-                if not after_name:
-                    if not final:
-                        break
-                elif after_name.isspace() or after_name in {"/", ">"}:
-                    consumed = self._consume_followup(final=final)
-                    if consumed is None:
-                        break
-                    self._pending_ws = ""
-                    self._last_was_stripped_tag = True
-                    self._buf = self._buf[max(1, consumed):]
-                    continue
+            if not self._in_code_fence:
+                if lower.startswith("<followup"):
+                    after_name = self._buf[9:10]
+                    if not after_name:
+                        if not final:
+                            break
+                    elif after_name.isspace() or after_name in {"/", ">"}:
+                        consumed = self._consume_ui_widget_tag("followup", final=final)
+                        if consumed is None:
+                            break
+                        self._pending_ws = ""
+                        self._last_was_stripped_tag = True
+                        self._buf = self._buf[max(1, consumed):]
+                        continue
+                elif lower.startswith("<elicitationsgroup"):
+                    after_name = self._buf[18:19]
+                    if not after_name:
+                        if not final:
+                            break
+                    elif after_name.isspace() or after_name in {"/", ">"}:
+                        consumed = self._consume_ui_widget_tag("elicitationsgroup", final=final)
+                        if consumed is None:
+                            break
+                        self._pending_ws = ""
+                        self._last_was_stripped_tag = True
+                        self._buf = self._buf[max(1, consumed):]
+                        continue
+                elif lower.startswith("<image"):
+                    after_name = self._buf[6:7]
+                    if not after_name:
+                        if not final:
+                            break
+                    elif after_name.isspace() or after_name in {"/", ">"}:
+                        consumed = self._consume_ui_widget_tag(
+                            "image",
+                            final=final,
+                            require_open_substring="image_agent_tag_",
+                        )
+                        if consumed is None:
+                            break
+                        if consumed > 0:
+                            self._pending_ws = ""
+                            self._last_was_stripped_tag = True
+                            self._buf = self._buf[consumed:]
+                            continue
 
             if self._allowed_tools and not self._in_code_fence and (
                 lower.startswith("</tool_call>") or lower.startswith("[/tool_call]")
@@ -593,10 +632,11 @@ class _StreamTagFilter:
         return out
 
     def _is_possible_tag_prefix(self, lower: str) -> bool:
+        ui_prefixes = [] if self._in_code_fence else ["<followup", "<elicitationsgroup", "<image"]
         prefixes = (
-            ["<followup", "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]"]
+            [*ui_prefixes, "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]"]
             if self._allowed_tools
-            else ["<followup"]
+            else ui_prefixes
         )
         return any(target.startswith(lower) for target in prefixes)
 
@@ -629,8 +669,15 @@ class _StreamTagFilter:
             return 0, []
         return self._skip_surrounding_blank_lines(close_idx + close_len), [("tool_use", parsed)]
 
-    def _consume_followup(self, *, final: bool) -> int | None:
-        after_name = self._buf[9:10]
+    def _consume_ui_widget_tag(
+        self,
+        tag_name: str,
+        *,
+        final: bool,
+        require_open_substring: str | None = None,
+    ) -> int | None:
+        name_len = len(tag_name) + 1  # "<" + tag_name
+        after_name = self._buf[name_len : name_len + 1]
         if not after_name:
             return 0 if final else None
         if not (after_name.isspace() or after_name in {"/", ">"}):
@@ -638,14 +685,22 @@ class _StreamTagFilter:
 
         open_end, self_closing = self._find_open_tag_end(self._buf)
         if open_end is None:
+            if require_open_substring is not None and final:
+                return 0
             return len(self._buf) if final else None
+        if require_open_substring is not None and require_open_substring not in self._buf[:open_end].lower():
+            return 0
         if self_closing:
             return self._skip_surrounding_blank_lines(open_end)
 
-        close_idx = self._buf.lower().find("</followup>", open_end)
+        close_tag = f"</{tag_name}>"
+        close_idx = self._buf.lower().find(close_tag, open_end)
         if close_idx < 0:
             return len(self._buf) if final else None
-        return self._skip_surrounding_blank_lines(close_idx + len("</followup>"))
+        return self._skip_surrounding_blank_lines(close_idx + len(close_tag))
+
+    def _consume_followup(self, *, final: bool) -> int | None:
+        return self._consume_ui_widget_tag("followup", final=final)
 
     @staticmethod
     def _find_next_tool_call_open(lower_buf: str, start: int) -> int:

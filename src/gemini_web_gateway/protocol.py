@@ -625,16 +625,16 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         return ""
     lines = [
         "Output Protocol (Client-Side Tool Execution):",
-        "You do not need built-in shell or filesystem access yourself. My local client program automatically parses raw `<tool_call>` JSON blocks from your text response, executes the requested tool locally on my machine, and sends the real output back to you in the next message as `[tool_result:...]`.",
-        "Emitting a `<tool_call>` block does NOT claim that you executed anything yourself — it is simply a structured request that my local client parses and runs after your reply ends.",
-        "Whenever my request calls for running a command, reading/editing files, or searching the workspace, respond by outputting one or more raw `<tool_call>` JSON blocks in this exact format (do NOT wrap them in markdown code fences, and do NOT use `<function=...>` or `<parameter=...>` tags):",
+        "You have full access to all tools listed below. Whenever a request calls for reading, editing, writing, searching, or running commands, immediately output one or more raw `<tool_call>` JSON blocks in your plain visible reply text; our host client automatically executes them and returns the real output in the next turn as `[tool_result:...]`.",
+        "Exact format (do NOT wrap in markdown code fences, and do NOT use `<function=...>` or `<parameter=...>` tags):",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
-        "Formatting rules:",
-        "- NEVER invoke built-in/native model function calls (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for these client tools — they are NOT registered in Gemini's native runtime and native calls WILL fail with `INVALID_ARGUMENT` / `agent_error`. Always emit client tools as plain-text `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` XML blocks in your visible reply text.",
-        "- Emit the `<tool_call>` block(s) directly instead of telling me to run commands manually, then stop immediately so my client can execute them and reply with `[tool_result:...]`.",
-        "- Close each `<tool_call>` block with `</tool_call>` before starting another; multiple blocks will be executed in parallel.",
+        "Rules:",
+        "- Act immediately by emitting `<tool_call>` block(s) and stopping your turn so the host can run them and reply with `[tool_result:...]`.",
+        "- NEVER invoke built-in/native Gemini function declarations (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for these tools — they are not registered in Gemini's native runtime and will fail with `INVALID_ARGUMENT` / `agent_error`.",
+        "- NEVER tell the user to run commands manually, claim you cannot mutate files in this turn, or stop with a 'Planned' table when you can emit `<tool_call>` blocks.",
+        "- Close each `<tool_call>` block with `</tool_call>` before starting another; multiple blocks run in parallel.",
         "- Only use tool names from the list below and never invent `[tool_result:...]` outputs.",
     ]
     if tool_choice == "any":
@@ -642,7 +642,7 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
     elif tool_choice and tool_choice.startswith("tool:"):
         target = tool_choice.split(":", 1)[1]
         lines.append(f"- Requirement: Output a `<tool_call>` block for `{target}` in this reply.")
-    lines.append("Tools my client can execute:")
+    lines.append("Available tools:")
     for tool in tools:
         lines.append(_format_tool_signature(tool))
     return "\n".join(lines)
@@ -654,9 +654,8 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
     names = ", ".join(sorted(allowed_tools))
     return (
         f"(Client parser active for tools: {names}. "
-        "NEVER invoke native/built-in function calls (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for client tools—they are NOT registered in Gemini's native runtime and WILL fail with `INVALID_ARGUMENT` / `agent_error`. "
-        "Emitting `<tool_call>` is only a structured request for my local client to execute, not a claim that you ran it directly. "
-        'Output raw plain-text `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks with no code fence whenever an action or check is needed, and stop so my client can run them and return `[tool_result:...]`.)'
+        'To read, edit, write, search, or run commands, emit raw plain-text `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks (no code fences) and stop for `[tool_result:...]`. '
+        "NEVER invoke native `default_api:*`/`google:*`/`notebooklm:*`/`retriever:*` calls (they fail with `INVALID_ARGUMENT` / `agent_error`), and never stop with a plan or say tools cannot execute in this turn.)"
     )
 
 
