@@ -220,6 +220,7 @@ def build_gateway_routes(
         if auth_degraded and auth_degraded not in degraded_reasons:
             degraded_reasons.append(auth_degraded)
         web_approvals_fn = _http_api_attr("web_task_approvals_enabled", web_task_approvals_enabled)
+        mac_approvals_on = mac_app_approvals_enabled()
         return JSONResponse({
             "status": "degraded" if degraded_reasons else "ok",
             "degraded_reasons": degraded_reasons,
@@ -235,8 +236,8 @@ def build_gateway_routes(
             "task_prefer_conversation_allow": prefer_conversation_allow_enabled(),
             "web_task_approvals": web_approval_snap,
             "mac_app_approver_version": mac_app_approver_version,
-            "mac_app_approvals_enabled": mac_app_approvals_enabled(),
-            "mac_app_ax_backend": mac_app_ax_backend_status(),
+            "mac_app_approvals_enabled": mac_approvals_on,
+            "mac_app_ax_backend": mac_app_ax_backend_status() if mac_approvals_on else "disabled",
             "chat_only": summary["chat_only"],
             "automatic_transport_fallback": summary["automatic_transport_fallback"],
             "temporary_chat": summary["temporary_chat"],

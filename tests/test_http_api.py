@@ -2944,7 +2944,7 @@ def test_gateway_cors_model_lookup_and_optional_api_key(monkeypatch, tmp_path):
         assert h["cors_origins"] == ["http://127.0.0.1:*", "http://localhost:*"]
         assert h["auth_status"] in {"ready", "expired", "uninitialized"}
         assert "auth_reason" in h
-        assert h["mac_app_ax_backend"] in {"native", "cua-driver", "unavailable", "unsupported"}
+        assert h["mac_app_ax_backend"] in {"native", "cua-driver", "unavailable", "unsupported", "disabled"}
 
     # Explicit GEMINI_API_CORS_ORIGINS="*" opt-in restores wildcard CORS
     monkeypatch.setenv("GEMINI_API_CORS_ORIGINS", "*")

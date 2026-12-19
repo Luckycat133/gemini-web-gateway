@@ -131,9 +131,11 @@ _TRANSIENT_FAILURE_REPEAT_RE = re.compile(
     re.IGNORECASE,
 )
 _TRANSIENT_FAILURE_SUFFIX_RE = re.compile(
-    r"(?:" + "|".join(re.escape(p) for p in _TRANSIENT_FAILURE_PHRASES) + r")[.?!]?\s*\Z",
+    r"(?:\s*(?:" + "|".join(re.escape(p) for p in _TRANSIENT_FAILURE_PHRASES) + r")[.?!]?)+\s*\Z",
     re.IGNORECASE,
 )
+_ORPHAN_CLOSE_TAG_PREFIX_RE = re.compile(r"\A\s*(?:</tool_call>|\[/tool_call\])\s*", re.IGNORECASE)
+_ORPHAN_CLOSE_TAG_SUFFIX_RE = re.compile(r"\s*(?:</tool_call>|\[/tool_call\])\s*\Z", re.IGNORECASE)
 
 
 def _http_api_attr(name: str, default: Any) -> Any:
@@ -158,7 +160,10 @@ class _FieldDeltaAccumulator(StreamTextAccumulator):
         if delta:
             piece = self._consume_explicit_delta(delta, full_text)
         elif full_text:
-            piece = self._consume_unlabelled_text(full_text)
+            piece = self._consume_unlabelled_text(
+                full_text,
+                is_cumulative=bool(getattr(response, "is_cumulative", False)),
+            )
         else:
             piece = ""
         if piece:
@@ -244,22 +249,53 @@ def _is_transient_generation_failure(text: str) -> bool:
     normalized = " ".join(text.split()).strip()
     if not normalized:
         return False
-    if normalized.rstrip(".?") in _TRANSIENT_FAILURE_PHRASES:
-        return True
-    if _TRANSIENT_FAILURE_REPEAT_RE.match(normalized):
-        return True
-    # Also catch 1+ complete error phrases followed by a truncated repeat prefix
-    # (e.g. "...something else instead?I'm having a hard").
-    prefix_match = _TRANSIENT_FAILURE_PREFIX_RE.match(normalized)
-    if prefix_match is not None:
-        tail = normalized[prefix_match.end():].strip().lower()
-        if not tail or any(p.lower().startswith(tail) for p in _TRANSIENT_FAILURE_PHRASES):
+    without_orphan_close = _ORPHAN_CLOSE_TAG_PREFIX_RE.sub("", normalized).strip()
+    if not without_orphan_close:
+        return False
+    for candidate in (normalized, without_orphan_close):
+        if candidate.rstrip(".?") in _TRANSIENT_FAILURE_PHRASES:
             return True
-    # Also catch an unclosed <tool_call> aborted mid-stream with a trailing Google error phrase.
+        if _TRANSIENT_FAILURE_REPEAT_RE.match(candidate):
+            return True
+        # Also catch 1+ complete error phrases followed by a truncated repeat prefix
+        # (e.g. "...something else instead?I'm having a hard").
+        prefix_match = _TRANSIENT_FAILURE_PREFIX_RE.match(candidate)
+        if prefix_match is not None:
+            tail = candidate[prefix_match.end():].strip().lower()
+            if not tail or any(p.lower().startswith(tail) for p in _TRANSIENT_FAILURE_PHRASES):
+                return True
+    # Also catch a <tool_call> block (unclosed or unparsed malformed JSON) aborted with trailing Google error phrase(s).
     lower = normalized.lower()
-    if "<tool_call" in lower and "</tool_call>" not in lower and _TRANSIENT_FAILURE_SUFFIX_RE.search(normalized):
+    if "<tool_call" in lower and _TRANSIENT_FAILURE_SUFFIX_RE.search(normalized):
         return True
     return False
+
+
+def _strip_transient_generation_failure_suffix(text: str) -> tuple[str, str | None]:
+    """Strip trailing/standalone upstream transient generation failure phrases from text.
+
+    Returns (cleaned_text, matched_error_phrase_or_None). Handles 1..N repeated error
+    phrases as well as an immediately preceding orphan `</tool_call>` tag when no
+    matching `<tool_call` precedes it in this text segment.
+    """
+    if not text or not text.strip():
+        return text, None
+    if _is_transient_generation_failure(text):
+        # Preserve non-error prefix only if this matched a <tool_call>... + suffix shape?
+        # No: when the entire segment is a transient failure (pure or orphan </tool_call> + failure),
+        # return empty unless there's a <tool_call before the suffix.
+        lower = text.lower()
+        if "<tool_call" not in lower:
+            return "", " ".join(text.split()).strip()
+    match = _TRANSIENT_FAILURE_SUFFIX_RE.search(text)
+    if match is None:
+        return text, None
+    matched = " ".join(match.group(0).split()).strip()
+    prefix = text[: match.start()]
+    # If the error suffix immediately followed a stray orphan </tool_call> with no open tag, strip that too.
+    if "<tool_call" not in prefix.lower() and "[tool_call" not in prefix.lower():
+        prefix = _ORPHAN_CLOSE_TAG_SUFFIX_RE.sub("", prefix)
+    return prefix.rstrip(), matched
 
 
 def _is_transient_failure_prefix(text: str) -> bool:
@@ -296,11 +332,46 @@ def _is_truncated_unclosed_tool_call(text: str) -> bool:
 class _StreamTagFilter:
     """Incrementally strip <FollowUp .../> UI tags and parse <tool_call>...</tool_call> blocks."""
 
+    _ORPHAN_JSON_MAX_BUFFER_CHARS = 262_144
+    _ORPHAN_NAME_VALUE_RE = re.compile(r'\A\{\s*"name"\s*:\s*"([^"\\]+)"')
+    _ORPHAN_NAME_PREFIX_RE = re.compile(
+        r'\A\{\s*(?:"(?:n(?:a(?:m(?:e(?:"(?:\s*:\s*(?:"[^"\\]*)?)?)?)?)?)?)?)?\Z'
+    )
+
     def __init__(self, allowed_tools: set[str]) -> None:
         self._allowed_tools = allowed_tools
         self._buf = ""
         self._pending_ws = ""
         self._last_was_stripped_tag = False
+        self._in_code_fence = False
+        self._fence_marker = ""
+        self._line_buf = ""
+
+    def _update_code_fence_state(self, text: str) -> None:
+        """Track markdown fenced code blocks (``` / ~~~) so prose/code examples are never rewritten."""
+        if not text:
+            return
+        combined = self._line_buf + text
+        lines = combined.splitlines(keepends=True)
+        self._line_buf = ""
+        for line in lines:
+            if not line.endswith(("\n", "\r")):
+                self._line_buf = line
+                continue
+            stripped = line.rstrip("\r\n").lstrip(" ")
+            indent = len(line.rstrip("\r\n")) - len(stripped)
+            if indent <= 3 and stripped:
+                if not self._in_code_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
+                    marker_ch = stripped[0]
+                    marker_len = len(stripped) - len(stripped.lstrip(marker_ch))
+                    if marker_len >= 3:
+                        self._in_code_fence = True
+                        self._fence_marker = marker_ch * marker_len
+                elif self._in_code_fence and self._fence_marker and stripped.startswith(self._fence_marker):
+                    rest = stripped.lstrip(self._fence_marker[0]).strip()
+                    if not rest:
+                        self._in_code_fence = False
+                        self._fence_marker = ""
 
     def feed(self, chunk: str) -> list[tuple[str, Any]]:
         if not chunk:
@@ -321,6 +392,7 @@ class _StreamTagFilter:
     def _emit_text_events(self, text: str, out: list[tuple[str, Any]]) -> None:
         if not text:
             return
+        self._update_code_fence_state(text)
         if not text.strip("\r\n"):
             self._pending_ws += text
             return
@@ -337,17 +409,20 @@ class _StreamTagFilter:
         while self._buf:
             lt = self._buf.find("<")
             lb = self._buf.find("[") if self._allowed_tools else -1
-            if lt < 0 and lb < 0:
+            lbrace = self._buf.find("{") if (self._allowed_tools and not self._in_code_fence) else -1
+            candidates = [pos for pos in (lt, lb, lbrace) if pos >= 0]
+            if not candidates:
                 self._emit_text_events(self._buf, out)
                 self._buf = ""
                 break
-            if lt >= 0 and lb >= 0:
-                marker_pos = min(lt, lb)
-            else:
-                marker_pos = lt if lt >= 0 else lb
+            marker_pos = min(candidates)
             if marker_pos > 0:
                 self._emit_text_events(self._buf[:marker_pos], out)
                 self._buf = self._buf[marker_pos:]
+                if self._in_code_fence and self._buf.startswith("{"):
+                    self._emit_text_events(self._buf[0], out)
+                    self._buf = self._buf[1:]
+                    continue
 
             lower = self._buf.lower()
             if lower.startswith("<followup"):
@@ -362,6 +437,26 @@ class _StreamTagFilter:
                     self._pending_ws = ""
                     self._last_was_stripped_tag = True
                     self._buf = self._buf[max(1, consumed):]
+                    continue
+
+            if self._allowed_tools and not self._in_code_fence and (
+                lower.startswith("</tool_call>") or lower.startswith("[/tool_call]")
+            ):
+                if self._last_was_stripped_tag:
+                    consumed = self._skip_surrounding_blank_lines(12)
+                    self._pending_ws = ""
+                    self._buf = self._buf[max(1, consumed):]
+                    continue
+
+            if self._allowed_tools and not self._in_code_fence and self._buf.startswith("{"):
+                consumed, parsed_events = self._consume_orphan_tool_call(final=final)
+                if consumed is None:
+                    break
+                if consumed > 0 and parsed_events:
+                    self._pending_ws = ""
+                    self._last_was_stripped_tag = True
+                    out.extend(parsed_events)
+                    self._buf = self._buf[consumed:]
                     continue
 
             if self._allowed_tools and (lower.startswith("<tool_call") or lower.startswith("[tool_call")):
@@ -396,8 +491,41 @@ class _StreamTagFilter:
         return out
 
     def _is_possible_tag_prefix(self, lower: str) -> bool:
-        prefixes = ["<followup", "<tool_call", "[tool_call"] if self._allowed_tools else ["<followup"]
+        prefixes = (
+            ["<followup", "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]"]
+            if self._allowed_tools
+            else ["<followup"]
+        )
         return any(target.startswith(lower) for target in prefixes)
+
+    def _consume_orphan_tool_call(self, *, final: bool) -> tuple[int | None, list[tuple[str, Any]]]:
+        """Recover `{"name": "<allowed_tool>", ...}\\n</tool_call>` when opening `<tool_call>` was omitted."""
+        if not self._allowed_tools or self._in_code_fence or not self._buf.startswith("{"):
+            return 0, []
+        name_match = self._ORPHAN_NAME_VALUE_RE.match(self._buf)
+        if name_match is None:
+            if not final and len(self._buf) < 96 and self._ORPHAN_NAME_PREFIX_RE.match(self._buf):
+                return None, []
+            return 0, []
+        tool_name = name_match.group(1).strip()
+        if tool_name not in self._allowed_tools:
+            return 0, []
+
+        lower_buf = self._buf.lower()
+        close_idx, close_len = self._find_next_tool_call_close(lower_buf, name_match.end())
+        next_open = self._find_next_tool_call_open(lower_buf, name_match.end())
+        if close_idx < 0:
+            if final or next_open >= 0 or len(self._buf) > self._ORPHAN_JSON_MAX_BUFFER_CHARS:
+                return 0, []
+            if "\n```" in self._buf or "\n~~~" in self._buf:
+                return 0, []
+            return None, []
+        if 0 <= next_open < close_idx:
+            return 0, []
+        parsed = self._parse_tool_call_json(self._buf[:close_idx])
+        if parsed is None:
+            return 0, []
+        return self._skip_surrounding_blank_lines(close_idx + close_len), [("tool_use", parsed)]
 
     def _consume_followup(self, *, final: bool) -> int | None:
         after_name = self._buf[9:10]

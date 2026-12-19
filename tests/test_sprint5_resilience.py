@@ -1,0 +1,300 @@
+"""Regression tests for Sprint 5 P0/P1 production bugs (3x error leak, orphan </tool_call>, /health, log rotation)."""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from starlette.testclient import TestClient
+
+from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+from gemini_web_gateway import cli, http_api
+from gemini_web_gateway.stream_filter import (
+    _StreamTagFilter,
+    _is_transient_generation_failure,
+    _strip_transient_generation_failure_suffix,
+)
+
+
+def _setup_fake_ps_client(monkeypatch: Any) -> Any:
+    fake_client = SimpleNamespace(
+        _running=True,
+        build_label="boq_test",
+        _model_registry={},
+    )
+
+    async def fake_init() -> Any:
+        return fake_client
+
+    monkeypatch.setattr(http_api, "initialize_client", fake_init)
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: fake_client)
+    monkeypatch.setattr(http_api, "process_session_enabled", lambda: True)
+    monkeypatch.setattr(http_api, "process_session_models", lambda: frozenset({"neon", "helium", "carbon", "auto"}))
+    monkeypatch.setattr(http_api, "delete_remote_chat", lambda *_a, **_kw: None)
+    monkeypatch.setattr(http_api, "schedule_remote_chat_cleanup", lambda *_a, **_kw: None)
+    monkeypatch.setattr(http_api, "cleanup_due_remote_chats", lambda *_a, **_kw: None)
+    monkeypatch.setattr(http_api, "list_pending_remote_chat_cleanup", lambda: {})
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    return fake_client
+
+
+def test_p0_post_tool_use_repeated_error_frames_suppressed_and_sticky_evicted(monkeypatch: Any, caplog: Any) -> None:
+    """Reproduce 163d0cce/b81459f5: valid tool_use followed by 3x identical upstream error frames."""
+    _setup_fake_ps_client(monkeypatch)
+    err = "I seem to be encountering an error. Can I try something else for you?"
+    tool_markup = '<tool_call>\n{"name": "Bash", "arguments": {"command": "ls"}}\n</tool_call>'
+    calls = 0
+
+    async def fake_stream_ps(**_kwargs: Any):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield ProcessSessionChunk(text=tool_markup, cid="c_1111222233334444", rid="r_1", rcid="rc_1")
+            # Simulate 3 identical replacement error frames (plus final continuation_token)
+            yield ProcessSessionChunk(text=err, cid="c_1111222233334444", rid="r_1", rcid="rc_1")
+            yield ProcessSessionChunk(text=err, cid="c_1111222233334444", rid="r_1", rcid="rc_1")
+            yield ProcessSessionChunk(
+                text=err,
+                cid="c_1111222233334444",
+                rid="r_1",
+                rcid="rc_1",
+                continuation_token="tok_poisoned",
+                is_final=True,
+            )
+            return
+        yield ProcessSessionChunk(
+            text="Fresh follow-up answer",
+            cid="c_9999888877776666",
+            rid="r_2",
+            rcid="rc_2",
+            continuation_token="tok_clean",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+
+    with caplog.at_level(logging.WARNING), TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
+                "messages": [{"role": "user", "content": "Run ls"}],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["stop_reason"] == "tool_use"
+        tool_blocks = [b for b in body["content"] if b.get("type") == "tool_use"]
+        text_blocks = [b for b in body["content"] if b.get("type") == "text"]
+        assert len(tool_blocks) == 1
+        assert tool_blocks[0]["name"] == "Bash"
+        # Critical: ZERO error phrase leaked to Claude Code!
+        assert text_blocks == []
+        assert any("Suppressed post-emission upstream generation failure" in rec.message for rec in caplog.records)
+
+        # Follow-up turn must NOT get a sticky hit on the poisoned chat!
+        resp2 = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
+                "messages": [
+                    {"role": "user", "content": "Run ls"},
+                    {"role": "assistant", "content": body["content"]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_blocks[0]["id"], "content": "file.txt"}]},
+                ],
+            },
+        )
+        assert resp2.status_code == 200
+        assert resp2.headers["X-Gemini-Sticky-Session"] == "miss"
+
+
+def test_p0_post_tool_use_concatenated_orphan_close_and_3x_error_suppressed(monkeypatch: Any) -> None:
+    """Reproduce 28de8a7c: tool_use followed by appended `\\n</tool_call>` + 3x error phrase."""
+    _setup_fake_ps_client(monkeypatch)
+    err = "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+    tool_markup = '<tool_call>\n{"name": "Bash", "arguments": {"command": "node --check bus.js"}}\n</tool_call>'
+
+    async def fake_stream_ps(**_kwargs: Any):
+        yield ProcessSessionChunk(text=tool_markup, cid="c_2222333344445555", rid="r_1", rcid="rc_1")
+        yield ProcessSessionChunk(
+            text=f"{tool_markup}\n</tool_call>{err}{err}{err}",
+            cid="c_2222333344445555",
+            rid="r_1",
+            rcid="rc_1",
+            continuation_token="tok_bad",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Check syntax"}],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [b["name"] for b in body["content"] if b["type"] == "tool_use"] == ["Bash"]
+        assert [b for b in body["content"] if b["type"] == "text"] == []
+
+
+def test_p0_malformed_tool_call_plus_3x_error_triggers_confirmed_retry_and_telemetry(monkeypatch: Any) -> None:
+    """Reproduce 19277d9c before any tool_use emitted: broken <tool_call>...</tool_call> + 3x error retries fresh."""
+    _setup_fake_ps_client(monkeypatch)
+    err = "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+    broken = '<tool_call>\n{"name": "Write", "arguments": {"content": "broken "quote""}}\n</tool_call>' + err * 3
+    attempts = 0
+
+    async def fake_stream_ps(**_kwargs: Any):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            yield ProcessSessionChunk(
+                text=broken,
+                cid="c_aaaa1111bbbb2222",
+                rid="r_1",
+                rcid="rc_1",
+                continuation_token="tok_fail",
+                is_final=True,
+            )
+            return
+        yield ProcessSessionChunk(
+            text='<tool_call>\n{"name": "Write", "arguments": {"content": "ok"}}\n</tool_call>',
+            cid="c_cccc3333dddd4444",
+            rid="r_2",
+            rcid="rc_2",
+            continuation_token="tok_ok",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+    monkeypatch.setattr(http_api, "_COMPLETED_FAILURE_BACKOFF_SECONDS", (0.0, 0.0))
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [{"name": "Write", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Write file"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert attempts == 2
+        body = resp.json()
+        assert [b["name"] for b in body["content"] if b["type"] == "tool_use"] == ["Write"]
+        assert [b for b in body["content"] if b["type"] == "text"] == []
+
+        reqs = tc.get("/v1/gateway/requests?limit=5").json()["requests"]
+        assert reqs[0]["retry_count"] == 1
+        assert reqs[0]["retry_reason"] == "transient_failure"
+
+
+def test_p1_orphan_missing_open_tool_call_recovered_without_prose_or_code_false_positives() -> None:
+    """Reproduce 398a8163: missing `<tool_call>` recovered cleanly; prose & code fences stay untouched."""
+    allowed = {"Bash", "Read", "Write"}
+
+    # 1. Exact 398a8163 shape (single chunk)
+    f1 = _StreamTagFilter(allowed)
+    raw = '{"name": "Bash", "arguments": {"command": "ls -la /tmp", "description": "List files"}}\n</tool_call>'
+    events = f1.feed(raw) + f1.finalize()
+    assert len(events) == 1
+    assert events[0][0] == "tool_use"
+    assert events[0][1]["name"] == "Bash"
+    assert events[0][1]["input"] == {"command": "ls -la /tmp", "description": "List files"}
+
+    # 2. Streamed across arbitrary small chunks
+    f2 = _StreamTagFilter(allowed)
+    chunked_events = []
+    for i in range(0, len(raw), 5):
+        chunked_events.extend(f2.feed(raw[i : i + 5]))
+    chunked_events.extend(f2.finalize())
+    assert len(chunked_events) == 1
+    assert chunked_events[0][0] == "tool_use"
+    assert chunked_events[0][1]["name"] == "Bash"
+
+    # 3. Normal JSON prose WITHOUT </tool_call> must NOT become tool_use
+    f3 = _StreamTagFilter(allowed)
+    prose = 'Example payload: {"name": "Bash", "arguments": {"command": "ls"}} is valid JSON.'
+    ev3 = f3.feed(prose) + f3.finalize()
+    assert all(k == "text" for k, _ in ev3)
+    assert "".join(v for _, v in ev3) == prose
+
+    # 4. Unknown tool name WITH </tool_call> must NOT become tool_use
+    f4 = _StreamTagFilter(allowed)
+    unknown = '{"name": "NotATool", "arguments": {}}\n</tool_call>'
+    ev4 = f4.feed(unknown) + f4.finalize()
+    assert all(k == "text" for k, _ in ev4)
+    assert "".join(v for _, v in ev4) == unknown
+
+    # 5. Inside markdown fenced code block (both bare ``` and ```json) must NOT become tool_use
+    for fence in ("```", "```json"):
+        f5 = _StreamTagFilter(allowed)
+        md = f"Here is the format:\n{fence}\n{raw}\n```\nDone."
+        ev5 = f5.feed(md) + f5.finalize()
+        assert all(k == "text" for k, _ in ev5)
+        assert "".join(v for _, v in ev5) == md
+
+
+def test_transient_failure_helpers_handle_orphan_close_and_suffixes() -> None:
+    err = "I'm having a hard time fulfilling your request. Can I help you with something else instead?"
+    assert _is_transient_generation_failure(f"\n</tool_call>{err}{err}{err}")
+    cleaned, matched = _strip_transient_generation_failure_suffix(f"\n</tool_call>{err}{err}{err}")
+    assert cleaned == ""
+    assert matched is not None
+
+    cleaned2, matched2 = _strip_transient_generation_failure_suffix(f"Partial answer.\n{err}{err}")
+    assert cleaned2 == "Partial answer."
+    assert matched2 is not None
+
+
+def test_p1_health_reports_mac_app_ax_backend_disabled_when_approvals_off(monkeypatch: Any) -> None:
+    _setup_fake_ps_client(monkeypatch)
+    monkeypatch.setenv("GEMINI_TASK_MAC_APP_APPROVALS", "false")
+    with TestClient(http_api.create_app()) as tc:
+        h = tc.get("/health").json()
+        assert h["mac_app_approvals_enabled"] is False
+        assert h["mac_app_ax_backend"] == "disabled"
+
+
+def test_p1_log_rotation_copy_truncate_preserves_inode_and_caps_backups(tmp_path: Path) -> None:
+    log_file = tmp_path / "gemini-web-api.log"
+    log_file.write_bytes(b"A" * 2048)
+    orig_ino = log_file.stat().st_ino
+
+    # Under limit -> no rotation
+    assert cli.rotate_gateway_log_if_needed(log_file, max_bytes=4096, backups=2) is False
+    assert log_file.stat().st_size == 2048
+
+    # Over limit -> copy-truncate to .1, preserve inode
+    assert cli.rotate_gateway_log_if_needed(log_file, max_bytes=1024, backups=2) is True
+    assert log_file.stat().st_ino == orig_ino
+    assert log_file.stat().st_size == 0
+    assert (tmp_path / "gemini-web-api.log.1").read_bytes() == b"A" * 2048
+    assert not (tmp_path / "gemini-web-api.log.2").exists()
+
+    # Second rotation shifts .1 -> .2 and writes new .1
+    log_file.write_bytes(b"B" * 2048)
+    assert cli.rotate_gateway_log_if_needed(log_file, max_bytes=1024, backups=2) is True
+    assert log_file.stat().st_ino == orig_ino
+    assert log_file.stat().st_size == 0
+    assert (tmp_path / "gemini-web-api.log.1").read_bytes() == b"B" * 2048
+    assert (tmp_path / "gemini-web-api.log.2").read_bytes() == b"A" * 2048
+
+    # max_bytes=0 disables rotation
+    log_file.write_bytes(b"C" * 2048)
+    assert cli.rotate_gateway_log_if_needed(log_file, max_bytes=0, backups=2) is False
+    assert os.stat(log_file).st_size == 2048

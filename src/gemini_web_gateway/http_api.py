@@ -196,6 +196,7 @@ from .stream_filter import (
     _is_truncated_unclosed_tool_call,
     _iter_with_keepalive as _iter_with_keepalive,
     _should_hold_provisional_buffer,
+    _strip_transient_generation_failure_suffix,
 )
 from .telemetry import GatewayTelemetry, RequestRecord
 
@@ -644,6 +645,8 @@ async def _execute_gemini_stream(
                                                 timeout=attempt_timeout,
                                             )
                                         ps_last_text = ""
+                                        ps_suppress_failures = False
+                                        post_emission_failure_reason: str | None = None
                                         async for chunk in upstream_iter:
                                             final_response = chunk
                                             thought_piece = thought_acc.consume(chunk)
@@ -655,6 +658,15 @@ async def _execute_gemini_stream(
                                                     yield ("thinking", thought_piece)
                                             raw_ps_text = str(getattr(chunk, "text", "") or "") if use_ps else ""
                                             if use_ps and raw_ps_text:
+                                                if downstream_emitted and _is_transient_generation_failure(raw_ps_text):
+                                                    # Once downstream has already received valid output (e.g. an emitted
+                                                    # tool_use), never overwrite ps_last_text with an error replacement
+                                                    # or feed subsequent identical error frames into text_acc.
+                                                    ps_suppress_failures = True
+                                                    post_emission_failure_reason = " ".join(raw_ps_text.split()).strip()[:120]
+                                                    continue
+                                                if ps_suppress_failures:
+                                                    continue
                                                 if (
                                                     ps_last_text
                                                     and not raw_ps_text.startswith(ps_last_text)
@@ -670,9 +682,6 @@ async def _execute_gemini_stream(
                                                             emitted_blocks.clear()
                                                             provisional_events = [ev for ev in provisional_events if ev[0] == "thinking"]
                                                             ps_last_text = raw_ps_text
-                                                        elif _is_transient_generation_failure(raw_ps_text):
-                                                            ps_last_text = raw_ps_text
-                                                            continue
                                                         else:
                                                             ps_last_text = raw_ps_text
                                                     else:
@@ -684,10 +693,17 @@ async def _execute_gemini_stream(
                                                 for ev_kind, ev_payload in tag_filter.feed(text_piece):
                                                     if ev_kind == "text":
                                                         piece_str = str(ev_payload)
+                                                        if downstream_emitted:
+                                                            cleaned_piece, stripped_err = _strip_transient_generation_failure_suffix(piece_str)
+                                                            if stripped_err is not None:
+                                                                post_emission_failure_reason = stripped_err[:120]
+                                                                piece_str = cleaned_piece
+                                                                if not piece_str:
+                                                                    continue
                                                         visible_text_parts.append(piece_str)
                                                         _record_emitted_text(piece_str)
                                                         if provisional_mode:
-                                                            provisional_events.append((ev_kind, ev_payload))
+                                                            provisional_events.append((ev_kind, piece_str))
                                                             if not _should_hold_provisional_buffer(
                                                                 "".join(visible_text_parts),
                                                                 has_tools=bool(allowed_tools),
@@ -696,7 +712,7 @@ async def _execute_gemini_stream(
                                                                     yield ev
                                                         else:
                                                             downstream_emitted = True
-                                                            yield (ev_kind, ev_payload)
+                                                            yield (ev_kind, piece_str)
                                                     elif ev_kind == "tool_use":
                                                         if provisional_mode:
                                                             for ev in _flush_provisional(drop_transient_error_text=True):
@@ -709,13 +725,20 @@ async def _execute_gemini_stream(
                                     for ev_kind, ev_payload in tag_filter.finalize():
                                         if ev_kind == "text":
                                             piece_str = str(ev_payload)
+                                            if downstream_emitted:
+                                                cleaned_piece, stripped_err = _strip_transient_generation_failure_suffix(piece_str)
+                                                if stripped_err is not None:
+                                                    post_emission_failure_reason = stripped_err[:120]
+                                                    piece_str = cleaned_piece
+                                                    if not piece_str:
+                                                        continue
                                             visible_text_parts.append(piece_str)
                                             _record_emitted_text(piece_str)
                                             if provisional_mode:
-                                                provisional_events.append((ev_kind, ev_payload))
+                                                provisional_events.append((ev_kind, piece_str))
                                             else:
                                                 downstream_emitted = True
-                                                yield (ev_kind, ev_payload)
+                                                yield (ev_kind, piece_str)
                                         elif ev_kind == "tool_use":
                                             if provisional_mode:
                                                 for ev in _flush_provisional(drop_transient_error_text=True):
@@ -837,18 +860,29 @@ async def _execute_gemini_stream(
                                         else:
                                             raise _ChatUpstreamError(candidate_visible, completed_failure=True)
                                     if not retry_requested:
-                                        if use_ps:
-                                            limiter.note_process_session_success(model)
-                                            if model in _SERIALIZED_PROCESS_SESSION_MODELS and not os.environ.get("PYTEST_CURRENT_TEST"):
-                                                limiter.note_process_session_heavy_pace()
-                                        for ev in _flush_provisional():
-                                            yield ev
-                                        chat_meta = (
-                                            getattr(final_response, "metadata", None)
-                                            if use_ps
-                                            else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
-                                        )
-                                        observed_meta = _normalize_chat_metadata(chat_meta)
+                                        if post_emission_failure_reason is not None:
+                                            logger.warning(
+                                                "Suppressed post-emission upstream generation failure; evicting sticky chat endpoint=%s model=%s tool_calls=%d reason=%r",
+                                                endpoint,
+                                                model,
+                                                len(tool_calls),
+                                                post_emission_failure_reason,
+                                            )
+                                            await _discard_attempt_chat(active_chat, final_response)
+                                            observed_meta = []
+                                        else:
+                                            if use_ps:
+                                                limiter.note_process_session_success(model)
+                                                if model in _SERIALIZED_PROCESS_SESSION_MODELS and not os.environ.get("PYTEST_CURRENT_TEST"):
+                                                    limiter.note_process_session_heavy_pace()
+                                            for ev in _flush_provisional():
+                                                yield ev
+                                            chat_meta = (
+                                                getattr(final_response, "metadata", None)
+                                                if use_ps
+                                                else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
+                                            )
+                                            observed_meta = _normalize_chat_metadata(chat_meta)
                                 except asyncio.CancelledError as error:
                                     if getattr(error, "process_session_uncertain", False):
                                         await _retain_uncertain(error)
@@ -986,7 +1020,9 @@ async def _execute_gemini_stream(
                     prev_cid = None
 
             full_visible = "".join(visible_text_parts).strip()
-            if not tool_calls and is_generation_failure_reply(full_visible):
+            if not tool_calls and (
+                is_generation_failure_reply(full_visible) or _is_transient_generation_failure(full_visible)
+            ):
                 if prev_cid:
                     await store.evict_chat(prev_cid)
                 raise RuntimeError(full_visible)
@@ -1287,6 +1323,11 @@ def create_app() -> Starlette:
                 await store.prune_expired()
             with suppress(Exception):
                 await _cleanup_if_due()
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                with suppress(Exception):
+                    from .cli import rotate_gateway_log_if_needed
+
+                    rotate_gateway_log_if_needed()
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:

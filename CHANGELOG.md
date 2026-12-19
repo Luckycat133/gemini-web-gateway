@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.28 (2026-12-19)
+
+- **P0 — Stop 3× repeated upstream error leaks after tool emission & harden sticky-chat eviction:**
+  - In `http_api.py`, never overwrite `ps_last_text` with a post-emission transient failure frame (which previously let subsequent identical cumulative error frames bypass the guard, flip `StreamTextAccumulator` to `DELTA` mode, and leak `"I seem to be encountering an error..."` × 3 to Claude Code). Suppress all post-emission transient error frames and trailing error suffixes (`_strip_transient_generation_failure_suffix`), log a warning, and evict the poisoned sticky chat so the next turn starts fresh.
+  - Extend `_is_transient_generation_failure()` to recognize 1..N repeated error phrases even when preceded by a stray orphan `</tool_call>` or an unparsed malformed `<tool_call>...</tool_call>` block, triggering confirmed-failure sticky eviction and fresh retry with accurate `retry_count`/`retry_reason` telemetry.
+- **P1 — Recover orphan missing-open-tag `</tool_call>` blocks without prose/code false positives:**
+  - In `_StreamTagFilter`, recover `{"name": "<allowed_tool>", ...}\n</tool_call>` when the opening `<tool_call>` tag was omitted (and strip stray duplicate closing `</tool_call>` tags immediately following a parsed tool call), while tracking markdown fenced code blocks (` ``` ` / `~~~`) so code examples and ordinary JSON prose are never altered.
+- **P1 — Gateway runtime hygiene:**
+  - Report `"mac_app_ax_backend": "disabled"` on `/health` when `mac_app_approvals_enabled` is `false` instead of falsely advertising `"cua-driver"`.
+  - Add launchd-safe copy-truncate log rotation (`rotate_gateway_log_if_needed`, 5 MiB default cap, 2 backups, configurable via `GEMINI_API_LOG_MAX_BYTES`) at CLI startup and in the periodic sweep loop.
+
 ## 0.1.27 (2026-12-19)
 
 - Control Plane v1.1 telemetry & observability: add optional `retry_count` and `retry_reason` fields on `RequestRecord` (`GET /v1/gateway/requests`) and `tool_amnesia_retries` / `canned_refusal_retries` counters on `GET /v1/gateway/stats` (`totals` and `by_model`), preserving full backwards compatibility.
