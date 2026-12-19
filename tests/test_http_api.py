@@ -4464,7 +4464,7 @@ def test_long_tool_amnesia_refusal_zh_exhaustion_no_cooldown_and_no_tools_passth
         reply_text = (
             "Here is the full refactoring walkthrough and architectural breakdown for the parser module. " * 35
         )
-        assert len(reply_text) > http_api._TOOL_AMNESIA_BUFFER_MAX_CHARS
+        assert len(reply_text) > 1800
         r_long = tc.post("/v1/messages", json={
             "model": "gemini-4-neon",
             "max_tokens": 1024,

@@ -128,13 +128,16 @@ def test_read_only_subagent_and_fenced_code_negatives_never_false_positive(monke
     assert _is_tool_amnesia_refusal(ro_samples[0], allowed_tools={"Bash", "Read"}) is True
     assert _is_tool_amnesia_refusal(ro_samples[3], allowed_tools={"Bash", "Read"}) is True
 
-    # Fenced code blocks & double quotes mentioning default_api: or INVALID_ARGUMENT must NOT trigger.
+    # Fenced code blocks, double quotes, and legitimate code reviews / API debugging replies must NOT trigger.
     doc_samples = [
         "Here is an example of the upstream bug we fixed:\n```text\ndefault_api:Bash returned INVALID_ARGUMENT\n```\nAll tests pass.",
         'Our prompt guard warns against "default_api:Read" and "agent_error" regressions in unit tests.',
+        "I reviewed `stream_filter.py` and noticed it checks for `default_api:Read` in the lead window.",
+        "The gRPC upload endpoint returned `INVALID_ARGUMENT` when `duration_seconds` was set to 20.",
+        "The upstream RPC failed with `agent_error` during the batch test run; see the stack trace below.",
     ]
     for sample in doc_samples:
-        assert _is_tool_amnesia_refusal(sample, allowed_tools={"Bash", "Read"}) is False, sample
+        assert _is_tool_amnesia_refusal(sample, allowed_tools={"Bash", "Read", "Edit", "Write"}) is False, sample
 
     # End-to-end check: read-only subagent passes through on attempt 1 with HTTP 200.
     _setup_stub_client(monkeypatch, use_ps=True)
@@ -285,3 +288,105 @@ def test_non_ps_stream_generate_retries_tool_amnesia_fresh(monkeypatch: Any) -> 
         assert len(prompts) == 2
         assert "[Protocol Reminder: Do NOT invoke native/built-in function declarations" in prompts[1]
         assert [b["name"] for b in resp.json()["content"] if b["type"] == "tool_use"] == ["Bash"]
+
+
+def test_inflight_split_tool_call_not_early_aborted_when_prose_mentions_tool_error(monkeypatch: Any) -> None:
+    """Finding #2: split <tool_call> buffered inside tag_filter must NEVER be early-aborted."""
+    _setup_stub_client(monkeypatch, use_ps=True)
+    attempts = 0
+
+    async def fake_ps(**_kwargs: Any):
+        nonlocal attempts
+        attempts += 1
+        chunk1 = (
+            "The initial tool calls returned `INVALID_ARGUMENT`; let me inspect the log directly.\n"
+            '<tool_call>{"name": "Read", '
+        )
+        chunk2 = chunk1 + '"arguments": {"file_path": "app.log"}}</tool_call>'
+        yield ProcessSessionChunk(text=chunk1, cid="c_split_1", rid="r_1", rcid="rc_1", is_final=False)
+        yield ProcessSessionChunk(
+            text=chunk2,
+            cid="c_split_1",
+            rid="r_1",
+            rcid="rc_1",
+            continuation_token="tok_split",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_ps)
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "stream": True,
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Inspect app.log"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert attempts == 1
+        assert '"name": "Read"' in resp.text or '"name":"Read"' in resp.text
+        assert '"stop_reason": "tool_use"' in resp.text
+
+
+def test_spilled_large_prompt_keeps_tool_amnesia_retry_anchor_inline(monkeypatch: Any) -> None:
+    """Finding #3: when fresh_prompt spills to a file, the corrective retry anchor stays inline."""
+    _setup_stub_client(monkeypatch, use_ps=True)
+    monkeypatch.setenv("GEMINI_API_INLINE_MAX_BYTES", "16000")
+    monkeypatch.setenv("GEMINI_API_CONTEXT_FILE_BYTES", "8000")
+    captured_calls: list[dict[str, Any]] = []
+
+    async def fake_ps(**kwargs: Any):
+        captured_calls.append({"prompt": kwargs["prompt"], "files": list(kwargs.get("files") or [])})
+        if len(captured_calls) == 1:
+            yield ProcessSessionChunk(
+                text=(
+                    "I cannot inspect files because `Read` and `Bash` are not exposed as callable "
+                    "native tools in this runtime (only `default_api:ToolSearch` is available)."
+                ),
+                cid="c_spill_1",
+                rid="r_1",
+                rcid="rc_1",
+                is_final=False,
+            )
+            return
+        yield ProcessSessionChunk(
+            text='<tool_call>\n{"name": "Read", "arguments": {"file_path": "main.py"}}\n</tool_call>',
+            cid="c_spill_2",
+            rid="r_2",
+            rcid="rc_2",
+            continuation_token="tok_spill_ok",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_ps)
+
+    oversized_history = "Large repository context line for spill trigger.\n" * 450  # >22KB
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [
+                    {"name": "Bash", "input_schema": {"type": "object"}},
+                    {"name": "Read", "input_schema": {"type": "object"}},
+                ],
+                "messages": [
+                    {"role": "user", "content": oversized_history},
+                    {"role": "assistant", "content": "Acknowledged context."},
+                    {"role": "user", "content": "Read main.py now."},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        assert len(captured_calls) == 2
+        # Attempt 2 spilled fresh_prompt to an attached file AND kept the corrective anchor INLINE.
+        assert len(captured_calls[1]["files"]) >= 1
+        assert "[Protocol Reminder: Do NOT invoke native/built-in function declarations" in captured_calls[1]["prompt"]
+        assert "Available client tools: Bash, Read.]" in captured_calls[1]["prompt"]
+        assert captured_calls[1]["prompt"].count("[Protocol Reminder:") == 1
+        assert [b["name"] for b in resp.json()["content"] if b["type"] == "tool_use"] == ["Read"]

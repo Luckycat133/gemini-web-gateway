@@ -21,7 +21,6 @@ from gemini_web_core.services.streams import StreamTextAccumulator
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
 _PROVISIONAL_BUFFER_MAX_CHARS = 160
 _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS = 760
-_TOOL_AMNESIA_BUFFER_MAX_CHARS = 1800
 _TOOL_AMNESIA_LEAD_WINDOW_CHARS = 1200
 
 _FENCED_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -32,14 +31,14 @@ _LEADING_BOILERPLATE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Unconditional Gemini native-runtime leak signals (always tool amnesia when tools are attached).
+# Unconditional Gemini native-runtime leak signals (scoped to refusal/availability/tool-call context).
 _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"(?:"
-    r"\bdefault_api:[A-Za-z0-9_*]+\b"
-    r"|\bonly\s+(?:(?:google:[A-Za-z0-9_*]+|notebooklm:[A-Za-z0-9_*]+|retriever:[A-Za-z0-9_*]+|default_api:[A-Za-z0-9_*]+)(?:\s*,\s*(?:and\s+)?|\s+and\s+)?){1,5}\s+(?:is|are)\s+(?:callable|available|exposed)\b"
+    r"\bonly\s+(?:(?:google:[A-Za-z0-9_*]+|notebooklm:[A-Za-z0-9_*]+|retriever:[A-Za-z0-9_*]+|default_api:[A-Za-z0-9_*]+)(?:\s*,\s*(?:and\s+)?|\s+and\s+)?){1,5}\s+(?:is|are)\s+(?:callable|available|exposed)\b"
+    r"|\bdefault_api:[A-Za-z0-9_*]+(?:(?:\s*/\s*|\s*,\s*|\s+(?:and|or)\s+)(?:default_api:[A-Za-z0-9_*]+|ToolSearch)){0,4}[^.!?\n]{0,40}\b(?:(?:is|are)\s+(?:not\s+available|unavailable|not\s+exposed|not\s+registered)|(?:returned|failed\s+with)\s+(?:INVALID_ARGUMENT|agent_error))\b"
     r"|\b(?:not\s+exposed|not\s+available|unavailable)\s+as\s+callable\s+(?:native\s+)?(?:tools?|declarations?)\b"
     r"|\b(?:(?:client\s+)?tool\s+dispatcher|dispatcher|runtime)\b[^.!?\n]{0,60}\brejected\b[^.!?\n]{0,80}\binvalid\s+declarations?\b"
-    r"|\b(?:returned|failed\s+with)\b[^.!?\n]{0,40}\b(?:INVALID_ARGUMENT|agent_error)\b"
+    r"|\b(?:calling\s+[A-Za-z0-9_.:-]+|(?:the\s+)?(?:initial\s+)?(?:read|status|bash|edit|write|tool|function)(?:\s*/\s*(?:read|status|bash|edit|write|tool|function))*\s+calls?|ToolSearch|tool\s+declarations?)\b[^.!?\n]{0,45}\b(?:returned|failed\s+with)\b[^.!?\n]{0,30}\b(?:INVALID_ARGUMENT|agent_error)\b"
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
     r")",
@@ -470,6 +469,17 @@ class _StreamTagFilter:
             return []
         self._buf += chunk
         return self._drain(final=False)
+
+    def has_pending_tool_call(self) -> bool:
+        """Return True when _buf holds an in-flight <tool_call>, [tool_call], or orphan JSON prefix."""
+        if not self._buf or not self._allowed_tools:
+            return False
+        lower = self._buf.lower()
+        if "<tool_call" in lower or "[tool_call" in lower:
+            return True
+        if not self._in_code_fence and self._buf.lstrip().startswith("{"):
+            return True
+        return len(lower) >= 2 and any(tag.startswith(lower) for tag in ("<tool_call", "[tool_call"))
 
     def finalize(self) -> list[tuple[str, Any]]:
         events = self._drain(final=True)

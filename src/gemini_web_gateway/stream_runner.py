@@ -480,6 +480,10 @@ async def _execute_gemini_stream(
                             attach_msgs=attach_msgs,
                             materialize_fn=_resolve_hook("_materialize_attachments", _materialize_attachments),
                         )
+                        if last_retry_reason == "tool_amnesia" and allowed_tools:
+                            anchor = format_tool_amnesia_retry_anchor(allowed_tools)
+                            if anchor not in attempt_prompt:
+                                attempt_prompt += anchor
 
                         async with store.acquire_cid_lock(prev_cid, is_disconnected=is_disconnected):
                             store.require_verified_previous_turn(cleanup_lease.owner, prev_cid)
@@ -601,10 +605,13 @@ async def _execute_gemini_stream(
                                                     and not tool_calls
                                                     and not downstream_emitted
                                                     and canned_refusal_retries < 2
+                                                    and not tag_filter.has_pending_tool_call()
                                                 ):
+                                                    raw_lower = text_acc.text.lower()
                                                     provisional_text = "".join(visible_text_parts)
                                                     if (
-                                                        "<tool_call" not in provisional_text.lower()
+                                                        "<tool_call" not in raw_lower
+                                                        and "[tool_call" not in raw_lower
                                                         and _is_tool_amnesia_refusal(
                                                             provisional_text,
                                                             allowed_tools=allowed_tools,
@@ -842,11 +849,7 @@ async def _execute_gemini_stream(
                         retry_delay, is_disconnected=is_disconnected
                     )
                 if retry_fresh:
-                    prompt_text = (
-                        fresh_prompt + format_tool_amnesia_retry_anchor(allowed_tools)
-                        if last_retry_reason == "tool_amnesia" and allowed_tools
-                        else fresh_prompt
-                    )
+                    prompt_text = fresh_prompt
                     attach_msgs = messages
                     existing_meta = None
                     prev_cid = None
