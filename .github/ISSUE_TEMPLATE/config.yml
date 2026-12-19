@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Ecosystem Discussions & Q&A / 社区讨论与问答
+    url: https://github.com/Luckycat133/gemini-web-app/discussions
+    about: Ask general usage questions, share client setups, or discuss ecosystem ideas.
+  - name: Security Policy & Private Reporting / 安全政策与私密漏洞报告
+    url: https://github.com/Luckycat133/gemini-web-gateway/blob/main/SECURITY.md
+    about: Read our local-only privacy model and report security issues privately.
+  - name: Ecosystem Roadmap / 生态路线图
+    url: https://github.com/Luckycat133/gemini-web-app/blob/main/ROADMAP.md
+    about: View shipped milestones and upcoming plans across the Gemini Web ecosystem.

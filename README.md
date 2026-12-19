@@ -1,8 +1,11 @@
 # gemini-web-gateway
 
-Local **Anthropic** (`/v1/messages`) and **OpenAI** (`/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`, `/v1/models`) HTTP API gateway backed by Gemini Web sessions via [`gemini-web-core`](https://github.com/Luckycat133/gemini-web-core).
+**English** · [简体中文](README.zh-CN.md)
 
-> Disclaimer: Technical research and educational project interacting with reverse-engineered Gemini Web behavior. It may violate Google Terms of Service and carry account restriction risk. Use at your own discretion.
+> [!NOTE]
+> **Unofficial research & local-only gateway:** Not affiliated with Google. Interacts with reverse-engineered Gemini Web behavior, which may violate Google Terms of Service (use the official Gemini / Vertex AI API for production or ToS-compliant workloads). Binds to `127.0.0.1` with zero telemetry—cookies and requests stay on your machine.
+
+Local **Anthropic** (`/v1/messages`) and **OpenAI** (`/v1/chat/completions`, `/v1/images/generations`, `/v1/images/edits`, `/v1/models`) HTTP API gateway backed by Gemini Web sessions via [`gemini-web-core`](https://github.com/Luckycat133/gemini-web-core).
 
 ## Highlights
 
@@ -56,6 +59,13 @@ A running watcher can still be waiting for authentication or a readable Mac wind
 - [**gemini-web-mcp**](https://github.com/Luckycat133/gemini-web-mcp) — Official MCP Python SDK v2 server (8 tools) + account CLI
 - [**gemini-web-core**](https://github.com/Luckycat133/gemini-web-core) — Shared Gemini Web protocol, auth, and transport core
 - [**gemini-auto-approver**](https://github.com/Luckycat133/gemini-auto-approver) — macOS Accessibility auto-approver for Gemini.app confirmation cards
+
+## Roadmap, Contributing & Security
+
+- **Ecosystem Roadmap:** [ROADMAP.md](https://github.com/Luckycat133/gemini-web-app/blob/main/ROADMAP.md)
+- **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Security & Privacy:** [SECURITY.md](SECURITY.md)
+- **Discussions & Q&A:** [Gemini Web Ecosystem Discussions](https://github.com/Luckycat133/gemini-web-app/discussions)
 
 ## License
 

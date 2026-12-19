@@ -1,0 +1,79 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior in gemini-web-gateway / 报告 gemini-web-gateway 的 Bug 或异常行为
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy & Security Reminder / 隐私与安全提醒**
+        - **NEVER** paste `__Secure-1PSID`, `__Secure-1PSIDTS`, raw Cookie headers, tokens, or private chat transcripts here.
+        - **严禁**粘贴 `__Secure-1PSID`、`__Secure-1PSIDTS`、原始 Cookie 头、密钥或私密对话全文。
+        - For security vulnerabilities, please use [Security Advisories](https://github.com/Luckycat133/gemini-web-gateway/security/advisories/new) instead of a public issue.
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: Component / 所属模块
+      options:
+        - "Anthropic `/v1/messages` & SSE streaming"
+        - "OpenAI `/v1/chat/completions` & `/v1/models`"
+        - "Image generation/editing (`/v1/images/*`)"
+        - "Control Plane (`/health`, `/v1/gateway/*`)"
+        - "Tool-call / sticky-session / concurrency lanes"
+        - "Task approval watcher integration"
+        - "Packaging / Docs / Other"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Package Version or Commit SHA / 版本号或提交哈希
+      placeholder: "e.g., 0.1.28 or git rev-parse --short HEAD"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Python Version / 系统与 Python 版本
+      placeholder: "e.g., macOS 15.x (Apple Silicon), Python 3.12"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      description: Clear minimal steps to reproduce the issue / 清晰的最简复现步骤
+      placeholder: |
+        1. Run command / send request ...
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior / 预期与实际行为
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs or Error Output / 脱敏后的日志或报错
+      description: Redact cookies, tokens, account emails, and personal paths before pasting / 粘贴前请务必脱敏 Cookie、邮箱与个人路径
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_check
+    attributes:
+      label: Pre-submission Checklist / 提交前确认
+      options:
+        - label: I confirmed this report contains NO cookies (`__Secure-1PSID*`), API keys, or sensitive personal data / 我已确认不包含任何 Cookie、密钥或敏感隐私信息
+          required: true
