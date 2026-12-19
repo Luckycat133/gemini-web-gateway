@@ -632,6 +632,7 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
         "Formatting rules:",
+        "- NEVER invoke built-in/native model function calls (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for these client tools — they are NOT registered in Gemini's native runtime and native calls WILL fail with `INVALID_ARGUMENT` / `agent_error`. Always emit client tools as plain-text `<tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call>` XML blocks in your visible reply text.",
         "- Emit the `<tool_call>` block(s) directly instead of telling me to run commands manually, then stop immediately so my client can execute them and reply with `[tool_result:...]`.",
         "- Close each `<tool_call>` block with `</tool_call>` before starting another; multiple blocks will be executed in parallel.",
         "- Only use tool names from the list below and never invent `[tool_result:...]` outputs.",
@@ -653,8 +654,9 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
     names = ", ".join(sorted(allowed_tools))
     return (
         f"(Client parser active for tools: {names}. "
+        "NEVER invoke native/built-in function calls (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for client tools—they are NOT registered in Gemini's native runtime and WILL fail with `INVALID_ARGUMENT` / `agent_error`. "
         "Emitting `<tool_call>` is only a structured request for my local client to execute, not a claim that you ran it directly. "
-        'Output raw `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks with no code fence whenever an action or check is needed, and stop so my client can run them and return `[tool_result:...]`.)'
+        'Output raw plain-text `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks with no code fence whenever an action or check is needed, and stop so my client can run them and return `[tool_result:...]`.)'
     )
 
 

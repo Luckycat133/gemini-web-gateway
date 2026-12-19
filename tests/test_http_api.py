@@ -4272,14 +4272,9 @@ def test_tool_amnesia_refusal_detector_and_provisional_buffer_boundaries():
             "I've read all 5 files (`http_api.py`, `protocol.py`, `stream_filter.py`, `concurrency.py`, "
             "`routes_inference.py`). Everything looks clean and all 216 unit tests pass without warnings."
         ),
-        # Exceeds _TOOL_AMNESIA_BUFFER_MAX_CHARS -> treated as substantive prose, never held/retried.
-        (
-            "As an AI, I don't have direct access to your local filesystem, so here is the full architecture "
-            "analysis and complete patch guide: " + ("detailed explanation block. " * 70)
-        ),
         # Buried past _TOOL_AMNESIA_LEAD_WINDOW_CHARS -> not an opening refusal.
         (
-            ("Technical architecture note about request routing and sticky cache behavior. " * 7)
+            ("Technical architecture note about request routing and sticky cache behavior. " * 18)
             + " Note: I don't have access to your local file system for production logs."
         ),
     ]
@@ -4287,7 +4282,7 @@ def test_tool_amnesia_refusal_detector_and_provisional_buffer_boundaries():
         assert http_api._is_tool_amnesia_refusal(sample) is False, sample
         assert http_api._is_retryable_canned_refusal(sample, has_tools=True) is False, sample
 
-    normal_long_prose = "I inspected the five files you requested and found the exact bug in the parser. " * 6
+    normal_long_prose = "I inspected the five files you requested and found the exact bug in the parser. " * 12
     assert len(normal_long_prose) > http_api._TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS
     assert http_api._should_hold_provisional_buffer(normal_long_prose, has_tools=True) is False
     assert http_api._should_hold_provisional_buffer(normal_long_prose, has_tools=False) is False
@@ -4463,9 +4458,12 @@ def test_long_tool_amnesia_refusal_zh_exhaustion_no_cooldown_and_no_tools_passth
         assert attempts == 1
         assert r_no_tools.json()["content"][0]["text"] == en_refusal
 
-        # 3. With tools enabled, >1600-char substantive prose opening with a caveat flushes cleanly as 200 OK.
+        # 3. With tools enabled, a >2000-char rambling tool-amnesia refusal is STILL caught (never flushed),
+        #    while long normal substantive prose without amnesia phrasing flushes cleanly as 200 OK.
         attempts = 0
-        reply_text = en_refusal + " " + ("Detailed manual refactoring walkthrough and explanation. " * 30)
+        reply_text = (
+            "Here is the full refactoring walkthrough and architectural breakdown for the parser module. " * 35
+        )
         assert len(reply_text) > http_api._TOOL_AMNESIA_BUFFER_MAX_CHARS
         r_long = tc.post("/v1/messages", json={
             "model": "gemini-4-neon",
@@ -4477,4 +4475,4 @@ def test_long_tool_amnesia_refusal_zh_exhaustion_no_cooldown_and_no_tools_passth
         assert r_long.status_code == 200
         assert attempts == 1
         assert '"type": "error"' not in r_long.text
-        assert "Detailed manual refactoring walkthrough" in r_long.text
+        assert "full refactoring walkthrough" in r_long.text

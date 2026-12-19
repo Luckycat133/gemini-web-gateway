@@ -68,6 +68,7 @@ from .stream_filter import (
     _FieldDeltaAccumulator,
     _StreamLease,
     _StreamTagFilter,
+    _is_tool_amnesia_refusal,
     _is_transient_generation_failure,
     _should_hold_provisional_buffer,
     _strip_transient_generation_failure_suffix,
@@ -79,6 +80,7 @@ from .stream_helpers import (
     evaluate_completed_attempt_failure,
     finalize_sticky_session,
     flush_provisional_events,
+    format_tool_amnesia_retry_anchor,
     prepare_attempt_prompt_and_attachments,
     prepare_sticky_prompt,
     record_and_log_outcome,
@@ -439,6 +441,7 @@ async def _execute_gemini_stream(
                                 if check_hold and not _should_hold_provisional_buffer(
                                     "".join(visible_text_parts),
                                     has_tools=bool(allowed_tools),
+                                    allowed_tools=allowed_tools,
                                 ):
                                     emitted.extend(_flush_provisional())
                             else:
@@ -556,55 +559,81 @@ async def _execute_gemini_stream(
                                     with stream_ctx, observe_cleanup_frames(_on_observed_identity):
                                         ps_last_text = ""
                                         ps_suppress_failures = False
-                                        async for chunk in upstream_iter:
-                                            final_response = chunk
-                                            thought_piece = thought_acc.consume(chunk)
-                                            if thought_piece:
-                                                if provisional_mode:
-                                                    provisional_events.append(("thinking", thought_piece))
-                                                else:
-                                                    downstream_emitted = True
-                                                    yield ("thinking", thought_piece)
-                                            raw_ps_text = str(getattr(chunk, "text", "") or "") if use_ps else ""
-                                            if use_ps and raw_ps_text:
-                                                if downstream_emitted and _is_transient_generation_failure(raw_ps_text):
-                                                    # Once downstream has already received valid output (e.g. an emitted
-                                                    # tool_use), never overwrite ps_last_text with an error replacement
-                                                    # or feed subsequent identical error frames into text_acc.
-                                                    ps_suppress_failures = True
-                                                    post_emission_failure_reason = " ".join(raw_ps_text.split()).strip()[:120]
-                                                    continue
-                                                if ps_suppress_failures and not _is_transient_generation_failure(raw_ps_text):
-                                                    ps_suppress_failures = False
-                                                    post_emission_failure_reason = None
-                                                    ps_last_text = ""
-                                                if ps_suppress_failures:
-                                                    continue
-                                                ps_last_text = update_ps_last_text(
-                                                    ps_last_text=ps_last_text,
-                                                    raw_ps_text=raw_ps_text,
-                                                    downstream_emitted=downstream_emitted,
-                                                    reset_callback=_reset_pre_emission_state,
-                                                )
-                                            text_piece = text_acc.consume(chunk)
-                                            if text_piece:
-                                                for ev in _handle_tag_events(tag_filter.feed(text_piece), check_hold=True):
+                                        early_aborted_tool_amnesia = False
+                                        try:
+                                            async for chunk in upstream_iter:
+                                                final_response = chunk
+                                                thought_piece = thought_acc.consume(chunk)
+                                                if thought_piece:
+                                                    if provisional_mode:
+                                                        provisional_events.append(("thinking", thought_piece))
+                                                    else:
+                                                        downstream_emitted = True
+                                                        yield ("thinking", thought_piece)
+                                                raw_ps_text = str(getattr(chunk, "text", "") or "") if use_ps else ""
+                                                if use_ps and raw_ps_text:
+                                                    if downstream_emitted and _is_transient_generation_failure(raw_ps_text):
+                                                        # Once downstream has already received valid output (e.g. an emitted
+                                                        # tool_use), never overwrite ps_last_text with an error replacement
+                                                        # or feed subsequent identical error frames into text_acc.
+                                                        ps_suppress_failures = True
+                                                        post_emission_failure_reason = " ".join(raw_ps_text.split()).strip()[:120]
+                                                        continue
+                                                    if ps_suppress_failures and not _is_transient_generation_failure(raw_ps_text):
+                                                        ps_suppress_failures = False
+                                                        post_emission_failure_reason = None
+                                                        ps_last_text = ""
+                                                    if ps_suppress_failures:
+                                                        continue
+                                                    ps_last_text = update_ps_last_text(
+                                                        ps_last_text=ps_last_text,
+                                                        raw_ps_text=raw_ps_text,
+                                                        downstream_emitted=downstream_emitted,
+                                                        reset_callback=_reset_pre_emission_state,
+                                                    )
+                                                text_piece = text_acc.consume(chunk)
+                                                if text_piece:
+                                                    for ev in _handle_tag_events(tag_filter.feed(text_piece), check_hold=True):
+                                                        yield ev
+                                                if (
+                                                    provisional_mode
+                                                    and allowed_tools
+                                                    and not tool_calls
+                                                    and not downstream_emitted
+                                                    and canned_refusal_retries < 2
+                                                ):
+                                                    provisional_text = "".join(visible_text_parts)
+                                                    if (
+                                                        "<tool_call" not in provisional_text.lower()
+                                                        and _is_tool_amnesia_refusal(
+                                                            provisional_text,
+                                                            allowed_tools=allowed_tools,
+                                                        )
+                                                    ):
+                                                        early_aborted_tool_amnesia = True
+                                                        break
+                                        finally:
+                                            if early_aborted_tool_amnesia:
+                                                close_fn = getattr(upstream_iter, "aclose", None)
+                                                if callable(close_fn):
+                                                    with suppress(Exception):
+                                                        await close_fn()
+
+                                    if not early_aborted_tool_amnesia:
+                                        for ev in _handle_tag_events(tag_filter.finalize(), check_hold=False):
+                                            yield ev
+
+                                        save_images_fn = _resolve_hook("_save_generated_images", _save_generated_images)
+                                        saved_images = await save_images_fn(final_response, client, media_dir, base_url)
+                                        img_md = _format_images_markdown(saved_images)
+                                        if img_md:
+                                            if provisional_mode:
+                                                for ev in _flush_provisional():
                                                     yield ev
-
-                                    for ev in _handle_tag_events(tag_filter.finalize(), check_hold=False):
-                                        yield ev
-
-                                    save_images_fn = _resolve_hook("_save_generated_images", _save_generated_images)
-                                    saved_images = await save_images_fn(final_response, client, media_dir, base_url)
-                                    img_md = _format_images_markdown(saved_images)
-                                    if img_md:
-                                        if provisional_mode:
-                                            for ev in _flush_provisional():
-                                                yield ev
-                                        visible_text_parts.append(img_md)
-                                        record_emitted_text(emitted_blocks, img_md)
-                                        downstream_emitted = True
-                                        yield ("text", img_md)
+                                            visible_text_parts.append(img_md)
+                                            record_emitted_text(emitted_blocks, img_md)
+                                            downstream_emitted = True
+                                            yield ("text", img_md)
 
                                     candidate_visible = "".join(visible_text_parts).strip()
                                     failure_decision = evaluate_completed_attempt_failure(
@@ -627,6 +656,7 @@ async def _execute_gemini_stream(
                                             "_COMPLETED_FAILURE_BACKOFF_SECONDS", _COMPLETED_FAILURE_BACKOFF_SECONDS
                                         ),
                                         retry_budget_fn=_resolve_hook("_total_retry_budget_seconds", _total_retry_budget_seconds),
+                                        early_aborted_tool_amnesia=early_aborted_tool_amnesia,
                                     )
                                     if failure_decision is not None:
                                         if failure_decision.retry_kind == "completed_failure":
@@ -812,7 +842,11 @@ async def _execute_gemini_stream(
                         retry_delay, is_disconnected=is_disconnected
                     )
                 if retry_fresh:
-                    prompt_text = fresh_prompt
+                    prompt_text = (
+                        fresh_prompt + format_tool_amnesia_retry_anchor(allowed_tools)
+                        if last_retry_reason == "tool_amnesia" and allowed_tools
+                        else fresh_prompt
+                    )
                     attach_msgs = messages
                     existing_meta = None
                     prev_cid = None

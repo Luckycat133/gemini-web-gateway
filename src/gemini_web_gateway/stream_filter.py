@@ -20,12 +20,31 @@ from gemini_web_core.services.streams import StreamTextAccumulator
 
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
 _PROVISIONAL_BUFFER_MAX_CHARS = 160
-_TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS = 320
+_TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS = 760
 _TOOL_AMNESIA_BUFFER_MAX_CHARS = 1800
-_TOOL_AMNESIA_LEAD_WINDOW_CHARS = 420
+_TOOL_AMNESIA_LEAD_WINDOW_CHARS = 1200
 
 _FENCED_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _UNCLOSED_FENCE_RE = re.compile(r"```.*\Z", re.DOTALL)
+_INLINE_CODE_TOKEN_RE = re.compile(r"`([A-Za-z0-9_.:/*-]{1,48})`")
+_LEADING_BOILERPLATE_RE = re.compile(
+    r"\A(?:\s*(?:claude-mem\s+has\s+paused[^\n]*|#{1,6}\s+[^\n]*)\n+)+",
+    re.IGNORECASE,
+)
+
+# Unconditional Gemini native-runtime leak signals (always tool amnesia when tools are attached).
+_TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
+    r"(?:"
+    r"\bdefault_api:[A-Za-z0-9_*]+\b"
+    r"|\bonly\s+(?:(?:google:[A-Za-z0-9_*]+|notebooklm:[A-Za-z0-9_*]+|retriever:[A-Za-z0-9_*]+|default_api:[A-Za-z0-9_*]+)(?:\s*,\s*(?:and\s+)?|\s+and\s+)?){1,5}\s+(?:is|are)\s+(?:callable|available|exposed)\b"
+    r"|\b(?:not\s+exposed|not\s+available|unavailable)\s+as\s+callable\s+(?:native\s+)?(?:tools?|declarations?)\b"
+    r"|\b(?:(?:client\s+)?tool\s+dispatcher|dispatcher|runtime)\b[^.!?\n]{0,60}\brejected\b[^.!?\n]{0,80}\binvalid\s+declarations?\b"
+    r"|\b(?:returned|failed\s+with)\b[^.!?\n]{0,40}\b(?:INVALID_ARGUMENT|agent_error)\b"
+    r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
+    r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
+    r")",
+    re.IGNORECASE,
+)
 
 _TOOL_AMNESIA_EN_RE = re.compile(
     r"(?:"
@@ -64,12 +83,12 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
     r"|\b(?:tool|calling\s+[A-Za-z0-9_.-]+)\s+returned\s+(?:an?\s+error\s*:?\s*)?(?:INVALID_ARGUMENT\s*:\s*)?function\s+does\s+not\s+exist\b"
-    r"|\bno\s+direct\s+(?:(?:gui|shell|bash|terminal|file[- ]?system|filesystem|file|command)(?:\s*[/,]\s*|\s+(?:or|and)\s+)?){1,4}\s*tools?\s+(?:is|are)\s+available\b"
-    r"|\b(?:there\s+are\s+|I\s+(?:currently\s+)?have\s+)?no\s+(?:available\s+|active\s+)?"
-    r"(?:(?:[A-Za-z0-9_/-]+(?:,\s*|\s+(?:or|and)\s+)){0,3})?"
-    r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|terminal|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?"
-    r"(?:\s+(?:available|enabled|provided|connected))?"
-    r"|\b(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|terminal)\s+tools?\s+(?:are|is)\s+(?:not\s+available|unavailable|disabled|missing)\b"
+    r"|\bno\s+direct\s+(?:(?:gui|shell|bash|terminal|file[- ]?system|filesystem|file|command|execution)(?:\s*[/,]\s*|\s+(?:or|and)\s+)?){1,4}\s*tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:is|are)\s+available\b"
+    r"|\b(?:there\s+are\s+|I\s+(?:currently\s+)?have\s+)?no\s+(?:available\s+|active\s+|direct\s+)?"
+    r"(?:(?:[A-Za-z0-9_/-]+(?:\s*[/,]\s*|\s+(?:or|and)\s+)){0,3})?"
+    r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|git|terminal|gui|execution|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?(?:\s*\([^)\n]{1,60}\))?"
+    r"(?:\s+(?:is|are))?(?:\s+(?:available|enabled|provided|connected))?"
+    r"|\b(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|terminal|execution)(?:\s*/\s*(?:file[- ]?system|filesystem|shell|bash|terminal|execution))?\s+tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:are|is)\s+(?:not\s+available|unavailable|disabled|missing)\b"
     r"|\b(?:this|my)\s+(?:current\s+)?(?:environment|session|interface)\s+(?:does\s+not|doesn['’]t)\s+"
     r"(?:have|provide|support|include)\s+(?:access\s+to\s+)?(?:your\s+|the\s+)?(?:local\s+)?(?:file[- ]?system|files?|tools?|shell|bash|terminal)\b"
     r")",
@@ -89,9 +108,9 @@ _TOOL_AMNESIA_ZH_RE = re.compile(
     r"|(?:读取|打开|查看|修改|编辑|写入|更改|删除|操作)[^。！？\n]{0,16}(?:本地(?:的)?(?:文件|代码|源码|目录|仓库|项目)|文件系统)"
     r"|(?:运行|执行)[^。！？\n]{0,16}(?:本地(?:的)?(?:命令|脚本|测试)|终端命令|Shell|Bash)"
     r"|(?:调用|使用)[^。！？\n]{0,16}(?:本地|文件|读写|编辑|终端|命令行|Shell|Bash)工具)"
-    r"|(?:当前|目前|这个)?(?:环境|会话|对话|界面)(?:中)?(?:没有|未提供|不提供|不支持|缺少|暂无)(?:可用的)?(?:本地)?"
-    r"(?:文件(?:系统|读写|操作)?|终端|命令行|Shell|Bash|代码执行|命令执行)"
-    r"(?:(?:[、，/]|或|和|与)(?:本地)?(?:文件(?:系统|读写|操作)?|终端|命令行|Shell|Bash|代码执行|命令执行))*工具"
+    r"|(?:当前|目前|这个)?(?:环境|会话|对话|界面)(?:中)?(?:没有|未提供|不提供|不支持|缺少|暂无)(?:可用的)?(?:本地)?\s*"
+    r"(?:文件(?:系统|读写|操作)?|终端|命令行|Shell|Bash|Read|Edit|Write|Grep|Glob|代码执行|命令执行)"
+    r"(?:\s*(?:[、，/]|或|和|与)\s*(?:本地)?(?:文件(?:系统|读写|操作)?|终端|命令行|Shell|Bash|Read|Edit|Write|Grep|Glob|代码执行|命令执行))*\s*工具"
     r"|(?:本地)?(?:文件(?:系统|读写|操作)?|终端|命令行|Shell|Bash)工具(?:目前|当前)?(?:不可用|未启用|未提供|无法使用|缺失)"
     r"|(?:作为(?:一个|一名)?(?:大)?(?:语言模型|文本\s*AI|AI\s*(?:助手|模型))|我只?是一个(?:大)?(?:语言模型|文本\s*AI))"
     r"[^。！？\n]{0,40}(?:无法|不能|没法|没有|无权|不具备)[^。！？\n]{0,30}(?:文件|目录|代码|仓库|终端|命令|Shell|Bash|工具|本地)"
@@ -214,24 +233,65 @@ def _has_transient_failure_keyword(text: str) -> bool:
     )
 
 
-def _is_tool_amnesia_refusal(text: str) -> bool:
-    """Detect >160-char EN/ZH refusals where the model forgets client-side tools are available."""
-    normalized = _normalize_ws(text)
-    if not normalized or len(normalized) > _TOOL_AMNESIA_BUFFER_MAX_CHARS:
-        return False
+_CAP_SHELL_RE = re.compile(r"(?:\b(?:shell|bash|terminal|git|command|exec(?:ution)?)\b|终端|命令行|命令执行)", re.IGNORECASE)
+_CAP_WRITE_RE = re.compile(r"(?:\b(?:edit(?:ing)?|writ(?:e|ing)|modify|patch|create|delete)\b|修改|编辑|写入)", re.IGNORECASE)
+_CAP_READ_OR_FS_RE = re.compile(
+    r"(?:\b(?:file[- ]?system|filesystem|read(?:ing)?|open|view|inspect|access|any\s+tools?)\b|文件系统|文件读写|读取|查看|访问)",
+    re.IGNORECASE,
+)
+
+
+def _strip_amnesia_scan_copy(text: str) -> str:
     stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
     stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
-    lead = _normalize_ws(stripped)[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
+    stripped = _LEADING_BOILERPLATE_RE.sub("", stripped)
+    stripped = _INLINE_CODE_TOKEN_RE.sub(r"\1", stripped)
+    return _normalize_ws(stripped)
+
+
+def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[str] | frozenset[str] | None) -> bool:
+    if not allowed_tools:
+        return True
+    snippet = match.group(0)
+    if _CAP_READ_OR_FS_RE.search(snippet):
+        return True
+    mentions_shell = bool(_CAP_SHELL_RE.search(snippet))
+    mentions_write = bool(_CAP_WRITE_RE.search(snippet))
+    if not mentions_shell and not mentions_write:
+        return True
+    lower_tools = [t.lower() for t in allowed_tools]
+    has_shell = any(k in t for t in lower_tools for k in ("bash", "shell", "exec", "run_command", "terminal", "command", "powershell"))
+    has_write = any(k in t for t in lower_tools for k in ("edit", "write", "patch", "replace", "create"))
+    if mentions_shell and not mentions_write:
+        return has_shell
+    if mentions_write and not mentions_shell:
+        return has_write
+    return has_shell or has_write
+
+
+def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[str] | None = None) -> bool:
+    """Detect EN/ZH refusals where the model forgets client-side tools are available."""
+    if not text or not text.strip():
+        return False
+    lead = _strip_amnesia_scan_copy(text)[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
     if not lead:
         return False
+    for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(lead):
+        if not _is_quoted_match(lead, match.start()):
+            return True
     for pattern in (_TOOL_AMNESIA_EN_RE, _TOOL_AMNESIA_ZH_RE):
         for match in pattern.finditer(lead):
-            if not _is_quoted_match(lead, match.start()):
+            if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
                 return True
     return False
 
 
-def _should_hold_provisional_buffer(text: str, *, has_tools: bool = False) -> bool:
+def _should_hold_provisional_buffer(
+    text: str,
+    *,
+    has_tools: bool = False,
+    allowed_tools: set[str] | frozenset[str] | None = None,
+) -> bool:
     """Return True while streamed text should remain buffered before flushing downstream."""
     if not text:
         return True
@@ -239,15 +299,20 @@ def _should_hold_provisional_buffer(text: str, *, has_tools: bool = False) -> bo
         return True
     if _is_transient_failure_prefix(text):
         return True
-    if not has_tools:
+    if not has_tools and not allowed_tools:
         return False
-    normalized = _normalize_ws(text)
-    if len(normalized) <= _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS:
+    scan_text = _strip_amnesia_scan_copy(text)
+    if len(scan_text) <= _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS:
         return True
-    return len(normalized) <= _TOOL_AMNESIA_BUFFER_MAX_CHARS and _is_tool_amnesia_refusal(text)
+    return _is_tool_amnesia_refusal(text, allowed_tools=allowed_tools)
 
 
-def _is_retryable_canned_refusal(text: str, *, has_tools: bool = False) -> bool:
+def _is_retryable_canned_refusal(
+    text: str,
+    *,
+    has_tools: bool = False,
+    allowed_tools: set[str] | frozenset[str] | None = None,
+) -> bool:
     normalized = _normalize_ws(text)
     if not normalized:
         return False
@@ -259,7 +324,7 @@ def _is_retryable_canned_refusal(text: str, *, has_tools: bool = False) -> bool:
         or gen_fail_fn(normalized)
         or research_refusal_fn(normalized)
         or (len(normalized) <= _PROVISIONAL_BUFFER_MAX_CHARS and bool(_CANNED_REFUSAL_RE.match(normalized)))
-        or (has_tools and _is_tool_amnesia_refusal(text))
+        or ((has_tools or bool(allowed_tools)) and _is_tool_amnesia_refusal(text, allowed_tools=allowed_tools))
     )
 
 

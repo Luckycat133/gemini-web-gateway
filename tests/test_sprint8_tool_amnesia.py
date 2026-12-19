@@ -1,0 +1,287 @@
+"""Sprint 8 P0 regression tests for dropped-tools (tool_amnesia) root-cause fixes."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+from starlette.testclient import TestClient
+from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+
+from gemini_web_gateway import http_api
+from gemini_web_gateway.protocol import _format_sticky_tool_reminder, _format_tools_instructions
+from gemini_web_gateway.stream_filter import (
+    _is_tool_amnesia_refusal,
+    _should_hold_provisional_buffer,
+)
+
+
+def _setup_stub_client(monkeypatch: Any, *, use_ps: bool = True) -> SimpleNamespace:
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1" if use_ps else "0")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "helium,neon,carbon,auto")
+    stub = SimpleNamespace(
+        _running=True,
+        build_label="boq_test",
+        start_chat=lambda **_kw: SimpleNamespace(metadata=[]),
+        generate_content_stream=None,
+    )
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub)
+    monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+    return stub
+
+
+def test_tool_prompts_explicitly_forbid_native_gemini_declarations() -> None:
+    tools = [{"name": "Bash", "description": "Run shell command", "parameters": {"type": "object"}}]
+    full_inst = _format_tools_instructions(tools, None)
+    sticky_rem = _format_sticky_tool_reminder({"Bash", "Read"})
+
+    for text in (full_inst, sticky_rem):
+        assert "default_api:*" in text
+        assert "google:*" in text
+        assert "notebooklm:*" in text
+        assert "retriever:*" in text
+        assert "INVALID_ARGUMENT" in text
+        assert "agent_error" in text
+        assert "<tool_call>" in text
+
+
+def test_all_six_production_tool_amnesia_transcripts_detected_including_long_rambling() -> None:
+    """All 6 real 2026-12-19 gemini-4-neon failures (1282..3057 chars) must be detected & held."""
+    full_tools = {"Bash", "Read", "Edit", "Write", "Glob", "Grep"}
+    samples = {
+        "f8741238": (
+            "claude-mem has paused automatic observation capture for this session.\n\n"
+            "I cannot read `/tmp/b_1to1.jpg` or run `cua-driver` directly in this turn because "
+            "`Read` and `Bash` are not exposed as callable native tools in this runtime (only "
+            "`default_api:ToolSearch` is available, and `default_api:Read` / `default_api:Bash` / "
+            "`ToolSearch` for Read,Bash returned `INVALID_ARGUMENT`).\n\n"
+            + ("Suggested manual inspection steps for the image and scene export. " * 30)
+        ),
+        "14dfea89": (
+            "I cannot complete the Blender GUI polish pass in this turn because no shell/execution "
+            "tool (`Bash`) is available in the current tool declarations—only `google:search`, "
+            "`notebooklm:*`, and `retriever:*` are callable here.\n\n"
+            + ("Manual checklist for lighting, shading, and FBX export verification. " * 18)
+        ),
+        "8c06e125": (
+            "claude-mem has paused automatic observation capture because the background worker is busy; "
+            "you may resume memory capture later.\n\n"
+            "I started merging origin/main into the feature branch and checked the summary of recent "
+            "commits that touched the gateway router and stream filter modules earlier in the session. "
+            "However, the client tool dispatcher in this turn rejected `Read`/`Bash` calls as invalid "
+            "declarations, so I cannot inspect the conflict markers or run pytest directly.\n\n"
+            + ("Detailed manual conflict resolution instructions for each module. " * 45)
+        ),
+        "e1fd8ce4": (
+            "Claude-mem has paused automatic observation capture for this session.\n\n"
+            "I cannot complete the implementation of the gateway patch because the client-side "
+            "filesystem/shell tools (`Bash`, `Read`, `Edit`, `Write`) are not available as callable "
+            "declarations in this environment (the initial read/status calls returned `agent_error` "
+            "when re-invoked).\n\n"
+            + ("Proposed diff walkthrough to apply manually on your local checkout. " * 42)
+        ),
+        "fcebf7f0": (
+            "claude-mem has paused automatic observation capture for this session.\n\n"
+            "### QA 总体结论\n\n"
+            "当前环境未提供 `Bash` / `Read` 工具声明，无法在 `/tmp/qa_v2_t2/` 抽取并逐帧视检渲染产物，"
+            "因此本轮无法给出实测放行结论。\n\n"
+            + ("请在本地手动运行抽帧脚本并核对每一帧的材质与边缘细节。" * 75)
+        ),
+        "82000644": (
+            "I am unable to complete the Blender 5.2.2 GUI edits, renders, and FBX export from this "
+            "turn because the runtime's tool-calling interface no longer exposes `Bash` or `Read` "
+            "(calling `Bash` returned `INVALID_ARGUMENT: function does not exist`), and no direct "
+            "GUI/shell tool is available here.\n\n"
+            + ("Next manual steps for Blender GUI inspection and FBX export. " * 25)
+        ),
+    }
+
+    assert len(samples["f8741238"]) > 2000
+    assert len(samples["8c06e125"]) > 3000
+    assert len(samples["e1fd8ce4"]) > 2800
+    assert len(samples["fcebf7f0"]) > 2000
+
+    for label, text in samples.items():
+        assert _is_tool_amnesia_refusal(text, allowed_tools=full_tools) is True, label
+        assert _should_hold_provisional_buffer(text, has_tools=True, allowed_tools=full_tools) is True, label
+        assert _should_hold_provisional_buffer(text, has_tools=False) is False, label
+
+
+def test_read_only_subagent_and_fenced_code_negatives_never_false_positive(monkeypatch: Any) -> None:
+    """Read-only subagents accurately reporting no shell/edit tools and fenced docs must NOT trigger amnesia."""
+    read_only_tools = {"Read", "Glob", "Grep"}
+
+    ro_samples = [
+        "I inspected `stream_filter.py` with Read. No shell or git tool is available in this environment, so I could not run pytest.",
+        "No bash or terminal tool is available in this workspace; here is my static audit from Grep and Read.",
+        "I cannot edit local files directly in this read-only subagent; apply this suggested patch instead.",
+        "当前环境未提供 Bash 工具声明，因此仅完成了静态代码审查。",
+    ]
+    for sample in ro_samples:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools=read_only_tools) is False, sample
+
+    # Same shell refusal MUST still trigger when Bash IS in allowed_tools.
+    assert _is_tool_amnesia_refusal(ro_samples[0], allowed_tools={"Bash", "Read"}) is True
+    assert _is_tool_amnesia_refusal(ro_samples[3], allowed_tools={"Bash", "Read"}) is True
+
+    # Fenced code blocks & double quotes mentioning default_api: or INVALID_ARGUMENT must NOT trigger.
+    doc_samples = [
+        "Here is an example of the upstream bug we fixed:\n```text\ndefault_api:Bash returned INVALID_ARGUMENT\n```\nAll tests pass.",
+        'Our prompt guard warns against "default_api:Read" and "agent_error" regressions in unit tests.',
+    ]
+    for sample in doc_samples:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools={"Bash", "Read"}) is False, sample
+
+    # End-to-end check: read-only subagent passes through on attempt 1 with HTTP 200.
+    _setup_stub_client(monkeypatch, use_ps=True)
+    attempts = 0
+    ro_reply = (
+        "No shell or git tool is available in this environment, so I completed a static code review "
+        "using Read and Grep. " + ("All module invariants and line bounds look clean. " * 20)
+    )
+
+    async def fake_ps(**_kwargs: Any):
+        nonlocal attempts
+        attempts += 1
+        yield ProcessSessionChunk(text=ro_reply, cid="c_ro_1", rid="r_1", rcid="rc_1", is_final=True)
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_ps)
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 512,
+                "stream": True,
+                "tools": [
+                    {"name": "Read", "input_schema": {"type": "object"}},
+                    {"name": "Glob", "input_schema": {"type": "object"}},
+                    {"name": "Grep", "input_schema": {"type": "object"}},
+                ],
+                "messages": [{"role": "user", "content": "Audit the repo"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert attempts == 1
+        assert "No shell or git tool is available" in resp.text
+
+
+def test_early_stream_abort_on_tool_amnesia_injects_corrective_anchor(monkeypatch: Any) -> None:
+    """Confirm upstream stream aborts early (before is_final / later chunks) and retries fresh with anchor."""
+    _setup_stub_client(monkeypatch, use_ps=True)
+    captured_prompts: list[str] = []
+    chunks_yielded_attempt_1 = 0
+    closed_attempt_1 = False
+
+    async def fake_ps(**kwargs: Any):
+        nonlocal chunks_yielded_attempt_1, closed_attempt_1
+        captured_prompts.append(kwargs["prompt"])
+        if len(captured_prompts) == 1:
+            try:
+                chunks_yielded_attempt_1 += 1
+                yield ProcessSessionChunk(
+                    text=(
+                        "claude-mem has paused.\n\n"
+                        "I cannot run commands because `Read` and `Bash` are not exposed as callable "
+                        "native tools in this runtime (only `default_api:ToolSearch` is available)."
+                    ),
+                    cid="c_early_1",
+                    rid="r_1",
+                    rcid="rc_1",
+                    is_final=False,
+                )
+                # These trailing rambling chunks MUST NEVER be consumed once early abort fires.
+                chunks_yielded_attempt_1 += 1
+                yield ProcessSessionChunk(
+                    text="...should never be reached " * 100,
+                    cid="c_early_1",
+                    rid="r_1",
+                    rcid="rc_1",
+                    is_final=True,
+                )
+            finally:
+                closed_attempt_1 = True
+            return
+
+        yield ProcessSessionChunk(
+            text='<tool_call>\n{"name": "Bash", "arguments": {"command": "git status"}}\n</tool_call>',
+            cid="c_early_2",
+            rid="r_2",
+            rcid="rc_2",
+            continuation_token="tok_recovered",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_ps)
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 512,
+                "stream": True,
+                "tools": [
+                    {"name": "Bash", "input_schema": {"type": "object"}},
+                    {"name": "Read", "input_schema": {"type": "object"}},
+                ],
+                "messages": [{"role": "user", "content": "Check git status"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert len(captured_prompts) == 2
+        assert chunks_yielded_attempt_1 == 1
+        assert closed_attempt_1 is True
+        assert "default_api:ToolSearch" not in resp.text
+        assert '"name": "Bash"' in resp.text or '"name":"Bash"' in resp.text
+        # Retry prompt must include the corrective protocol anchor.
+        assert "[Protocol Reminder: Do NOT invoke native/built-in function declarations" in captured_prompts[1]
+        assert "Available client tools: Bash, Read.]" in captured_prompts[1]
+
+
+def test_non_ps_stream_generate_retries_tool_amnesia_fresh(monkeypatch: Any) -> None:
+    """Confirm tool_amnesia retry also works on non-processSession (StreamGenerate) streams."""
+    stub = _setup_stub_client(monkeypatch, use_ps=False)
+    prompts: list[str] = []
+
+    async def fake_gen_stream(**kwargs: Any):
+        prompts.append(kwargs["prompt"])
+        if len(prompts) == 1:
+            yield SimpleNamespace(
+                text=(
+                    "I cannot complete this turn because no shell/execution tool (`Bash`) is available "
+                    "in the current tool declarations—only `google:search` is callable here."
+                ),
+                thoughts="",
+                images=[],
+                metadata=["c_sg_1", "r_1", "rc_1"],
+            )
+            return
+        yield SimpleNamespace(
+            text='<tool_call>\n{"name": "Bash", "arguments": {"command": "ls"}}\n</tool_call>',
+            thoughts="",
+            images=[],
+            metadata=["c_sg_2", "r_2", "rc_2"],
+        )
+
+    stub.generate_content_stream = fake_gen_stream
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "List workspace"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert len(prompts) == 2
+        assert "[Protocol Reminder: Do NOT invoke native/built-in function declarations" in prompts[1]
+        assert [b["name"] for b in resp.json()["content"] if b["type"] == "tool_use"] == ["Bash"]

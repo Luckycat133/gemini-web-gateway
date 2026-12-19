@@ -271,6 +271,19 @@ class CompletedFailureDecision:
     retry_delay: float
 
 
+def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
+    """Short corrective anchor appended to fresh retry prompts after tool amnesia."""
+    names = ", ".join(sorted(allowed_tools))
+    return (
+        "\n\n[Protocol Reminder: Do NOT invoke native/built-in function declarations "
+        "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for client tools—they "
+        "are not registered in Gemini's native runtime and will fail with `INVALID_ARGUMENT` / "
+        "`agent_error`. Emit client tools right now as plain-text "
+        "`<tool_call>{\"name\": \"<tool_name>\", \"arguments\": {...}}</tool_call>` XML blocks "
+        f"in your visible reply text. Available client tools: {names}.]"
+    )
+
+
 def evaluate_completed_attempt_failure(
     *,
     candidate_visible: str,
@@ -290,6 +303,7 @@ def evaluate_completed_attempt_failure(
     canned_refusal_retries: int,
     backoff_schedule: tuple[float, ...],
     retry_budget_fn: Callable[[float], float],
+    early_aborted_tool_amnesia: bool = False,
 ) -> CompletedFailureDecision | None:
     """Classify completed refusal/failure replies into a retry directive or raise terminal error."""
     truncated_tool_failure = (
@@ -304,7 +318,10 @@ def evaluate_completed_attempt_failure(
         and not tool_calls
         and not saved_images
         and not downstream_emitted
-        and _is_tool_amnesia_refusal(candidate_visible)
+        and (
+            early_aborted_tool_amnesia
+            or _is_tool_amnesia_refusal(candidate_visible, allowed_tools=allowed_tools)
+        )
     )
     is_canned_refusal = _is_retryable_canned_refusal(candidate_visible) or is_tool_amnesia
     if tool_calls or saved_images or not (is_canned_refusal or truncated_tool_failure):
@@ -318,6 +335,16 @@ def evaluate_completed_attempt_failure(
         and getattr(final_response, "is_final", False) is True
         and not downstream_emitted
         and not getattr(final_response, "images", None)
+    )
+    can_retry_tool_amnesia = (
+        is_tool_amnesia
+        and not downstream_emitted
+        and not getattr(final_response, "images", None)
+        and (
+            early_aborted_tool_amnesia
+            or not use_ps
+            or getattr(final_response, "is_final", False) is True
+        )
     )
     if can_retry_ps and is_transient_or_truncated:
         attempts = completed_failure_retries + 1
@@ -359,7 +386,7 @@ def evaluate_completed_attempt_failure(
             retry_reason=retry_reason,
             retry_delay=retry_delay,
         )
-    if can_retry_ps and is_canned_refusal and canned_refusal_retries < 2:
+    if (can_retry_ps or can_retry_tool_amnesia) and is_canned_refusal and canned_refusal_retries < 2:
         next_attempt = canned_refusal_retries + 1
         refusal_kind = "tool_amnesia" if is_tool_amnesia else "canned_refusal"
         retry_delay = (
