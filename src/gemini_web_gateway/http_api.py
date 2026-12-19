@@ -382,6 +382,19 @@ async def _execute_gemini_stream(
         completed_failure_error: str | None = None
         completed_failure_retries = 0
         canned_refusal_retries = 0
+        tool_amnesia_retry_count = 0
+        canned_refusal_retry_count = 0
+        last_retry_reason: str | None = None
+
+        def _total_retry_count() -> int:
+            return (
+                canned_refusal_retries
+                + completed_failure_retries
+                + code_1095_retries
+                + (1 if continuation_retried else 0)
+                + (1 if stability_retried else 0)
+                + (1 if auth_refreshed else 0)
+            )
         inline_budget = _inline_prompt_max_bytes()
         ps_budget = _ps_max_prompt_bytes()
         if ps_budget > 0 and process_session_enabled() and model in process_session_models():
@@ -780,6 +793,11 @@ async def _execute_gemini_stream(
                                             retry_requested = retry_fresh = True
                                             retry_delay = _COMPLETED_FAILURE_BACKOFF_SECONDS[completed_failure_retries]
                                             completed_failure_retries += 1
+                                            last_retry_reason = (
+                                                "truncated_tool_call"
+                                                if truncated_tool_failure
+                                                else "transient_failure"
+                                            )
                                             fail_reason = (
                                                 "truncated_tool_call"
                                                 if truncated_tool_failure
@@ -798,6 +816,12 @@ async def _execute_gemini_stream(
                                             and canned_refusal_retries < 2
                                         ):
                                             canned_refusal_retries += 1
+                                            refusal_kind = "tool_amnesia" if is_tool_amnesia else "canned_refusal"
+                                            if is_tool_amnesia:
+                                                tool_amnesia_retry_count += 1
+                                            else:
+                                                canned_refusal_retry_count += 1
+                                            last_retry_reason = refusal_kind
                                             retry_delay = (
                                                 0.0
                                                 if os.environ.get("PYTEST_CURRENT_TEST")
@@ -806,7 +830,6 @@ async def _execute_gemini_stream(
                                             await _discard_attempt_chat(active_chat, final_response)
                                             retry_requested = retry_fresh = True
                                             reason = candidate_visible[:80].replace("\n", " ")
-                                            refusal_kind = "tool_amnesia" if is_tool_amnesia else "canned_refusal"
                                             logger.warning(
                                                 "Retrying %s fresh attempt=%d/2 backoff=%.1fs endpoint=%s model=%s reason=%r",
                                                 refusal_kind, canned_refusal_retries, retry_delay, endpoint, model, reason,
@@ -837,6 +860,7 @@ async def _execute_gemini_stream(
                                     if isinstance(error, ProcessSessionContinuationRejectedError):
                                         if not downstream_emitted and not continuation_retried:
                                             continuation_retried = True
+                                            last_retry_reason = "continuation_rejected"
                                             logger.warning(
                                                 "processSession continuation rejected; evicting sticky chat and retrying fresh endpoint=%s model=%s expected_cid=%s actual_cid=%s",
                                                 endpoint, model, error.expected_cid, error.actual_cid,
@@ -873,6 +897,7 @@ async def _execute_gemini_stream(
                                     ):
                                         client = await initialize_client()
                                         auth_refreshed = True
+                                        last_retry_reason = "auth_refresh"
                                         retry_requested = True
                                     elif (
                                         not downstream_emitted
@@ -899,11 +924,13 @@ async def _execute_gemini_stream(
                                                 else _CODE_1095_BACKOFF_SECONDS[code_1095_retries]
                                             )
                                             code_1095_retries += 1
+                                            last_retry_reason = "code_1095"
                                             preserve_sticky = existing_meta is not None and code_1095_retries == 1
                                             if not os.environ.get("PYTEST_CURRENT_TEST"):
                                                 limiter.note_stream_generate_pace()
                                         else:
                                             stability_retried = True
+                                            last_retry_reason = "upstream_stability"
                                         logger.warning(
                                             "Retrying Gemini Web request before emission reason=%s slot=%d attempt_1095=%d backoff=%.1fs endpoint=%s model=%s detail=%s",
                                             type(error).__name__,
@@ -1034,7 +1061,11 @@ async def _execute_gemini_stream(
                         wait_ms=max(0, wait_ms),
                         elapsed_ms=max(0, elapsed_ms),
                         status="ok",
-                    )
+                        retry_count=_total_retry_count(),
+                        retry_reason=last_retry_reason,
+                    ),
+                    tool_amnesia_retries=tool_amnesia_retry_count,
+                    canned_refusal_retries=canned_refusal_retry_count,
                 )
             logger.info(
                 "gateway_request endpoint=%s model=%s thinking=%s transport=%s temporary=%d sticky=%s tools=%d tool_calls=%d wait_ms=%d elapsed_ms=%d",
@@ -1097,7 +1128,11 @@ async def _execute_gemini_stream(
                         status="error",
                         error_type="client_cancelled",
                         error_code="499",
-                    )
+                        retry_count=_total_retry_count(),
+                        retry_reason=last_retry_reason,
+                    ),
+                    tool_amnesia_retries=tool_amnesia_retry_count,
+                    canned_refusal_retries=canned_refusal_retry_count,
                 )
             logger.warning(
                 "gateway_request_cancelled endpoint=%s model=%s stage=%s wait_ms=%d elapsed_ms=%d",
@@ -1136,7 +1171,11 @@ async def _execute_gemini_stream(
                         status="error",
                         error_type=err_type or type(err).__name__,
                         error_code=str(status_code),
-                    )
+                        retry_count=_total_retry_count(),
+                        retry_reason=last_retry_reason,
+                    ),
+                    tool_amnesia_retries=tool_amnesia_retry_count,
+                    canned_refusal_retries=canned_refusal_retry_count,
                 )
                 logger.warning(
                     "gateway_request_error status=%s err=%s endpoint=%s model=%s wait_ms=%d elapsed_ms=%d detail=%s",

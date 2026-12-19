@@ -48,6 +48,29 @@ from .telemetry import GatewayTelemetry
 _DEFAULT_PS_MAX_PROMPT_BYTES = 700000
 _DEFAULT_CORS_ORIGIN_REGEX = r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$"
 _DEFAULT_CORS_DISPLAY = ["http://127.0.0.1:*", "http://localhost:*"]
+_HEALTH_DEGRADED_REASONS = frozenset({
+    "queue_wait_high",
+    "request_slow",
+    "auth_expired",
+    "auth_missing",
+})
+
+
+def _auth_degraded_reason(auth_status: str | None, auth_reason: str | None) -> str | None:
+    """Map non-ready auth_status into the closed /health degraded_reasons enum."""
+    status_norm = str(auth_status or "").strip().lower()
+    if status_norm in {"ok", "ready"}:
+        return None
+    reason_norm = str(auth_reason or "").strip().lower()
+    if (
+        status_norm in {"expired", "invalid", "unauthenticated", "rejected", "error"}
+        or any(
+            tok in reason_norm
+            for tok in ("expired", "invalid", "rejected", "401", "unauthorized", "rate_limit", "rotated")
+        )
+    ):
+        return "auth_expired"
+    return "auth_missing"
 
 
 def _http_api_attr(name: str, default: Any) -> Any:
@@ -192,10 +215,14 @@ def build_gateway_routes(
         watcher_running = watcher is not None and not watcher.done()
         web_approval_snap = {**web_task_approval_status_snapshot(), "watcher_running": watcher_running}
         signals = limiter.health_signals()
+        degraded_reasons = list(signals["degraded_reasons"])
+        auth_degraded = _auth_degraded_reason(auth_snap.get("auth_status"), auth_snap.get("auth_reason"))
+        if auth_degraded and auth_degraded not in degraded_reasons:
+            degraded_reasons.append(auth_degraded)
         web_approvals_fn = _http_api_attr("web_task_approvals_enabled", web_task_approvals_enabled)
         return JSONResponse({
-            "status": "degraded" if signals["degraded_reasons"] else "ok",
-            "degraded_reasons": signals["degraded_reasons"],
+            "status": "degraded" if degraded_reasons else "ok",
+            "degraded_reasons": degraded_reasons,
             "oldest_running_ms": signals["oldest_running_ms"],
             "oldest_queued_ms": signals["oldest_queued_ms"],
             "service": "gemini-web-api",
@@ -237,6 +264,7 @@ def build_gateway_routes(
             "max_concurrency": limiter.max_concurrent,
             "max_queue": limiter.max_queued,
             "queue_timeout_seconds": limiter.queue_timeout,
+            "model_concurrency_limits": limiter.model_concurrency_limits(),
             "temporary_chat": summary["temporary_chat"],
             "prompt_cache_ttl_seconds": int(store.idle_ttl_seconds),
             "process_session_models": summary["process_session_models"],

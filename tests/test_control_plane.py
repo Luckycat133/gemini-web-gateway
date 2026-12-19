@@ -396,3 +396,228 @@ def test_patch_config_toggles_web_task_approvals_and_surfaces_telemetry(monkeypa
             assert stats["web_task_approvals"]["prefer_conversation_allow"] is True
     finally:
         wta.set_web_task_approvals_enabled(None)
+
+
+def test_control_plane_retry_telemetry_and_refusal_counters(monkeypatch, tmp_path):
+    from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+    from gemini_web_gateway.telemetry import GatewayTelemetry, RequestRecord
+
+    # Direct RequestRecord defaults preserve backwards compatibility
+    bare = RequestRecord(
+        id="req_bare",
+        timestamp=1.0,
+        endpoint="/v1/messages",
+        model="helium",
+        thinking_level="medium",
+        transport="process_session",
+        temporary=True,
+        sticky_hit=False,
+        tools_count=0,
+        tool_calls_count=0,
+        input_tokens_est=10,
+        output_tokens_est=5,
+        cached_tokens_est=0,
+        wait_ms=1,
+        elapsed_ms=20,
+        status="ok",
+    )
+    assert bare.retry_count == 0
+    assert bare.retry_reason is None
+    bare_dict = bare.to_dict()
+    assert bare_dict["retry_count"] == 0
+    assert bare_dict["retry_reason"] is None
+
+    # End-to-end self-healed tool_amnesia and canned_refusal retries surface in /stats and /requests
+    mode = "tool_amnesia"
+    attempts = 0
+    amnesia_text = (
+        "I apologize, but I do not have access to your local file system or any tools to read, edit, "
+        "or execute commands on your machine. Please paste the file contents or apply the patch manually."
+    )
+
+    async def fake_process_session(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        if mode == "tool_amnesia" and attempts == 1:
+            yield ProcessSessionChunk(text=amnesia_text, is_final=True)
+        elif mode == "tool_amnesia":
+            yield ProcessSessionChunk(
+                text='<tool_call>{"name": "Read", "arguments": {"file_path": "a.py"}}</tool_call>',
+                is_final=True,
+            )
+        elif mode == "canned_refusal" and attempts == 1:
+            yield ProcessSessionChunk(text="我是一个文本 AI，这超出了我的能力范围。", is_final=True)
+        else:
+            yield ProcessSessionChunk(text="CLEAN_OK", is_final=True)
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon,carbon")
+    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
+    monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_process_session)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    with TestClient(http_api.create_app()) as tc:
+        r1 = tc.post("/v1/messages", json={
+            "model": "gemini-4-neon",
+            "max_tokens": 128,
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "Read a.py"}],
+        })
+        assert r1.status_code == 200
+        assert attempts == 2
+
+        mode = "canned_refusal"
+        attempts = 0
+        r2 = tc.post("/v1/messages", json={
+            "model": "gemini-4-carbon",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Say hi"}],
+        })
+        assert r2.status_code == 200
+        assert attempts == 2
+
+        stats = tc.get("/v1/gateway/stats").json()
+        assert stats["totals"]["tool_amnesia_retries"] == 1
+        assert stats["totals"]["canned_refusal_retries"] == 1
+        assert stats["by_model"]["neon"]["tool_amnesia_retries"] == 1
+        assert stats["by_model"]["neon"]["canned_refusal_retries"] == 0
+        assert stats["by_model"]["carbon"]["canned_refusal_retries"] == 1
+        assert stats["by_model"]["carbon"]["tool_amnesia_retries"] == 0
+
+        reqs = tc.get("/v1/gateway/requests?limit=10").json()["requests"]
+        by_model = {row["model"]: row for row in reqs}
+        assert by_model["neon"]["status"] == "ok"
+        assert by_model["neon"]["retry_count"] == 1
+        assert by_model["neon"]["retry_reason"] == "tool_amnesia"
+        assert by_model["carbon"]["status"] == "ok"
+        assert by_model["carbon"]["retry_count"] == 1
+        assert by_model["carbon"]["retry_reason"] == "canned_refusal"
+
+    # Unit check: GatewayTelemetry infers retry counters when passed RequestRecord alone
+    tel = GatewayTelemetry()
+    tel.record(RequestRecord(
+        id="req_ta",
+        timestamp=2.0,
+        endpoint="/v1/messages",
+        model="neon",
+        thinking_level="medium",
+        transport="process_session",
+        temporary=True,
+        sticky_hit=True,
+        tools_count=2,
+        tool_calls_count=1,
+        input_tokens_est=100,
+        output_tokens_est=20,
+        cached_tokens_est=80,
+        wait_ms=0,
+        elapsed_ms=100,
+        status="ok",
+        retry_count=2,
+        retry_reason="tool_amnesia",
+    ))
+    snap = tel.stats_snapshot()
+    assert snap["totals"]["tool_amnesia_retries"] == 2
+    assert snap["by_model"]["neon"]["tool_amnesia_retries"] == 2
+
+
+def test_health_auth_degradation_and_closed_degraded_reasons_enum(monkeypatch):
+    from gemini_web_core import client_wrapper
+    from gemini_web_gateway.routes_gateway import _HEALTH_DEGRADED_REASONS
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    limiter = http_api._ConcurrencyLimiter(max_concurrent=4)
+    monkeypatch.setattr(http_api, "_ConcurrencyLimiter", lambda **_kwargs: limiter)
+
+    auth_state = {"auth_status": "ready", "auth_reason": None}
+    fake_cm = SimpleNamespace(
+        _client=SimpleNamespace(_running=True),
+        auth_status_snapshot=lambda: dict(auth_state),
+    )
+    monkeypatch.setattr(client_wrapper, "_client_manager", fake_cm)
+
+    with TestClient(http_api.create_app()) as tc:
+        h_ok = tc.get("/health").json()
+        assert h_ok["status"] == "ok"
+        assert h_ok["degraded_reasons"] == []
+
+        auth_state.update(auth_status="expired", auth_reason="BROWSER_COOKIE_EXPIRED")
+        h_exp = tc.get("/health").json()
+        assert h_exp["status"] == "degraded"
+        assert h_exp["degraded_reasons"] == ["auth_expired"]
+        assert set(h_exp["degraded_reasons"]).issubset(_HEALTH_DEGRADED_REASONS)
+
+        auth_state.update(auth_status="uninitialized", auth_reason=None)
+        h_miss = tc.get("/health").json()
+        assert h_miss["status"] == "degraded"
+        assert h_miss["degraded_reasons"] == ["auth_missing"]
+        assert set(h_miss["degraded_reasons"]).issubset(_HEALTH_DEGRADED_REASONS)
+
+        # Combine auth_expired + queue_wait_high
+        auth_state.update(auth_status="expired", auth_reason="HTTP_401")
+        ticket = limiter.reserve(endpoint="/v1/messages", model="neon", thinking_level="medium")
+        limiter._entries[ticket].enqueued_mono -= 150.0
+        try:
+            h_both = tc.get("/health").json()
+            assert h_both["status"] == "degraded"
+            assert set(h_both["degraded_reasons"]) == {"queue_wait_high", "auth_expired"}
+            assert set(h_both["degraded_reasons"]).issubset(_HEALTH_DEGRADED_REASONS)
+        finally:
+            limiter.cancel_reservation(ticket)
+
+
+def test_requests_canonical_model_alias_filtering_and_config_model_concurrency_limits(monkeypatch):
+    from gemini_web_gateway.telemetry import GatewayTelemetry, RequestRecord
+
+    tel = GatewayTelemetry()
+    for idx, model_name in enumerate(("helium", "hydrogen", "neon", "carbon", "argon")):
+        tel.record(RequestRecord(
+            id=f"req_{idx}",
+            timestamp=float(idx + 1),
+            endpoint="/v1/messages",
+            model=model_name,
+            thinking_level="medium",
+            transport="process_session",
+            temporary=True,
+            sticky_hit=False,
+            tools_count=0,
+            tool_calls_count=0,
+            input_tokens_est=10,
+            output_tokens_est=5,
+            cached_tokens_est=0,
+            wait_ms=0,
+            elapsed_ms=50,
+            status="ok",
+        ))
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.delenv("GEMINI_GATEWAY_API_KEY", raising=False)
+    monkeypatch.setattr(http_api, "GatewayTelemetry", lambda **_kwargs: tel)
+
+    with TestClient(http_api.create_app()) as tc:
+        for query in ("helium", "gemini-4-helium", "hydrogen", "gemini-4-hydrogen", "flash"):
+            res = tc.get(f"/v1/gateway/requests?model={query}").json()
+            assert res["count"] == 2, query
+            assert {r["model"] for r in res["requests"]} == {"helium", "hydrogen"}
+
+        for query in ("carbon", "gemini-4-carbon", "argon", "gemini-4-argon"):
+            res = tc.get(f"/v1/gateway/requests?model={query}").json()
+            assert res["count"] == 2, query
+            assert {r["model"] for r in res["requests"]} == {"carbon", "argon"}
+
+        neon_res = tc.get("/v1/gateway/requests?model=gemini-4-neon").json()
+        assert neon_res["count"] == 1
+        assert neon_res["requests"][0]["model"] == "neon"
+
+        cfg = tc.get("/v1/gateway/config").json()
+        assert cfg["model_concurrency_limits"] == {"neon": 3, "carbon": 2}
+
+        patched_2 = tc.patch("/v1/gateway/config", json={"max_concurrency": 2}).json()
+        assert patched_2["model_concurrency_limits"] == {"neon": 2, "carbon": 2}
+
+        patched_1 = tc.patch("/v1/gateway/config", json={"max_concurrency": 1}).json()
+        assert patched_1["model_concurrency_limits"] == {"neon": 1, "carbon": 1}

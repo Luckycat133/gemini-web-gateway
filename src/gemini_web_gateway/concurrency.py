@@ -257,9 +257,13 @@ class _ConcurrencyLimiter:
         self._next_slot_id = self.max_concurrent
         self._retired_slots = 0
         self._heavy_model_sem = asyncio.Semaphore(1)
+        self._ps_model_limits: dict[str, int] = {
+            "neon": _ps_model_concurrency("neon", _DEFAULT_NEON_CONCURRENCY),
+            "carbon": _ps_model_concurrency("carbon", _DEFAULT_CARBON_CONCURRENCY),
+        }
         self._ps_model_sems: dict[str, asyncio.Semaphore] = {
-            "neon": asyncio.Semaphore(_ps_model_concurrency("neon", _DEFAULT_NEON_CONCURRENCY)),
-            "carbon": asyncio.Semaphore(_ps_model_concurrency("carbon", _DEFAULT_CARBON_CONCURRENCY)),
+            model: asyncio.Semaphore(limit)
+            for model, limit in self._ps_model_limits.items()
         }
         self._reinit_lock = asyncio.Lock()
         self._sg_1095_cooldown_until = 0.0
@@ -404,6 +408,13 @@ class _ConcurrencyLimiter:
             return
         if self._entries.pop(ticket_id, None) is not None and self._queued > 0:
             self._queued -= 1
+
+    def model_concurrency_limits(self) -> dict[str, int]:
+        """Return effective per-model processSession concurrency limits (capped by global max_concurrent)."""
+        return {
+            model: min(self.max_concurrent, limit)
+            for model, limit in self._ps_model_limits.items()
+        }
 
     def health_signals(self) -> dict[str, Any]:
         now = _time_mod().monotonic()

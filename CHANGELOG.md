@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.27 (2026-12-19)
+
+- Control Plane v1.1 telemetry & observability: add optional `retry_count` and `retry_reason` fields on `RequestRecord` (`GET /v1/gateway/requests`) and `tool_amnesia_retries` / `canned_refusal_retries` counters on `GET /v1/gateway/stats` (`totals` and `by_model`), preserving full backwards compatibility.
+- Align `/health` `status="degraded"` with a closed `degraded_reasons` enum (`queue_wait_high`, `request_slow`, `auth_expired`, `auth_missing`) whenever `auth_status` is not `ok`/`ready`.
+- Canonicalize `_MODEL_BASE_ALIASES` (`hydrogen -> helium`, `argon -> carbon`, etc.) in `GET /v1/gateway/requests?model=...` filtering, and expose live effective `model_concurrency_limits` in `GET`/`PATCH /v1/gateway/config`.
+
 ## 0.1.26 (2026-12-19)
 
 - Harden `gemini-web-gateway` against >160-char EN/ZH tool-amnesia refusals (e.g., model claiming local file-system/shell tools are unavailable after large multi-file `Read` batches): add `_is_tool_amnesia_refusal` (up to `1600`-char ceiling, `420`-char opening lead window, fenced/unclosed code-block stripping, and inline-quote exclusion) and `_should_hold_provisional_buffer(..., has_tools=...)` (`320`-char scan window on tool-enabled turns, unchanged `160`-char flush on non-tool turns).

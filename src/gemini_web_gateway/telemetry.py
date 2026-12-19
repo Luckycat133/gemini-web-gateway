@@ -12,6 +12,20 @@ from dataclasses import dataclass
 import time
 from typing import Any
 
+from .protocol import _MODEL_BASE_ALIASES
+
+
+def _canonical_model_key(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned in _MODEL_BASE_ALIASES:
+        return _MODEL_BASE_ALIASES[cleaned]
+    if cleaned.startswith("gemini-4-"):
+        tail = cleaned[len("gemini-4-") :]
+        return _MODEL_BASE_ALIASES.get(tail, tail)
+    return cleaned
+
 
 @dataclass
 class QueueEntry:
@@ -69,6 +83,8 @@ class RequestRecord:
     status: str
     error_type: str | None = None
     error_code: str | None = None
+    retry_count: int = 0
+    retry_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +106,8 @@ class RequestRecord:
             "status": self.status,
             "error_type": self.error_type,
             "error_code": self.error_code,
+            "retry_count": self.retry_count,
+            "retry_reason": self.retry_reason,
         }
 
 
@@ -105,6 +123,8 @@ def _empty_counters() -> dict[str, int]:
         "output_tokens_est": 0,
         "cached_tokens_est": 0,
         "total_elapsed_ms": 0,
+        "tool_amnesia_retries": 0,
+        "canned_refusal_retries": 0,
     }
 
 
@@ -126,8 +146,24 @@ class GatewayTelemetry:
         self._totals = _empty_counters()
         self._by_model: dict[str, dict[str, int]] = {}
 
-    def record(self, entry: RequestRecord) -> None:
+    def record(
+        self,
+        entry: RequestRecord,
+        *,
+        tool_amnesia_retries: int | None = None,
+        canned_refusal_retries: int | None = None,
+    ) -> None:
         self._recent.append(entry)
+        ta_retries = (
+            max(0, tool_amnesia_retries)
+            if tool_amnesia_retries is not None
+            else (max(0, entry.retry_count) if entry.retry_reason == "tool_amnesia" else 0)
+        )
+        cr_retries = (
+            max(0, canned_refusal_retries)
+            if canned_refusal_retries is not None
+            else (max(0, entry.retry_count) if entry.retry_reason == "canned_refusal" else 0)
+        )
         buckets = [self._totals, self._by_model.setdefault(entry.model, _empty_counters())]
         for bucket in buckets:
             bucket["requests_total"] += 1
@@ -144,6 +180,8 @@ class GatewayTelemetry:
             bucket["output_tokens_est"] += max(0, entry.output_tokens_est)
             bucket["cached_tokens_est"] += max(0, entry.cached_tokens_est)
             bucket["total_elapsed_ms"] += max(0, entry.elapsed_ms)
+            bucket["tool_amnesia_retries"] += ta_retries
+            bucket["canned_refusal_retries"] += cr_retries
 
     def stats_snapshot(self) -> dict[str, Any]:
         return {
@@ -164,11 +202,11 @@ class GatewayTelemetry:
         status: str | None = None,
     ) -> list[dict[str, Any]]:
         capped = max(1, min(limit, self._recent.maxlen or 200))
-        norm_model = model.strip().lower() if isinstance(model, str) and model.strip() else None
+        norm_model = _canonical_model_key(model) if isinstance(model, str) and model.strip() else None
         norm_status = status.strip().lower() if isinstance(status, str) and status.strip() else None
         out: list[dict[str, Any]] = []
         for entry in reversed(self._recent):
-            if norm_model and entry.model.lower() != norm_model and f"gemini-4-{entry.model.lower()}" != norm_model:
+            if norm_model and _canonical_model_key(entry.model) != norm_model:
                 continue
             if norm_status and entry.status.lower() != norm_status:
                 continue
