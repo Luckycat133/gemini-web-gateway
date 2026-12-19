@@ -385,3 +385,168 @@ def test_stream_tag_filter_repairs_hex_escape_while_preserving_double_escaped_li
     assert events[0][1]["input"]["command"] == r"echo 'hi' && printf \x27"
 
 
+def test_tool_amnesia_runtime_interface_refusal_82000644_retried_when_tools_enabled(monkeypatch: Any) -> None:
+    """Reproduce 82000644-e5d L77 (1691 chars): detected & retried fresh with tools, untouched without tools."""
+    from gemini_web_gateway.stream_filter import (
+        _is_tool_amnesia_refusal,
+        _should_hold_provisional_buffer,
+    )
+
+    lead = (
+        "I am unable to complete the Blender 5.2.2 GUI edits, renders, and FBX export from this turn "
+        "because the runtime's tool-calling interface no longer exposes Bash or Read (calling Bash "
+        "returned INVALID_ARGUMENT: function does not exist), and no direct GUI/shell tool is available here."
+    )
+    refusal_1691 = lead + "\n\n" + ("Next manual steps for Blender GUI inspection and FBX export. " * 23) + "Done."
+    assert 1650 <= len(refusal_1691) <= 1750
+
+    assert _is_tool_amnesia_refusal(refusal_1691) is True
+    assert _should_hold_provisional_buffer(refusal_1691, has_tools=True) is True
+    assert _should_hold_provisional_buffer(refusal_1691, has_tools=False) is False
+
+    # Ordinary coding prose mentioning a missing function must NOT trigger false positive.
+    prose = "The helper function does not exist in utils.py yet, so let me create it and add tests."
+    assert _is_tool_amnesia_refusal(prose) is False
+
+    _setup_fake_ps_client(monkeypatch)
+    attempts = 0
+
+    async def fake_stream_ps(**_kwargs: Any):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            yield ProcessSessionChunk(
+                text=refusal_1691,
+                cid="c_8200064400000001",
+                rid="r_1",
+                rcid="rc_1",
+                continuation_token="tok_amnesia",
+                is_final=True,
+            )
+            return
+        yield ProcessSessionChunk(
+            text='<tool_call>\n{"name": "Bash", "arguments": {"command": "ls"}}\n</tool_call>',
+            cid="c_8200064400000002",
+            rid="r_2",
+            rcid="rc_2",
+            continuation_token="tok_ok",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+
+    with TestClient(http_api.create_app()) as tc:
+        # With tools -> retried fresh and succeeds with tool_use
+        r_tools = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 512,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Run Blender export"}],
+            },
+        )
+        assert r_tools.status_code == 200
+        assert attempts == 2
+        assert [b["name"] for b in r_tools.json()["content"] if b["type"] == "tool_use"] == ["Bash"]
+
+        # Without tools -> NOT falsely treated as tool amnesia (passes through on attempt 1)
+        attempts = 0
+        r_no_tools = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 512,
+                "messages": [{"role": "user", "content": "Run Blender export"}],
+            },
+        )
+        assert r_no_tools.status_code == 200
+        assert attempts == 1
+        assert "tool-calling interface no longer exposes Bash or Read" in r_no_tools.json()["content"][0]["text"]
+
+
+def test_post_tool_use_upstream_exception_finishes_cleanly_and_evicts_sticky_chat(monkeypatch: Any, caplog: Any) -> None:
+    """Reproduce 1f6863b2-d0f: upstream error AFTER valid tool_use emits clean stop_reason=tool_use, no event: error."""
+    _setup_fake_ps_client(monkeypatch)
+    tool_markup = '<tool_call>\n{"name": "Bash", "arguments": {"command": "pwd"}}\n</tool_call>'
+    calls = 0
+
+    async def fake_stream_ps(**_kwargs: Any):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield ProcessSessionChunk(text=tool_markup, cid="c_1f6863b200000001", rid="r_1", rcid="rc_1")
+            raise RuntimeError("processSession upstream error: stream dropped mid-response")
+        yield ProcessSessionChunk(
+            text="Recovered fresh turn.",
+            cid="c_1f6863b200000002",
+            rid="r_2",
+            rcid="rc_2",
+            continuation_token="tok_fresh",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+
+    with caplog.at_level(logging.WARNING), TestClient(http_api.create_app()) as tc:
+        # 1. Anthropic SSE: clean message_delta(stop_reason=tool_use) + message_stop, ZERO event: error
+        sse_resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "stream": True,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Check pwd"}],
+            },
+        )
+        assert sse_resp.status_code == 200
+        assert calls == 1
+        assert "event: error" not in sse_resp.text
+        assert '"stop_reason": "tool_use"' in sse_resp.text
+        assert "event: message_stop" in sse_resp.text
+        assert any("Suppressing post-tool_use upstream error" in rec.message for rec in caplog.records)
+
+        # 2. Sticky chat was evicted (next turn must be a sticky miss)
+        follow = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": [
+                    {"role": "user", "content": "Check pwd"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pwd"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "/tmp"}]},
+                ],
+            },
+        )
+        assert follow.status_code == 200
+        assert calls == 2
+        assert follow.headers["X-Gemini-Sticky-Session"] == "miss"
+
+
+def test_pre_tool_use_upstream_exception_still_returns_error(monkeypatch: Any) -> None:
+    """Upstream error BEFORE any tool_use emitted must still surface an error as expected."""
+    _setup_fake_ps_client(monkeypatch)
+
+    async def fake_stream_ps(**_kwargs: Any):
+        raise RuntimeError("processSession upstream error before any tool_use")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_stream_ps)
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Check pwd"}],
+            },
+        )
+        assert resp.status_code == 502
+
+
+

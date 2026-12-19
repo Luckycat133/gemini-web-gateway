@@ -21,7 +21,7 @@ from gemini_web_core.services.streams import StreamTextAccumulator
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 20.0
 _PROVISIONAL_BUFFER_MAX_CHARS = 160
 _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS = 320
-_TOOL_AMNESIA_BUFFER_MAX_CHARS = 1600
+_TOOL_AMNESIA_BUFFER_MAX_CHARS = 1800
 _TOOL_AMNESIA_LEAD_WINDOW_CHARS = 420
 
 _FENCED_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -61,6 +61,10 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"[^.!?\n]{0,120}\b(?:file[- ]?system|files?|tools?|shell|bash|terminal|commands?|workspace|repo(?:sitory)?|disk|machine)\b"
     r"|\b(?:shell|command|code)\s+execution\s+(?:is|remains)\s+(?:client[- ]?side|external|handled\s+(?:by|on)\s+(?:the\s+)?client)\b"
     r"|\bonce\s+you\s+(?:run|execute|apply)\s+(?:the\s+)?client[- ]?side\s+(?:edits?|changes?|commands?)\b"
+    r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
+    r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
+    r"|\b(?:tool|calling\s+[A-Za-z0-9_.-]+)\s+returned\s+(?:an?\s+error\s*:?\s*)?(?:INVALID_ARGUMENT\s*:\s*)?function\s+does\s+not\s+exist\b"
+    r"|\bno\s+direct\s+(?:(?:gui|shell|bash|terminal|file[- ]?system|filesystem|file|command)(?:\s*[/,]\s*|\s+(?:or|and)\s+)?){1,4}\s*tools?\s+(?:is|are)\s+available\b"
     r"|\b(?:there\s+are\s+|I\s+(?:currently\s+)?have\s+)?no\s+(?:available\s+|active\s+)?"
     r"(?:(?:[A-Za-z0-9_/-]+(?:,\s*|\s+(?:or|and)\s+)){0,3})?"
     r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|terminal|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?"

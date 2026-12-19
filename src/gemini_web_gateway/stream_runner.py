@@ -668,6 +668,32 @@ async def _execute_gemini_stream(
                                         await _retain_uncertain(error)
                                     raise
                                 except Exception as error:
+                                    if tool_calls:
+                                        logger.warning(
+                                            "Suppressing post-tool_use upstream error; evicting sticky chat endpoint=%s model=%s tool_calls=%d err=%s detail=%s",
+                                            endpoint,
+                                            model,
+                                            len(tool_calls),
+                                            type(error).__name__,
+                                            str(error)[:160],
+                                        )
+                                        if isinstance(error, ProcessSessionUncertainError):
+                                            await _retain_uncertain(error)
+                                        elif isinstance(error, ProcessSessionAttachmentScopeChanged):
+                                            attachment_scope_changed = True
+                                        else:
+                                            if not getattr(client, "_running", True):
+                                                with suppress(Exception):
+                                                    client = await limiter.acquire_slot_client(slot_id, reset=False)
+                                            await _discard_attempt_chat(active_chat, final_response)
+                                        if prev_cid:
+                                            evict_target = prev_cid
+                                            prev_cid = None
+                                            existing_meta = None
+                                            await store.evict_chat(evict_target)
+                                        observed_meta = []
+                                        retry_requested = False
+                                        break
                                     if isinstance(error, ProcessSessionUncertainError):
                                         await _retain_uncertain(error)
                                         raise
