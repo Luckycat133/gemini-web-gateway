@@ -45,6 +45,11 @@ from .protocol import (
 from .sticky_store import StickyChatStore
 from .telemetry import GatewayTelemetry
 
+async def _read_json_body_with_limit(request: Request, *, max_bytes: int = 256 * 1024) -> tuple[Any, int | None, str | None, str | None]:
+    from .routes_inference import _read_json_body_with_limit as _impl
+
+    return await _impl(request, max_bytes=max_bytes)
+
 _DEFAULT_PS_MAX_PROMPT_BYTES = 700000
 _DEFAULT_CORS_ORIGIN_REGEX = r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$"
 _DEFAULT_CORS_DISPLAY = ["http://127.0.0.1:*", "http://localhost:*"]
@@ -298,10 +303,16 @@ def build_gateway_routes(
     config_lock = asyncio.Lock()
 
     async def gateway_patch_config(request: Request) -> JSONResponse:
-        try:
-            body = await request.json()
-        except Exception:
-            return _invalid_config_request("Expected JSON object")
+        body, status_code, error_type, message = await _read_json_body_with_limit(
+            request,
+            max_bytes=256 * 1024,
+        )
+        if status_code is not None:
+            return _json_error_response(
+                message or "Invalid JSON payload",
+                status_code=status_code,
+                error_type=error_type or "invalid_request_error",
+            )
         if not isinstance(body, Mapping):
             return _invalid_config_request("Expected JSON object")
         max_conc: int | None = None

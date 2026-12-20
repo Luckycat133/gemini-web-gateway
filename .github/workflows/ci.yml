@@ -41,8 +41,7 @@ jobs:
           python -m pip install -e ".[dev]"
       - name: Ruff check
         run: python -m ruff check src tests
-      - name: Type check (non-blocking)
-        continue-on-error: true
+      - name: Type check
         run: |
           test -f src/gemini_web_gateway/py.typed
           python -m mypy --ignore-missing-imports src

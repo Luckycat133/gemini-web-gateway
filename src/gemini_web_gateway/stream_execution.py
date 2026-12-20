@@ -539,7 +539,7 @@ async def run_locked_stream_execution(
                                     break
                 finally:
                     if ctx_temp_dir is not None:
-                        shutil.rmtree(ctx_temp_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, ctx_temp_dir, True)
 
             if not retry_requested:
                 break

@@ -225,6 +225,7 @@ class StickyChatStore:
         self._uncertain_requests: OrderedDict[tuple[Any, ...], tuple[str, float]] = OrderedDict()
         self._request_locks: dict[tuple[Any, ...], tuple[asyncio.Lock, int]] = {}
         self._cid_pins: dict[tuple[str | None, str], tuple[SessionState, int]] = {}
+        self._cid_pin_counts: dict[str, int] = {}
         self._uncertain_cids: OrderedDict[tuple[str | None, str], float] = OrderedDict()
         self._pending_cid_cleanup: set[tuple[str | None, str]] = set()
         self._cid_counts: dict[str, int] = {}

@@ -281,7 +281,7 @@ def build_openai_routes(
         message: dict[str, Any] = {"role": "assistant", "content": final_text if (final_text or not done_tools) else None}
         if done_tools:
             serialized_tools: list[tuple[dict[str, Any], str]] = [
-                (call, json.dumps(call["input"], ensure_ascii=False)) for call in done_tools
+                (call, json.dumps(call.get("input", {}), ensure_ascii=False)) for call in done_tools
             ]
             message["tool_calls"] = [
                 {
