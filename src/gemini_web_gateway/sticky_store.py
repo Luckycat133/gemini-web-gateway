@@ -256,13 +256,13 @@ class StickyChatStore:
         pin = self._cid_pins.get(key)
         if pin is not None and pin[1] == 0:
             self._cid_pins.pop(key, None)
-        cid = key[1]
-        for entry_key in self._cid_keys.pop(cid, []):
-            self._entries.pop(entry_key, None)
-        self._cid_counts.pop(cid, None)
-        self._spilled_cids.discard(cid)
-        if not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
-            self._cid_locks.pop(cid, None)
+        owner, cid = key
+        if not self._cid_protected(cid):
+            for entry_key in self._cid_keys.pop(cid, []):
+                self._entries.pop(entry_key, None)
+            self._cid_counts.pop(cid, None)
+            self._spilled_cids.discard(cid)
+        self._cleanup_cid_lock_locked(cid)
 
     def _prune_uncertain_locked(self) -> None:
         now = _time_mod().monotonic()
@@ -293,6 +293,10 @@ class StickyChatStore:
 
     def _cid_protected(self, cid: str) -> bool:
         return any(key[1] == cid for key in self._cid_pins)
+
+    def _cleanup_cid_lock_locked(self, cid: str) -> None:
+        if cid not in self._cid_counts and not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
+            self._cid_locks.pop(cid, None)
 
     def require_verified_previous_turn(self, owner: str | None, cid: str | None) -> None:
         if cid:
@@ -354,8 +358,7 @@ class StickyChatStore:
         self._cid_pins.pop(key)
         if self._cid_protected(cid):
             return False
-        if cid not in self._cid_counts and self._cid_lock_users.get(cid, 0) == 0:
-            self._cid_locks.pop(cid, None)
+        self._cleanup_cid_lock_locked(cid)
         cleanup = key in self._pending_cid_cleanup
         self._pending_cid_cleanup.discard(key)
         if cleanup:
@@ -364,8 +367,7 @@ class StickyChatStore:
             for entry_key in self._cid_keys.pop(cid, []):
                 self._entries.pop(entry_key, None)
             self._cid_counts.pop(cid, None)
-            if self._cid_lock_users.get(cid, 0) == 0:
-                self._cid_locks.pop(cid, None)
+            self._cleanup_cid_lock_locked(cid)
             self._spilled_cids.discard(cid)
         schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
         with suppress(Exception):
@@ -492,13 +494,12 @@ class StickyChatStore:
             if acquired:
                 lock.release()
             async with self._guard:
-                remaining = self._cid_lock_users.get(chat_id, 0) - 1
-                if remaining <= 0:
-                    self._cid_lock_users.pop(chat_id, None)
-                    if chat_id not in self._cid_counts and not self._cid_protected(chat_id):
-                        self._cid_locks.pop(chat_id, None)
-                else:
-                    self._cid_lock_users[chat_id] = remaining
+                    remaining = self._cid_lock_users.get(chat_id, 1) - 1
+                    if remaining <= 0:
+                        self._cid_lock_users.pop(chat_id, None)
+                        self._cleanup_cid_lock_locked(chat_id)
+                    else:
+                        self._cid_lock_users[chat_id] = remaining
 
     @asynccontextmanager
     async def request_scope(
@@ -601,8 +602,7 @@ class StickyChatStore:
             self._cid_counts.pop(cid, None)
             self._spilled_cids.discard(cid)
             if not self._cid_protected(cid):
-                if self._cid_lock_users.get(cid, 0) == 0:
-                    self._cid_locks.pop(cid, None)
+                self._cleanup_cid_lock_locked(cid)
             else:
                 self._pending_cid_cleanup.update(key for key in self._cid_pins if key[1] == cid)
         if not self._cid_protected(cid):
@@ -619,8 +619,7 @@ class StickyChatStore:
                 self._cid_counts.pop(cid, None)
                 self._cid_keys.pop(cid, None)
                 self._spilled_cids.discard(cid)
-                if self._cid_lock_users.get(cid, 0) == 0:
-                    self._cid_locks.pop(cid, None)
+                self._cleanup_cid_lock_locked(cid)
         cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
         await cleanup_fn(all_cids)
 
@@ -651,8 +650,7 @@ class StickyChatStore:
             self._cid_counts.pop(cid, None)
             self._cid_keys.pop(cid, None)
             self._spilled_cids.discard(cid)
-            if not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
-                self._cid_locks.pop(cid, None)
+            self._cleanup_cid_lock_locked(cid)
             out.append(cid)
         else:
             self._cid_counts[cid] = count

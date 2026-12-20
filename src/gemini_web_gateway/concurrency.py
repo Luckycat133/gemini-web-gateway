@@ -388,8 +388,10 @@ class _ConcurrencyLimiter:
             self._rejected += 1
             raise _GatewayOverloadedError()
         tmod = _time_mod()
-        self._queued += 1
         ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+        if ticket_id in self._entries:
+            raise ValueError(f"Duplicate reservation ticket_id: {ticket_id}")
+        self._queued += 1
         self._entries[ticket_id] = QueueEntry(
             id=ticket_id,
             endpoint=endpoint,
@@ -403,10 +405,9 @@ class _ConcurrencyLimiter:
 
     def cancel_reservation(self, ticket_id: str | None = None) -> None:
         if ticket_id is None:
-            if self._queued > 0:
-                self._queued -= 1
             return
-        if self._entries.pop(ticket_id, None) is not None and self._queued > 0:
+        entry = self._entries.pop(ticket_id, None)
+        if entry is not None and entry.state == "queued" and self._queued > 0:
             self._queued -= 1
 
     def model_concurrency_limits(self) -> dict[str, int]:
