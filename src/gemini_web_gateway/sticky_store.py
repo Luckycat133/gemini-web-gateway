@@ -194,10 +194,11 @@ class _HttpChatCleanupLease:
         await self.release_cids(list(self.cids))
 
     async def release_cids(self, cids: list[str], *, cleanup: bool = False) -> None:
-        if cleanup:
-            self.store._pending_cid_cleanup.update((self.owner, cid) for cid in cids)
+        owned_cids = set(cids) & self.cids
+        if cleanup and owned_cids:
+            self.store._pending_cid_cleanup.update((self.owner, cid) for cid in owned_cids)
         targets = []
-        for cid in set(cids) & self.cids:
+        for cid in owned_cids:
             self.cids.remove(cid)
             if self.store._unpin_cid(self.owner, cid):
                 targets.append(cid)

@@ -267,8 +267,12 @@ def create_app() -> Starlette:
             for bg_task in {approval_task, current_approval, sweep_task, warmup_task}:
                 if bg_task is not None and not bg_task.done():
                     bg_task.cancel()
-                    with suppress(asyncio.CancelledError, Exception):
+                    try:
                         await bg_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Background task failed during shutdown: %s", exc)
             try:
                 await asyncio.wait_for(limiter.close(), timeout=5.0)
             except Exception as exc:  # noqa: BLE001
