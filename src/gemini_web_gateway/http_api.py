@@ -71,7 +71,6 @@ from .concurrency import (
     _LimiterSnapshot as _LimiterSnapshot,
     _StreamGenerateRateLimitedError as _StreamGenerateRateLimitedError,
     _api_error_response_parts as _api_error_response_parts,
-    _api_error_status_and_message as _api_error_status_and_message,
     _await_or_disconnect as _await_or_disconnect,
     _collect_events_with_disconnect as _collect_events_with_disconnect,
     _is_retryable_upstream_error as _is_retryable_upstream_error,

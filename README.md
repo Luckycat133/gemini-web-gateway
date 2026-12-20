@@ -19,7 +19,7 @@ Local **Anthropic** (`/v1/messages`) and **OpenAI** (`/v1/chat/completions`, `/v
 
 ## Installation
 
-Use matching checkouts or wheels for `gemini-auto-approver>=0.1.7,<0.2` and `gemini-web-core>=0.1.18,<0.2`:
+Use matching checkouts or wheels for `gemini-auto-approver>=0.1.7,<0.2` and `gemini-web-core>=0.1.22,<0.2`:
 
 ```bash
 uv venv

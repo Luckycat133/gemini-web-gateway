@@ -217,13 +217,13 @@ class GatewayTelemetry:
             capped = max(1, min(limit, maxlen))
             norm_model = _canonical_model_key(model) if isinstance(model, str) and model.strip() else None
             norm_status = status.strip().lower() if isinstance(status, str) and status.strip() else None
-            out: list[dict[str, Any]] = []
+            matched: list[RequestRecord] = []
             for entry in reversed(self._recent):
                 if norm_model and _canonical_model_key(entry.model) != norm_model:
                     continue
                 if norm_status and entry.status.lower() != norm_status:
                     continue
-                out.append(entry.to_dict())
-                if len(out) >= capped:
+                matched.append(entry)
+                if len(matched) >= capped:
                     break
-            return out
+        return [entry.to_dict() for entry in matched]

@@ -694,8 +694,3 @@ def _api_error_response_parts(err: Exception, *, anthropic: bool) -> tuple[int, 
         return 429, "rate_limit_error", str(err) if raw_upstream else classified.error.message, {**retry_headers, "Retry-After": str(wait)}
     msg = str(err) if raw_upstream else (classified.error.message if classified.error else str(err))
     return 502, "api_error", msg, retry_headers
-
-
-def _api_error_status_and_message(err: Exception) -> tuple[int, str]:
-    status, _err_type, msg, _hdrs = _api_error_response_parts(err, anthropic=True)
-    return status, msg
