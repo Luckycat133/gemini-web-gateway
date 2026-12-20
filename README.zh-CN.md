@@ -19,7 +19,7 @@
 
 ## 安装
 
-请使用匹配的 `gemini-auto-approver>=0.1.7,<0.2` 与 `gemini-web-core>=0.1.18,<0.2` 源码或 wheel：
+请使用匹配的 `gemini-auto-approver>=0.1.7,<0.2` 与 `gemini-web-core>=0.1.22,<0.2` 源码或 wheel：
 
 ```bash
 uv venv

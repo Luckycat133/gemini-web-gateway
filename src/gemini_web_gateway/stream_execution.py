@@ -214,7 +214,7 @@ async def run_locked_stream_execution(
             retry_count=exec_state.total_retry_count(),
             last_retry_reason=exec_state.last_retry_reason,
             tool_amnesia_retries=exec_state.tool_amnesia_retry_count,
-            canned_refusal_retries=exec_state.canned_refusal_retry_count,
+            canned_refusal_retries=exec_state.canned_refusal_retries,
             slow_wait_ms=slow_wait_warning_ms,
             slow_elapsed_ms=slow_elapsed_warning_ms,
             full_visible=full_visible,
@@ -455,7 +455,7 @@ async def run_locked_stream_execution(
                                         if failure_decision.retry_kind == "tool_amnesia":
                                             exec_state.tool_amnesia_retry_count += 1
                                         else:
-                                            exec_state.canned_refusal_retry_count += 1
+                                            exec_state.canned_refusal_retries += 1
                                     exec_state.last_retry_reason = failure_decision.retry_reason
                                     retry_delay = failure_decision.retry_delay
                                     prev_cid, existing_meta = await discard_attempt_chat(
