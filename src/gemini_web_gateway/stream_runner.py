@@ -88,6 +88,7 @@ from .stream_helpers import (
     record_emitted_tool,
     update_ps_last_text,
 )
+from .stream_retry import classify_stream_error
 from .telemetry import GatewayTelemetry, RequestRecord
 
 logger = logging.getLogger(__name__)
@@ -797,68 +798,57 @@ async def _execute_gemini_stream(
                                         auth_refreshed = True
                                         last_retry_reason = "auth_refresh"
                                         retry_requested = True
-                                    elif not downstream_emitted and (
-                                        ("code: 1095" in str(error) and code_1095_retries < len(code_1095_schedule))
-                                        or (
-                                            "code: 1095" not in str(error)
-                                            and not stability_retried
-                                            and _is_retryable_upstream_error(
-                                                error,
-                                                has_sticky_meta=existing_meta is not None,
-                                                client_closed=not getattr(client, "_running", True),
-                                            )
-                                        )
-                                    ):
-                                        err_text = str(error)
-                                        is_code_1095 = "code: 1095" in err_text
-                                        preserve_sticky = False
-                                        if is_code_1095:
-                                            retry_delay = (
-                                                0.0
-                                                if os.environ.get("PYTEST_CURRENT_TEST")
-                                                else code_1095_schedule[code_1095_retries]
-                                            )
-                                            code_1095_retries += 1
-                                            last_retry_reason = "code_1095"
-                                            preserve_sticky = existing_meta is not None and code_1095_retries == 1
-                                            if not os.environ.get("PYTEST_CURRENT_TEST"):
-                                                limiter.note_stream_generate_pace()
-                                        else:
-                                            stability_retried = True
-                                            last_retry_reason = "upstream_stability"
-                                        logger.warning(
-                                            "Retrying Gemini Web request before emission reason=%s slot=%d attempt_1095=%d backoff=%.1fs endpoint=%s model=%s detail=%s",
-                                            type(error).__name__, slot_id, code_1095_retries, retry_delay,
-                                            endpoint, model, err_text[:160],
-                                        )
-                                        if not is_code_1095:
-                                            if not getattr(client, "_running", True):
-                                                client = await limiter.acquire_slot_client(slot_id, reset=False)
-                                            elif any(
-                                                t in err_text for t in ("curl: (", "SSL_connect", "Connection closed", "Status: 0")
-                                            ):
-                                                client = await limiter.acquire_slot_client(slot_id, reset=True)
-                                        if not preserve_sticky:
-                                            await _discard_attempt_chat(active_chat, final_response)
-                                        active_chat = None
-                                        final_response = None
-                                        retry_requested = True
-                                        retry_fresh = not preserve_sticky
                                     else:
+                                        decision = classify_stream_error(
+                                            error,
+                                            downstream_emitted=downstream_emitted,
+                                            existing_meta=existing_meta,
+                                            prev_cid=prev_cid,
+                                            client_running=bool(getattr(client, "_running", True)),
+                                            code_1095_retries=code_1095_retries,
+                                            code_1095_schedule=code_1095_schedule,
+                                            stability_retried=stability_retried,
+                                            is_retryable_upstream_error_fn=_is_retryable_upstream_error,
+                                        )
                                         err_text = str(error)
-                                        if "code: 1095" not in err_text and not getattr(client, "_running", True):
-                                            with suppress(Exception):
+                                        if decision.retry_requested:
+                                            if decision.increment_code_1095:
+                                                code_1095_retries += 1
+                                                if decision.mark_sg_pace:
+                                                    limiter.note_stream_generate_pace()
+                                            if decision.set_stability_retried:
+                                                stability_retried = True
+                                            retry_delay = decision.retry_delay
+                                            last_retry_reason = decision.retry_reason
+                                            logger.warning(
+                                                "Retrying Gemini Web request before emission reason=%s slot=%d attempt_1095=%d backoff=%.1fs endpoint=%s model=%s detail=%s",
+                                                type(error).__name__, slot_id, code_1095_retries, retry_delay,
+                                                endpoint, model, err_text[:160],
+                                            )
+                                            if decision.client_reset_mode == "reset_false":
                                                 client = await limiter.acquire_slot_client(slot_id, reset=False)
-                                        if prev_cid:
-                                            evict_target = prev_cid
-                                            prev_cid = None
-                                            existing_meta = None
-                                            await store.evict_chat(evict_target)
-                                        if "code: 1095" in err_text:
-                                            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                                            elif decision.client_reset_mode == "reset_true":
+                                                client = await limiter.acquire_slot_client(slot_id, reset=True)
+                                            if not decision.preserve_sticky:
+                                                await _discard_attempt_chat(active_chat, final_response)
+                                            active_chat = None
+                                            final_response = None
+                                            retry_requested = True
+                                            retry_fresh = decision.retry_fresh
+                                        else:
+                                            if decision.client_reset_mode == "reset_false":
+                                                with suppress(Exception):
+                                                    client = await limiter.acquire_slot_client(slot_id, reset=False)
+                                            if decision.should_evict_prev_cid and prev_cid:
+                                                evict_target = prev_cid
+                                                prev_cid = None
+                                                existing_meta = None
+                                                await store.evict_chat(evict_target)
+                                            if decision.mark_sg_1095:
                                                 limiter.note_stream_generate_1095()
-                                            raise _StreamGenerateRateLimitedError(err_text) from error
-                                        raise
+                                            if decision.wrap_rate_limited:
+                                                raise _StreamGenerateRateLimitedError(err_text) from error
+                                            raise
                     finally:
                         if ctx_temp_dir is not None:
                             shutil.rmtree(ctx_temp_dir, ignore_errors=True)

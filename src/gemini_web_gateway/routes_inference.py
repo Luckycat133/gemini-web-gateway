@@ -60,6 +60,115 @@ __all__ = [
 ]
 
 
+def _error_envelope(
+    error_type: str,
+    message: str,
+    *,
+    anthropic: bool,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build a normalized OpenAI or Anthropic error envelope dictionary."""
+    error: dict[str, Any] = {"type": error_type, "message": message}
+    if extra:
+        error.update(extra)
+    return {"type": "error", "error": error} if anthropic else {"error": error}
+
+
+def _error_response(
+    status_code: int,
+    error_type: str,
+    message: str,
+    *,
+    anthropic: bool,
+    headers: Mapping[str, str] | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> JSONResponse:
+    """Build a JSONResponse with a normalized OpenAI or Anthropic error envelope."""
+    return JSONResponse(
+        _error_envelope(error_type, message, anthropic=anthropic, extra=extra),
+        status_code=status_code,
+        headers=dict(headers) if headers else None,
+    )
+
+
+def _contains_lone_surrogate(val: Any) -> bool:
+    if isinstance(val, str):
+        return _LONE_SURROGATE_RE.search(val) is not None
+    if isinstance(val, Mapping):
+        return any(_contains_lone_surrogate(k) or _contains_lone_surrogate(v) for k, v in val.items())
+    if isinstance(val, (list, tuple)):
+        return any(_contains_lone_surrogate(item) for item in val)
+    return False
+
+
+async def _read_json_body_with_limit(
+    request: Request,
+    *,
+    max_bytes: int,
+) -> tuple[dict[str, Any] | None, int | None, str | None, str | None]:
+    """Stream and validate a JSON object body up to max_bytes.
+
+    Returns ``(body, status_code, error_type, message)``.
+    """
+    cl_raw = (request.headers.get("content-length") or "").strip()
+    if cl_raw:
+        try:
+            content_length = int(cl_raw)
+        except ValueError:
+            content_length = -1
+        if content_length > max_bytes:
+            return (
+                None,
+                413,
+                "request_too_large",
+                f"Request body exceeds maximum allowed size ({max_bytes} bytes)",
+            )
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                return (
+                    None,
+                    413,
+                    "request_too_large",
+                    f"Request body exceeds maximum allowed size ({max_bytes} bytes)",
+                )
+            chunks.append(chunk)
+    except Exception:
+        return None, 400, "invalid_request_error", "Malformed JSON request body"
+
+    raw_bytes = b"".join(chunks)
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+        body = json.loads(raw_text)
+    except UnicodeDecodeError:
+        return (
+            None,
+            400,
+            "invalid_request_error",
+            "Request JSON contains invalid lone UTF-16 surrogate code points",
+        )
+    except Exception:
+        return None, 400, "invalid_request_error", "Malformed JSON request body"
+
+    if not isinstance(body, dict):
+        return None, 400, "invalid_request_error", "Expected JSON object"
+
+    if (b"\\u" in raw_bytes or b"\\U" in raw_bytes) and _contains_lone_surrogate(body):
+        return (
+            None,
+            400,
+            "invalid_request_error",
+            "Request JSON contains invalid lone UTF-16 surrogate code points",
+        )
+    return body, None, None, None
+
+
 def _http_api_attr(name: str, default: Any) -> Any:
     mod = sys.modules.get("gemini_web_gateway.http_api")
     if mod is not None and hasattr(mod, name):
@@ -102,18 +211,22 @@ def build_inference_routes(
 
     def _chat_error(err: Exception, anthropic: bool) -> tuple[int, dict[str, Any], dict[str, str]]:
         code, error_type, message, headers = _api_error_response_parts(err, anthropic=anthropic)
-        error: dict[str, Any] = {"type": error_type, "message": message}
+        extra: dict[str, Any] | None = None
         if isinstance(err, _ChatRetriesPaused):
             remaining = limiter.process_session_cooldowns().get(err.model, 0)
-            error.update(
-                model=f"gemini-4-{err.model}",
-                attempts=err.attempts,
-                retry_cooldown_seconds=remaining,
-                should_retry=False,
-                hint=(f"{err.model} generation failed. Automatic retries paused for {remaining}s. "
-                      "New requests can still run once." if remaining else "Automatic retries are available again."),
-            )
-        body = {"type": "error", "error": error} if anthropic else {"error": error}
+            extra = {
+                "model": f"gemini-4-{err.model}",
+                "attempts": err.attempts,
+                "retry_cooldown_seconds": remaining,
+                "should_retry": False,
+                "hint": (
+                    f"{err.model} generation failed. Automatic retries paused for {remaining}s. "
+                    "New requests can still run once."
+                    if remaining
+                    else "Automatic retries are available again."
+                ),
+            }
+        body = _error_envelope(error_type, message, anthropic=anthropic, extra=extra)
         return code, body, headers
 
     def _base_headers(
@@ -139,60 +252,17 @@ def build_inference_routes(
         return hdrs
 
     async def _read_json_object(request: Request, anthropic: bool) -> tuple[Mapping[str, Any] | None, JSONResponse | None]:
-        def _error(status_code: int, error_type: str, message: str) -> JSONResponse:
-            err_body: dict[str, Any] = {"error": {"type": error_type, "message": message}}
-            if anthropic:
-                err_body["type"] = "error"
-            return JSONResponse(err_body, status_code=status_code)
-
-        def _invalid(message: str) -> JSONResponse:
-            return _error(400, "invalid_request_error", message)
-
         max_bytes = _http_api_attr("_MAX_JSON_BODY_BYTES", _MAX_JSON_BODY_BYTES)
-        cl_raw = (request.headers.get("content-length") or "").strip()
-        if cl_raw:
-            try:
-                content_length = int(cl_raw)
-            except ValueError:
-                content_length = -1
-            if content_length > max_bytes:
-                return None, _error(413, "request_too_large", f"Request body exceeds maximum allowed size ({max_bytes} bytes)")
-
-        chunks: list[bytes] = []
-        total_bytes = 0
-        try:
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                total_bytes += len(chunk)
-                if total_bytes > max_bytes:
-                    return None, _error(413, "request_too_large", f"Request body exceeds maximum allowed size ({max_bytes} bytes)")
-                chunks.append(chunk)
-        except Exception:
-            return None, _invalid("Malformed JSON request body")
-
-        raw_bytes = b"".join(chunks)
-        try:
-            raw_text = raw_bytes.decode("utf-8")
-            body = json.loads(raw_text)
-        except UnicodeDecodeError:
-            return None, _invalid("Request JSON contains invalid lone UTF-16 surrogate code points")
-        except Exception:
-            return None, _invalid("Malformed JSON request body")
-        if not isinstance(body, Mapping):
-            return None, _invalid("Expected JSON object")
-        if b"\\u" in raw_bytes or b"\\U" in raw_bytes:
-            def _has_surrogate(val: Any) -> bool:
-                if isinstance(val, str):
-                    return _LONE_SURROGATE_RE.search(val) is not None
-                if isinstance(val, Mapping):
-                    return any(_has_surrogate(k) or _has_surrogate(v) for k, v in val.items())
-                if isinstance(val, (list, tuple)):
-                    return any(_has_surrogate(item) for item in val)
-                return False
-
-            if _has_surrogate(body):
-                return None, _invalid("Request JSON contains invalid lone UTF-16 surrogate code points")
+        body, status_code, error_type, message = await _read_json_body_with_limit(
+            request, max_bytes=max_bytes
+        )
+        if status_code is not None or body is None:
+            return None, _error_response(
+                status_code or 400,
+                error_type or "invalid_request_error",
+                message or "Expected JSON object",
+                anthropic=anthropic,
+            )
         return body, None
 
     routes: list[Route] = []

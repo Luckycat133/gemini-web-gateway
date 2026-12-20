@@ -9,7 +9,6 @@ from contextlib import nullcontext
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import inspect
-import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -151,35 +150,14 @@ async def _parse_image_edit_request(
         return fields, images, None
 
     max_json_bytes = _http_api_attr("_MAX_JSON_BODY_BYTES", _MAX_JSON_BODY_BYTES)
-    cl_raw = (request.headers.get("content-length") or "").strip()
-    if cl_raw:
-        try:
-            content_length = int(cl_raw)
-        except ValueError:
-            content_length = -1
-        if content_length > max_json_bytes:
-            return None, None, f"__413__:Request body exceeds maximum allowed size ({max_json_bytes} bytes)."
+    from .routes_inference import _read_json_body_with_limit
 
-    chunks: list[bytes] = []
-    total_bytes = 0
-    try:
-        async for chunk in request.stream():
-            if not chunk:
-                continue
-            total_bytes += len(chunk)
-            if total_bytes > max_json_bytes:
-                return None, None, f"__413__:Request body exceeds maximum allowed size ({max_json_bytes} bytes)."
-            chunks.append(chunk)
-        raw_bytes = b"".join(chunks)
-        body = json.loads(raw_bytes.decode("utf-8"))
-        if (b"\\u" in raw_bytes or b"\\U" in raw_bytes) and any(
-            "\ud800" <= ch <= "\udfff" for ch in json.dumps(body, ensure_ascii=False)
-        ):
-            return None, None, "Request JSON contains invalid lone UTF-16 surrogate code points."
-    except Exception:
-        return None, None, "Malformed request body (expected multipart/form-data or JSON object)."
-    if not isinstance(body, Mapping):
-        return None, None, "Expected JSON object."
+    body, status_code, _err_type, err_msg = await _read_json_body_with_limit(
+        request, max_bytes=max_json_bytes
+    )
+    if status_code is not None or body is None:
+        prefix = "__413__:" if status_code == 413 else ""
+        return None, None, f"{prefix}{err_msg or 'Malformed request body (expected multipart/form-data or JSON object).'}"
     raw_items: list[Any] = []
     if body.get("images") is not None:
         if not isinstance(body["images"], list) or not body["images"]:
