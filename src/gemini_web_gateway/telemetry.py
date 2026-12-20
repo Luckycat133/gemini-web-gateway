@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import threading
 import time
 from typing import Any
 
 from .protocol import _MODEL_BASE_ALIASES
+
+_MAX_MODEL_BUCKETS = 256
 
 
 def _canonical_model_key(raw: str) -> str:
@@ -142,6 +145,7 @@ class GatewayTelemetry:
     def __init__(self, *, max_recent: int = 200) -> None:
         self.started_at = time.time()
         self._started_mono = time.monotonic()
+        self._lock = threading.Lock()
         self._recent: deque[RequestRecord] = deque(maxlen=max(1, max_recent))
         self._totals = _empty_counters()
         self._by_model: dict[str, dict[str, int]] = {}
@@ -153,7 +157,6 @@ class GatewayTelemetry:
         tool_amnesia_retries: int | None = None,
         canned_refusal_retries: int | None = None,
     ) -> None:
-        self._recent.append(entry)
         ta_retries = (
             max(0, tool_amnesia_retries)
             if tool_amnesia_retries is not None
@@ -164,34 +167,42 @@ class GatewayTelemetry:
             if canned_refusal_retries is not None
             else (max(0, entry.retry_count) if entry.retry_reason == "canned_refusal" else 0)
         )
-        buckets = [self._totals, self._by_model.setdefault(entry.model, _empty_counters())]
-        for bucket in buckets:
-            bucket["requests_total"] += 1
-            if entry.status == "ok":
-                bucket["requests_ok"] += 1
-            else:
-                bucket["requests_failed"] += 1
-            if entry.sticky_hit:
-                bucket["sticky_hits"] += 1
-            else:
-                bucket["sticky_misses"] += 1
-            bucket["tool_calls_total"] += max(0, entry.tool_calls_count)
-            bucket["input_tokens_est"] += max(0, entry.input_tokens_est)
-            bucket["output_tokens_est"] += max(0, entry.output_tokens_est)
-            bucket["cached_tokens_est"] += max(0, entry.cached_tokens_est)
-            bucket["total_elapsed_ms"] += max(0, entry.elapsed_ms)
-            bucket["tool_amnesia_retries"] += ta_retries
-            bucket["canned_refusal_retries"] += cr_retries
+        with self._lock:
+            self._recent.append(entry)
+            model_key = entry.model
+            if model_key not in self._by_model and len(self._by_model) >= _MAX_MODEL_BUCKETS:
+                model_key = "__other__"
+            buckets = [self._totals, self._by_model.setdefault(model_key, _empty_counters())]
+            for bucket in buckets:
+                bucket["requests_total"] += 1
+                if entry.status == "ok":
+                    bucket["requests_ok"] += 1
+                else:
+                    bucket["requests_failed"] += 1
+                if entry.sticky_hit:
+                    bucket["sticky_hits"] += 1
+                else:
+                    bucket["sticky_misses"] += 1
+                bucket["tool_calls_total"] += max(0, entry.tool_calls_count)
+                bucket["input_tokens_est"] += max(0, entry.input_tokens_est)
+                bucket["output_tokens_est"] += max(0, entry.output_tokens_est)
+                bucket["cached_tokens_est"] += max(0, entry.cached_tokens_est)
+                bucket["total_elapsed_ms"] += max(0, entry.elapsed_ms)
+                bucket["tool_amnesia_retries"] += ta_retries
+                bucket["canned_refusal_retries"] += cr_retries
 
     def stats_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            totals = _finalize_counters(self._totals)
+            by_model = {
+                model: _finalize_counters(counters)
+                for model, counters in sorted(self._by_model.items())
+            }
         return {
             "started_at": round(self.started_at, 3),
             "uptime_seconds": max(0, int(time.monotonic() - self._started_mono)),
-            "totals": _finalize_counters(self._totals),
-            "by_model": {
-                model: _finalize_counters(counters)
-                for model, counters in sorted(self._by_model.items())
-            },
+            "totals": totals,
+            "by_model": by_model,
         }
 
     def recent_requests(
@@ -201,16 +212,18 @@ class GatewayTelemetry:
         model: str | None = None,
         status: str | None = None,
     ) -> list[dict[str, Any]]:
-        capped = max(1, min(limit, self._recent.maxlen or 200))
-        norm_model = _canonical_model_key(model) if isinstance(model, str) and model.strip() else None
-        norm_status = status.strip().lower() if isinstance(status, str) and status.strip() else None
-        out: list[dict[str, Any]] = []
-        for entry in reversed(self._recent):
-            if norm_model and _canonical_model_key(entry.model) != norm_model:
-                continue
-            if norm_status and entry.status.lower() != norm_status:
-                continue
-            out.append(entry.to_dict())
-            if len(out) >= capped:
-                break
-        return out
+        with self._lock:
+            maxlen = self._recent.maxlen or 200
+            capped = max(1, min(limit, maxlen))
+            norm_model = _canonical_model_key(model) if isinstance(model, str) and model.strip() else None
+            norm_status = status.strip().lower() if isinstance(status, str) and status.strip() else None
+            out: list[dict[str, Any]] = []
+            for entry in reversed(self._recent):
+                if norm_model and _canonical_model_key(entry.model) != norm_model:
+                    continue
+                if norm_status and entry.status.lower() != norm_status:
+                    continue
+                out.append(entry.to_dict())
+                if len(out) >= capped:
+                    break
+            return out
