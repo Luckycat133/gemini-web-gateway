@@ -357,7 +357,9 @@ def build_gateway_routes(
             set_web_task_approvals_enabled(web_approvals)
             current_watcher = getattr(request.app.state, "approval_task", None)
             if web_approvals:
-                if os.environ.get("GEMINI_API_SKIP_WARMUP") != "1" and (current_watcher is None or current_watcher.done()):
+                if current_watcher is not None and not current_watcher.done():
+                    request.app.state.approval_task = current_watcher
+                elif os.environ.get("GEMINI_API_SKIP_WARMUP") != "1":
                     watch_fn = _http_api_attr("watch_web_task_approvals", watch_web_task_approvals)
                     request.app.state.approval_task = asyncio.create_task(watch_fn())
             else:
@@ -397,6 +399,7 @@ def build_gateway_routes(
             limit = int(raw_limit)
         except ValueError:
             limit = 50
+        limit = max(1, min(limit, 500))
         model_filter = request.query_params.get("model")
         status_filter = request.query_params.get("status")
         items = telemetry.recent_requests(limit=limit, model=model_filter, status=status_filter)

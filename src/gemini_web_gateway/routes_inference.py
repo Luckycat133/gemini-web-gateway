@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 import json
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any
@@ -34,6 +35,9 @@ from .routes_images import (
 from .routes_openai import build_openai_routes
 from .sticky_store import StickyChatStore
 from .telemetry import GatewayTelemetry
+
+_MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 __all__ = [
     "_IMAGE_SIZE_MAP",
@@ -135,22 +139,60 @@ def build_inference_routes(
         return hdrs
 
     async def _read_json_object(request: Request, anthropic: bool) -> tuple[Mapping[str, Any] | None, JSONResponse | None]:
-        def _invalid(message: str) -> JSONResponse:
-            err_body: dict[str, Any] = {"error": {"type": "invalid_request_error", "message": message}}
+        def _error(status_code: int, error_type: str, message: str) -> JSONResponse:
+            err_body: dict[str, Any] = {"error": {"type": error_type, "message": message}}
             if anthropic:
                 err_body["type"] = "error"
-            return JSONResponse(err_body, status_code=400)
+            return JSONResponse(err_body, status_code=status_code)
 
+        def _invalid(message: str) -> JSONResponse:
+            return _error(400, "invalid_request_error", message)
+
+        max_bytes = _http_api_attr("_MAX_JSON_BODY_BYTES", _MAX_JSON_BODY_BYTES)
+        cl_raw = (request.headers.get("content-length") or "").strip()
+        if cl_raw:
+            try:
+                content_length = int(cl_raw)
+            except ValueError:
+                content_length = -1
+            if content_length > max_bytes:
+                return None, _error(413, "request_too_large", f"Request body exceeds maximum allowed size ({max_bytes} bytes)")
+
+        chunks: list[bytes] = []
+        total_bytes = 0
         try:
-            body = await request.json()
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    return None, _error(413, "request_too_large", f"Request body exceeds maximum allowed size ({max_bytes} bytes)")
+                chunks.append(chunk)
+        except Exception:
+            return None, _invalid("Malformed JSON request body")
+
+        raw_bytes = b"".join(chunks)
+        try:
+            raw_text = raw_bytes.decode("utf-8")
+            body = json.loads(raw_text)
+        except UnicodeDecodeError:
+            return None, _invalid("Request JSON contains invalid lone UTF-16 surrogate code points")
         except Exception:
             return None, _invalid("Malformed JSON request body")
         if not isinstance(body, Mapping):
             return None, _invalid("Expected JSON object")
-        try:
-            json.dumps(body, ensure_ascii=False).encode("utf-8")
-        except UnicodeEncodeError:
-            return None, _invalid("Request JSON contains invalid lone UTF-16 surrogate code points")
+        if b"\\u" in raw_bytes or b"\\U" in raw_bytes:
+            def _has_surrogate(val: Any) -> bool:
+                if isinstance(val, str):
+                    return _LONE_SURROGATE_RE.search(val) is not None
+                if isinstance(val, Mapping):
+                    return any(_has_surrogate(k) or _has_surrogate(v) for k, v in val.items())
+                if isinstance(val, (list, tuple)):
+                    return any(_has_surrogate(item) for item in val)
+                return False
+
+            if _has_surrogate(body):
+                return None, _invalid("Request JSON contains invalid lone UTF-16 surrogate code points")
         return body, None
 
     routes: list[Route] = []
@@ -193,7 +235,6 @@ def build_inference_routes(
             upstream_timeout_fn=upstream_timeout_fn,
             read_json_object=_read_json_object,
             time_mod_fn=_time_mod,
-            execute_gemini_stream=execute_gemini_stream,
         )
     )
     return routes

@@ -137,6 +137,7 @@ from .routes_gateway import (
     gateway_runtime_summary as gateway_runtime_summary,
 )
 from .routes_inference import (
+    _MAX_JSON_BODY_BYTES as _MAX_JSON_BODY_BYTES,
     _header_truthy as _header_truthy,
     _resolve_temporary_chat as _resolve_temporary_chat,
     build_inference_routes,

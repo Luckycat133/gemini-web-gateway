@@ -390,3 +390,20 @@ def test_spilled_large_prompt_keeps_tool_amnesia_retry_anchor_inline(monkeypatch
         assert "Available client tools: Bash, Read.]" in captured_calls[1]["prompt"]
         assert captured_calls[1]["prompt"].count("[Protocol Reminder:") == 1
         assert [b["name"] for b in resp.json()["content"] if b["type"] == "tool_use"] == ["Read"]
+
+
+def test_split_chunk_xml_and_json_tool_calls_parse_cleanly() -> None:
+    """Split XML/JSON tool calls across single-character boundaries must parse cleanly."""
+    from gemini_web_gateway.stream_filter import _StreamTagFilter
+
+    payload = '<tool_call>{"name": "Bash", "arguments": {"command": "pwd"}}</tool_call>'
+    filt = _StreamTagFilter({"Bash"})
+    events = []
+    for ch in payload:
+        events.extend(filt.feed(ch))
+    events.extend(filt.finalize())
+    tool_events = [ev for kind, ev in events if kind == "tool_use"]
+    assert len(tool_events) == 1
+    assert tool_events[0]["name"] == "Bash"
+    assert tool_events[0]["input"] == {"command": "pwd"}
+

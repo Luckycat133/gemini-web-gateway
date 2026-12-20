@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import nullcontext
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import inspect
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -59,6 +60,7 @@ _VALID_IMAGE_FORMATS = frozenset({"image", "gif"})
 _MAX_EDIT_IMAGES = 10
 _MAX_EDIT_IMAGE_BYTES = 25 * 1024 * 1024
 _MAX_EDIT_BODY_BYTES = 64 * 1024 * 1024
+_MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
 
 
 def _http_api_attr(name: str, default: Any) -> Any:
@@ -148,8 +150,32 @@ async def _parse_image_edit_request(
             return None, None, "At least one 'image' file is required."
         return fields, images, None
 
+    max_json_bytes = _http_api_attr("_MAX_JSON_BODY_BYTES", _MAX_JSON_BODY_BYTES)
+    cl_raw = (request.headers.get("content-length") or "").strip()
+    if cl_raw:
+        try:
+            content_length = int(cl_raw)
+        except ValueError:
+            content_length = -1
+        if content_length > max_json_bytes:
+            return None, None, f"__413__:Request body exceeds maximum allowed size ({max_json_bytes} bytes)."
+
+    chunks: list[bytes] = []
+    total_bytes = 0
     try:
-        body = await request.json()
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > max_json_bytes:
+                return None, None, f"__413__:Request body exceeds maximum allowed size ({max_json_bytes} bytes)."
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        body = json.loads(raw_bytes.decode("utf-8"))
+        if (b"\\u" in raw_bytes or b"\\U" in raw_bytes) and any(
+            "\ud800" <= ch <= "\udfff" for ch in json.dumps(body, ensure_ascii=False)
+        ):
+            return None, None, "Request JSON contains invalid lone UTF-16 surrogate code points."
     except Exception:
         return None, None, "Malformed request body (expected multipart/form-data or JSON object)."
     if not isinstance(body, Mapping):
@@ -257,10 +283,8 @@ def build_image_routes(
     upstream_timeout_fn: Callable[..., float],
     read_json_object: Callable[[Request, bool], Awaitable[tuple[Mapping[str, Any] | None, JSONResponse | None]]],
     time_mod_fn: Callable[[], Any],
-    execute_gemini_stream: Callable[..., Awaitable[tuple[bool, str | None, int, AsyncIterator[tuple[str, Any]]]]] | None = None,
 ) -> list[Route]:
     """Build OpenAI-compatible image generation and edit routes."""
-    _ = execute_gemini_stream
 
     async def openai_images_generations(request: Request) -> JSONResponse:
         body, err_resp = await read_json_object(request, False)
@@ -323,6 +347,11 @@ def build_image_routes(
     async def openai_images_edits(request: Request) -> JSONResponse:
         fields, images, parse_err = await _parse_image_edit_request(request)
         if parse_err is not None or fields is None or not images:
+            if parse_err and parse_err.startswith("__413__:"):
+                return JSONResponse(
+                    {"error": {"message": parse_err.removeprefix("__413__:"), "type": "request_too_large"}},
+                    status_code=413,
+                )
             return JSONResponse(
                 {"error": {"message": parse_err or "Invalid image edit request", "type": "invalid_request_error"}},
                 status_code=400,

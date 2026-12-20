@@ -549,4 +549,18 @@ def test_pre_tool_use_upstream_exception_still_returns_error(monkeypatch: Any) -
         assert resp.status_code == 502
 
 
+def test_cli_validate_port_bounds() -> None:
+    """Verify CLI _validate_port accepts valid ports and rejects out-of-range values."""
+    import argparse
+    import pytest
+
+    assert cli._validate_port(1) == 1
+    assert cli._validate_port(18090) == 18090
+    assert cli._validate_port(65535) == 65535
+    for bad in (0, -1, 65536, 70000):
+        with pytest.raises((ValueError, SystemExit, argparse.ArgumentTypeError)):
+            cli._validate_port(bad)
+
+
+
 

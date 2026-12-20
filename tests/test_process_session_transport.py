@@ -9,8 +9,10 @@ import json
 import uuid
 import urllib.parse
 from email.utils import formatdate
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from starlette.testclient import TestClient
@@ -861,3 +863,52 @@ def test_process_session_health_cooldowns_and_refusal_preserve_native_chat(monke
         assert r.json()["error"]["message"] == "I can't help with that."
         assert ps_attempts == 3
         assert sg_attempts == 0
+
+
+def test_mid_stream_disconnect_cancels_and_cleans_up(monkeypatch: Any, tmp_path: Path) -> None:
+    """Disconnecting mid-stream propagates cancellation and cleans up without zombie tasks."""
+    from gemini_web_gateway.stream_runner import _execute_gemini_stream
+    from gemini_web_gateway.sticky_store import StickyChatStore
+    from gemini_web_gateway.concurrency import _ConcurrencyLimiter
+    from gemini_web_gateway.protocol import _PreparedMessage
+
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    stub = SimpleNamespace(_running=True, build_label="boq_test")
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub))
+
+    closed = False
+
+    async def fake_ps(**_kwargs: Any):
+        nonlocal closed
+        try:
+            yield ps.ProcessSessionChunk(text="partial", cid="c_disc_1", rid="r_1", rcid="rc_1", is_final=False)
+            await asyncio.sleep(10)
+        finally:
+            closed = True
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_ps)
+
+    async def run() -> None:
+        store = StickyChatStore()
+        limiter = _ConcurrencyLimiter(max_concurrent=1, max_queued=1, queue_timeout=1.0)
+        _hit, _cid, _cached, lease = await _execute_gemini_stream(
+            store=store,
+            limiter=limiter,
+            endpoint="/v1/messages",
+            model="neon",
+            thinking_level="low",
+            effective_system="",
+            messages=[_PreparedMessage(role="user", fingerprint="u1", text="hi")],
+            allowed_tools=set(),
+            media_dir=tmp_path / "media",
+            base_url="http://127.0.0.1:18090",
+        )
+        try:
+            item = await lease.__anext__()
+            assert item[0] == "text"
+        finally:
+            await lease.aclose()
+
+    asyncio.run(run())
+    assert closed is True
+

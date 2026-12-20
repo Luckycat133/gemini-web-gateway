@@ -621,3 +621,9 @@ def test_requests_canonical_model_alias_filtering_and_config_model_concurrency_l
 
         patched_1 = tc.patch("/v1/gateway/config", json={"max_concurrency": 1}).json()
         assert patched_1["model_concurrency_limits"] == {"neon": 1, "carbon": 1}
+
+        # Bounds clamping on /v1/gateway/requests limit query parameter
+        huge = tc.get("/v1/gateway/requests?limit=999999").json()
+        assert huge["count"] <= 500
+        neg = tc.get("/v1/gateway/requests?limit=-5").json()
+        assert 1 <= neg["count"] <= 500
