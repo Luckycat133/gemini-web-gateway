@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+- Harden streaming pipeline (`stream_filter.py`, `stream_helpers.py`, `stream_runner.py`, `tool_protocol.py`) with pre-compiled regexes, bounded buffers, and clean cancellation/cleanup handling.
+- Add CLI port (`1..65535`) validation and bounded/safe telemetry & log rotation hygiene.
+- Harden CI workflow triggers (`refactor/*`), concurrency cancellation, and explicit read permissions.
+
 ## 0.1.28 (2026-12-19)
 
 - **P0 — Stop 3× repeated upstream error leaks after tool emission & harden sticky-chat eviction:**
