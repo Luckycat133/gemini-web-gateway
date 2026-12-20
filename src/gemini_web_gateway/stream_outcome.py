@@ -423,6 +423,7 @@ def record_stream_telemetry(
     tool_amnesia_retries: int,
     canned_refusal_retries: int,
     full_visible: str = "",
+    full_thinking: str = "",
     error: BaseException | None = None,
     cancelled: bool = False,
 ) -> tuple[int, int, str]:
@@ -489,9 +490,14 @@ def record_stream_telemetry(
             retry_reason=last_retry_reason,
         )
     else:
-        out_tokens_est = estimate_tokens(full_visible) + sum(
-            estimate_tokens(json.dumps(call.get("input", {}), ensure_ascii=False))
-            for call in tool_calls
+        out_tokens_est = (
+            estimate_tokens(full_visible)
+            + estimate_tokens(full_thinking)
+            + sum(
+                estimate_tokens(str(call.get("name", "")))
+                + estimate_tokens(json.dumps(call.get("input", {}), ensure_ascii=False))
+                for call in tool_calls
+            )
         )
         record = request_record_cls(
             id=ticket_id,
@@ -546,6 +552,7 @@ def record_and_log_outcome(
     slow_wait_ms: int,
     slow_elapsed_ms: int,
     full_visible: str = "",
+    full_thinking: str = "",
     error: BaseException | None = None,
     cancelled: bool = False,
 ) -> None:
@@ -573,6 +580,7 @@ def record_and_log_outcome(
         tool_amnesia_retries=tool_amnesia_retries,
         canned_refusal_retries=canned_refusal_retries,
         full_visible=full_visible,
+        full_thinking=full_thinking,
         error=error,
         cancelled=cancelled,
     )

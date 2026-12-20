@@ -817,5 +817,13 @@ def _openai_sse(payload: dict[str, Any] | str) -> bytes:
 
 
 def _estimate_tokens(text: str) -> int:
-    return max(1, (len(text) + 3) // 4) if text else 0
+    if not text:
+        return 0
+    ascii_chars = len(text.encode("ascii", "ignore"))
+    non_ascii_chars = len(text) - ascii_chars
+    return max(1, (ascii_chars + non_ascii_chars * 5 + 3) // 4)
+
+
+def _estimate_tool_call_tokens(name: str, args_json: str) -> int:
+    return _estimate_tokens(name) + _estimate_tokens(args_json)
 

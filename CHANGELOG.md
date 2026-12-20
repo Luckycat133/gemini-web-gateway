@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.30 (2026-12-20)
+
+- **Accurate CJK & Thinking Token Estimation (`tool_protocol.py`, `routes_anthropic.py`, `routes_openai.py`, `stream_outcome.py`, `stream_runner.py`):**
+  - Weight non-ASCII/CJK characters at ~1.25 tokens/char while preserving ~4 chars/token for ASCII (`_estimate_tokens`), and include both tool names and CJK-weighted JSON arguments (`_estimate_tool_call_tokens`).
+  - Include thinking/reasoning tokens in Anthropic streaming & non-streaming `usage.output_tokens`, OpenAI streaming (`include_usage=True`) & non-streaming `usage.completion_tokens` (plus `completion_tokens_details.reasoning_tokens`), and internal gateway telemetry `output_tokens_est`.
+
 ## 0.1.29 (2026-12-20)
 
 - **Sticky Prompt-Cache & Latency Optimizations (Zero Concurrency Changes):**

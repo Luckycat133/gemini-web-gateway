@@ -262,7 +262,7 @@ async def _execute_gemini_stream(
                 observed_cids.append(cand)
             cleanup_lease.pin(cand)
 
-        def _record_outcome(*, full_visible: str = "", error: BaseException | None = None, cancelled: bool = False) -> None:
+        def _record_outcome(*, full_visible: str = "", full_thinking: str = "", error: BaseException | None = None, cancelled: bool = False) -> None:
             record_and_log_outcome(
                 telemetry=telemetry,
                 telemetry_state=telemetry_state,
@@ -287,6 +287,7 @@ async def _execute_gemini_stream(
                 slow_wait_ms=_SLOW_WAIT_WARNING_MS,
                 slow_elapsed_ms=_SLOW_ELAPSED_WARNING_MS,
                 full_visible=full_visible,
+                full_thinking=full_thinking,
                 error=error,
                 cancelled=cancelled,
             )
@@ -837,7 +838,7 @@ async def _execute_gemini_stream(
                 tool_signatures=tool_signatures,
             )
 
-            _record_outcome(full_visible=full_visible)
+            _record_outcome(full_visible=full_visible, full_thinking=thought_acc.text)
             yield (
                 "done",
                 build_done_payload(
