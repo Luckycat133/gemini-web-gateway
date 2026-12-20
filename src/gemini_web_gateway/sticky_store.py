@@ -190,16 +190,19 @@ class _HttpChatCleanupLease:
         for cid in cleanup:
             self.pin(cid)
         self.closed = True
-        self.store._pending_cid_cleanup.update((self.owner, cid) for cid in cleanup)
+        if cleanup:
+            async with self.store._guard:
+                self.store._pending_cid_cleanup.update((self.owner, cid) for cid in cleanup)
         await self.release_cids(list(self.cids))
 
     async def release_cids(self, cids: list[str], *, cleanup: bool = False) -> None:
         owned_cids = set(cids) & self.cids
         if cleanup and owned_cids:
-            self.store._pending_cid_cleanup.update((self.owner, cid) for cid in owned_cids)
+            async with self.store._guard:
+                self.store._pending_cid_cleanup.update((self.owner, cid) for cid in owned_cids)
         targets = []
         for cid in owned_cids:
-            self.cids.remove(cid)
+            self.cids.discard(cid)
             if self.store._unpin_cid(self.owner, cid):
                 targets.append(cid)
         if targets:
@@ -307,6 +310,11 @@ class StickyChatStore:
         return _HttpChatCleanupLease(self, acct_key_fn())
 
     def _cid_protected(self, cid: str) -> bool:
+        if not cid:
+            return False
+        count = self._cid_pin_counts.get(cid)
+        if count is not None:
+            return count > 0
         return any(key[1] == cid for key in self._cid_pins)
 
     def _cleanup_cid_lock_locked(self, cid: str) -> None:
@@ -405,19 +413,23 @@ class StickyChatStore:
 
     @property
     def active_count(self) -> int:
-        return len(self._entries)
+        with self._sync_guard:
+            return len(self._entries)
 
     @property
     def chat_count(self) -> int:
-        return len(self._cid_counts)
+        with self._sync_guard:
+            return len(self._cid_counts)
 
     @property
     def hits(self) -> int:
-        return self._hits
+        with self._sync_guard:
+            return self._hits
 
     @property
     def misses(self) -> int:
-        return self._misses
+        with self._sync_guard:
+            return self._misses
 
     @property
     def idle_ttl_seconds(self) -> float:

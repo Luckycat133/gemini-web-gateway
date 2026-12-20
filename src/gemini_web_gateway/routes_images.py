@@ -122,13 +122,22 @@ async def _read_multipart_body_with_limit(
             return None, f"Multipart request exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)."
     chunks: list[bytes] = []
     total_bytes = 0
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        total_bytes += len(chunk)
-        if total_bytes > max_bytes:
-            return None, f"Multipart request exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)."
-        chunks.append(chunk)
+    stream = request.stream()
+    try:
+        async for chunk in stream:
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                return None, f"Multipart request exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)."
+            chunks.append(chunk)
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
     return b"".join(chunks), None
 
 
@@ -143,9 +152,11 @@ async def _parse_image_edit_request(
         )
         if size_err is not None or raw_body is None:
             return None, None, f"__413__:{size_err or 'Multipart request exceeds maximum size.'}"
-        msg = BytesParser(policy=email_default_policy).parsebytes(
-            f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + raw_body
-        )
+        try:
+            header_prefix = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+        except UnicodeEncodeError:
+            return None, None, "Invalid multipart Content-Type header."
+        msg = BytesParser(policy=email_default_policy).parsebytes(header_prefix + raw_body)
         if not msg.is_multipart():
             return None, None, "Malformed multipart/form-data request body."
         fields: dict[str, Any] = {}
@@ -434,7 +445,7 @@ def build_image_routes(
                 temp_paths: list[str] = []
                 for filename, data in images:
                     target = Path(tmp_dir) / filename
-                    target.write_bytes(data)
+                    await asyncio.to_thread(target.write_bytes, data)
                     temp_paths.append(str(target))
                 client = await init_client_fn()
                 async with limiter.slot(model=model, serialized=True) as slot_id:
