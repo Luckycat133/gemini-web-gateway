@@ -14,7 +14,7 @@
 - **Nano Banana 3 图像生成与编辑**：
   - `POST /v1/images/generations` — Gemini Web Mode `14`，支持 `size`、`aspect_ratio`（`1:1`、`9:16`、`3:4`、`4:3`、`16:9`）、`resolution`（`1K`/`2K`）与 `output_format`（`image`/`gif`）。
   - `POST /v1/images/edits` — 支持 `multipart/form-data`（`image` / `image[]`，最多 10 张图）与 JSON base64 / data URL。
-- **开放 Control Plane HTTP API v1**：内置 `/health`、`/v1/gateway/stats`、`/v1/gateway/queue`、`/v1/gateway/config`（支持热更新 `max_concurrency`、`max_queue`、`queue_timeout_seconds` 及自动批准配置）与 `/v1/gateway/logs`，驱动 [**Gemini Web Studio**](https://github.com/Luckycat133/gemini-web-app)（macOS SwiftUI 应用）并向社区 **Windows / Web / TUI** 客户端开放（见 [Control Plane 规范](https://github.com/Luckycat133/gemini-web-app/blob/main/docs/CONTROL_PLANE_SPEC.md)）。
+- **开放 Control Plane HTTP API v1**：内置 `/health`、`/v1/gateway/stats`、`/v1/gateway/queue`、`/v1/gateway/config`（支持热更新 `max_concurrency`、`max_queue`、`queue_timeout_seconds` 及自动批准配置）与 `/v1/gateway/logs`，驱动 [**Gemini Web Studio**](https://github.com/Luckycat133/gemini-web-app)（macOS SwiftUI 应用）并向社区 **Windows / Web / TUI** 客户端开放。
 - **纯本地与隐私优先**：仅绑定 `127.0.0.1`，零遥测、不记录提示词与 Cookie。
 
 ## 安装
@@ -58,9 +58,8 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:18090 ANTHROPIC_API_KEY=local claude
 - [**gemini-web-core**](https://github.com/Luckycat133/gemini-web-core) — 共享 Gemini Web 协议、认证与传输核心
 - [**gemini-auto-approver**](https://github.com/Luckycat133/gemini-auto-approver) — `Gemini.app` macOS 辅助功能确认卡片自动批准器
 
-## 路线图、贡献与安全
+## 贡献与安全
 
-- **生态路线图：** [ROADMAP.md](https://github.com/Luckycat133/gemini-web-app/blob/main/ROADMAP.md)
 - **参与贡献：** [CONTRIBUTING.md](CONTRIBUTING.md)
 - **安全与隐私：** [SECURITY.md](SECURITY.md)
 - **社区讨论与问答：** [Gemini Web Ecosystem Discussions](https://github.com/Luckycat133/gemini-web-app/discussions)

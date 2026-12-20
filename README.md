@@ -14,7 +14,7 @@ Local **Anthropic** (`/v1/messages`) and **OpenAI** (`/v1/chat/completions`, `/v
 - **Nano Banana 3 Image Generation & Editing**:
   - `POST /v1/images/generations` — Gemini Web Mode `14` with `size`, `aspect_ratio` (`1:1`, `9:16`, `3:4`, `4:3`, `16:9`), `resolution` (`1K`/`2K`), and `output_format` (`image`/`gif`).
   - `POST /v1/images/edits` — Supports both `multipart/form-data` (`image` / `image[]`, up to 10 images) and JSON base64/data URLs.
-- **Open Control Plane HTTP API v1**: Built-in `/health`, `/v1/gateway/stats`, `/v1/gateway/queue`, `/v1/gateway/config` (hot-reload `max_concurrency`, `max_queue`, `queue_timeout_seconds`, auto-approval controls), and `/v1/gateway/logs` — powering [**Gemini Web Studio**](https://github.com/Luckycat133/gemini-web-app) (macOS SwiftUI app) and open to community **Windows / Web / TUI** clients ([Control Plane Spec](https://github.com/Luckycat133/gemini-web-app/blob/main/docs/CONTROL_PLANE_SPEC.md)).
+- **Open Control Plane HTTP API v1**: Built-in `/health`, `/v1/gateway/stats`, `/v1/gateway/queue`, `/v1/gateway/config` (hot-reload `max_concurrency`, `max_queue`, `queue_timeout_seconds`, auto-approval controls), and `/v1/gateway/logs` — powering [**Gemini Web Studio**](https://github.com/Luckycat133/gemini-web-app) (macOS SwiftUI app) and open to community **Windows / Web / TUI** clients.
 - **Local-only & Privacy-first**: Binds to `127.0.0.1`, zero telemetry, zero prompt/cookie logging.
 
 ## Installation
@@ -55,14 +55,13 @@ A running watcher can still be waiting for authentication or a readable Mac wind
 
 ## Gemini Web Ecosystem
 
-- [**Gemini Web Studio** (`gemini-web-app`)](https://github.com/Luckycat133/gemini-web-app/releases/latest) — Native macOS SwiftUI desktop & menu bar control center ([source](https://github.com/Luckycat133/gemini-web-app)) + Open Control Plane API v1 Spec (`docs/CONTROL_PLANE_SPEC.md`) for Windows/Web/TUI clients
+- [**Gemini Web Studio** (`gemini-web-app`)](https://github.com/Luckycat133/gemini-web-app/releases/latest) — Native macOS SwiftUI desktop & menu bar control center ([source](https://github.com/Luckycat133/gemini-web-app)) for Windows/Web/TUI clients
 - [**gemini-web-mcp**](https://github.com/Luckycat133/gemini-web-mcp) — Official MCP Python SDK v2 server (8 tools) + account CLI
 - [**gemini-web-core**](https://github.com/Luckycat133/gemini-web-core) — Shared Gemini Web protocol, auth, and transport core
 - [**gemini-auto-approver**](https://github.com/Luckycat133/gemini-auto-approver) — macOS Accessibility auto-approver for Gemini.app confirmation cards
 
-## Roadmap, Contributing & Security
+## Contributing & Security
 
-- **Ecosystem Roadmap:** [ROADMAP.md](https://github.com/Luckycat133/gemini-web-app/blob/main/ROADMAP.md)
 - **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Security & Privacy:** [SECURITY.md](SECURITY.md)
 - **Discussions & Q&A:** [Gemini Web Ecosystem Discussions](https://github.com/Luckycat133/gemini-web-app/discussions)

@@ -33,6 +33,7 @@ from .sticky_store import StickyChatStore
 from .stream_execution import run_locked_stream_execution
 from .stream_filter import _StreamLease
 from .stream_helpers import prepare_sticky_prompt
+from .stream_telemetry import StreamTelemetryState
 from .telemetry import GatewayTelemetry
 
 logger = logging.getLogger(__name__)
@@ -146,7 +147,7 @@ async def _execute_gemini_stream(
             raise _StreamGenerateRateLimitedError(retry_after=max(1, int(cooldown_rem + 0.99)))
     ticket_id = limiter.reserve(endpoint=endpoint, model=model, thinking_level=thinking_level)
     cleanup_lease = store.cleanup_lease()
-    telemetry_state: dict[str, Any] = {}
+    telemetry_state: StreamTelemetryState = {"recorded": False}
     try:
         system_hash = _sha256_text(effective_system)
         fingerprints = [m.fingerprint for m in messages]

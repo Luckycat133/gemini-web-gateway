@@ -2,14 +2,63 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import logging
 import time
-from typing import Any
+from typing import Any, Protocol, TypedDict
 
 from .concurrency import _api_error_response_parts
+from .telemetry import GatewayTelemetry, RequestRecord
 
 logger = logging.getLogger(__name__)
+
+
+class StreamTelemetryState(TypedDict):
+    """Mutable single-shot telemetry guard shared across stream lifecycle paths."""
+
+    recorded: bool
+
+
+class RequestRecordFactory(Protocol):
+    """Constructor protocol for building sanitized stream telemetry records."""
+
+    def __call__(
+        self,
+        *,
+        id: str,
+        timestamp: float,
+        endpoint: str,
+        model: str,
+        thinking_level: str,
+        transport: str,
+        temporary: bool,
+        sticky_hit: bool,
+        tools_count: int,
+        tool_calls_count: int,
+        input_tokens_est: int,
+        output_tokens_est: int,
+        cached_tokens_est: int,
+        wait_ms: int,
+        elapsed_ms: int,
+        status: str,
+        error_type: str | None = None,
+        error_code: str | None = None,
+        retry_count: int = 0,
+        retry_reason: str | None = None,
+    ) -> RequestRecord: ...
+
+
+class TelemetryRecorder(Protocol):
+    """Recorder protocol compatible with GatewayTelemetry and test doubles."""
+
+    def record(
+        self,
+        record: RequestRecord,
+        *,
+        tool_amnesia_retries: int = 0,
+        canned_refusal_retries: int = 0,
+    ) -> None: ...
 
 
 def log_request_outcome(
@@ -93,9 +142,9 @@ def log_request_outcome(
 
 def record_stream_telemetry(
     *,
-    telemetry: Any,
-    telemetry_state: dict[str, bool],
-    request_record_cls: Any,
+    telemetry: TelemetryRecorder | GatewayTelemetry | None,
+    telemetry_state: StreamTelemetryState,
+    request_record_cls: RequestRecordFactory,
     ticket_id: str,
     endpoint: str,
     model: str,
@@ -107,7 +156,7 @@ def record_stream_telemetry(
     tool_calls: list[dict[str, Any]],
     total_input_tokens_est: int,
     cached_tokens: int,
-    estimate_tokens: Any,
+    estimate_tokens: Callable[[str], int],
     started: float,
     slot_acquired_at: float | None,
     retry_count: int,

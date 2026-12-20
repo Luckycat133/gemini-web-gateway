@@ -280,36 +280,32 @@ def build_gateway_routes(
     async def gateway_get_config(request: Request) -> JSONResponse:
         return JSONResponse(_gateway_config_payload(request))
 
+    def _invalid_config_request(message: str) -> JSONResponse:
+        return JSONResponse(
+            {"error": {"type": "invalid_request_error", "message": message}},
+            status_code=400,
+        )
+
     async def gateway_patch_config(request: Request) -> JSONResponse:
         try:
             body = await request.json()
         except Exception:
-            return JSONResponse(
-                {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}},
-                status_code=400,
-            )
+            return _invalid_config_request("Expected JSON object")
         if not isinstance(body, Mapping):
-            return JSONResponse(
-                {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}},
-                status_code=400,
-            )
+            return _invalid_config_request("Expected JSON object")
         max_conc: int | None = None
         if "max_concurrency" in body:
             raw_mc = body["max_concurrency"]
             if type(raw_mc) is not int or not (1 <= raw_mc <= 16):
-                return JSONResponse(
-                    {"error": {"type": "invalid_request_error", "message": "max_concurrency must be an integer between 1 and 16"}},
-                    status_code=400,
-                )
+                return _invalid_config_request("max_concurrency must be an integer between 1 and 16")
             max_conc = raw_mc
         update_mq = "max_queue" in body
         max_q: int | None = None
         if update_mq:
             raw_mq = body["max_queue"]
             if raw_mq is not None and (type(raw_mq) is not int or not (0 <= raw_mq <= 1000)):
-                return JSONResponse(
-                    {"error": {"type": "invalid_request_error", "message": "max_queue must be null (unbounded) or an integer between 0 and 1000"}},
-                    status_code=400,
+                return _invalid_config_request(
+                    "max_queue must be null (unbounded) or an integer between 0 and 1000"
                 )
             max_q = raw_mq
         q_timeout: float | None = None
@@ -322,28 +318,21 @@ def build_gateway_routes(
                 or raw_qt < 0
                 or raw_qt > 3600
             ):
-                return JSONResponse(
-                    {"error": {"type": "invalid_request_error", "message": "queue_timeout_seconds must be a finite number between 0 and 3600"}},
-                    status_code=400,
+                return _invalid_config_request(
+                    "queue_timeout_seconds must be a finite number between 0 and 3600"
                 )
             q_timeout = float(raw_qt)
         web_approvals: bool | None = None
         if "web_task_approvals_enabled" in body:
             raw_wa = body["web_task_approvals_enabled"]
             if type(raw_wa) is not bool:
-                return JSONResponse(
-                    {"error": {"type": "invalid_request_error", "message": "web_task_approvals_enabled must be a boolean"}},
-                    status_code=400,
-                )
+                return _invalid_config_request("web_task_approvals_enabled must be a boolean")
             web_approvals = raw_wa
         prefer_conv: bool | None = None
         if "task_prefer_conversation_allow" in body:
             raw_pc = body["task_prefer_conversation_allow"]
             if type(raw_pc) is not bool:
-                return JSONResponse(
-                    {"error": {"type": "invalid_request_error", "message": "task_prefer_conversation_allow must be a boolean"}},
-                    status_code=400,
-                )
+                return _invalid_config_request("task_prefer_conversation_allow must be a boolean")
             prefer_conv = raw_pc
         limiter.configure(
             max_concurrent=max_conc,

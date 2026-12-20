@@ -286,3 +286,161 @@ def test_telemetry_recent_requests_snapshot_and_filters() -> None:
     assert stats["totals"]["requests_total"] == 4
     assert stats["totals"]["requests_ok"] == 3
     assert stats["totals"]["requests_failed"] == 1
+
+
+def test_record_stream_telemetry_single_shot_and_states() -> None:
+    from gemini_web_gateway.protocol import _estimate_tokens
+    from gemini_web_gateway.stream_telemetry import record_stream_telemetry
+
+    telemetry = GatewayTelemetry(max_recent=10)
+    state: dict[str, bool] = {}
+    now = 1000.0
+
+    wait_ms, elapsed_ms, transport = record_stream_telemetry(
+        telemetry=telemetry,
+        telemetry_state=state,
+        request_record_cls=RequestRecord,
+        ticket_id="t-1",
+        endpoint="/v1/chat/completions",
+        model="gemini-4-helium",
+        thinking_level="low",
+        used_process_session=True,
+        used_temporary=False,
+        sticky_hit=True,
+        tools_count=1,
+        tool_calls=[{"name": "bash"}],
+        total_input_tokens_est=100,
+        cached_tokens=40,
+        estimate_tokens=_estimate_tokens,
+        started=now - 0.5,
+        slot_acquired_at=now - 0.4,
+        retry_count=0,
+        last_retry_reason=None,
+        tool_amnesia_retries=0,
+        canned_refusal_retries=0,
+        full_visible="hello world",
+    )
+    assert state["recorded"] is True
+    assert transport == "process_session"
+    assert wait_ms >= 0 and elapsed_ms >= 0
+    assert telemetry.stats_snapshot()["totals"]["requests_total"] == 1
+
+    # Second call with same telemetry_state must be a no-op (single-shot guard).
+    record_stream_telemetry(
+        telemetry=telemetry,
+        telemetry_state=state,
+        request_record_cls=RequestRecord,
+        ticket_id="t-1-dup",
+        endpoint="/v1/chat/completions",
+        model="gemini-4-helium",
+        thinking_level="low",
+        used_process_session=True,
+        used_temporary=False,
+        sticky_hit=True,
+        tools_count=1,
+        tool_calls=[],
+        total_input_tokens_est=100,
+        cached_tokens=40,
+        estimate_tokens=_estimate_tokens,
+        started=now - 0.5,
+        slot_acquired_at=now - 0.4,
+        retry_count=0,
+        last_retry_reason=None,
+        tool_amnesia_retries=0,
+        canned_refusal_retries=0,
+        cancelled=True,
+    )
+    assert telemetry.stats_snapshot()["totals"]["requests_total"] == 1
+
+
+def test_gateway_patch_config_400_envelopes() -> None:
+    import asyncio
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from gemini_web_gateway.concurrency import _ConcurrencyLimiter
+    from gemini_web_gateway.routes_gateway import build_gateway_routes
+    from gemini_web_gateway.sticky_store import StickyChatStore
+
+    routes = build_gateway_routes(
+        store=StickyChatStore(idle_ttl_seconds=60.0),
+        limiter=_ConcurrencyLimiter(max_concurrent=2),
+        telemetry=GatewayTelemetry(max_recent=10),
+        media_dir=Path("/tmp"),
+    )
+    patch_route = next(
+        r
+        for r in routes
+        if getattr(r, "path", None) == "/v1/gateway/config" and "PATCH" in getattr(r, "methods", set())
+    )
+
+    async def _call(raw_body: bytes) -> tuple[int, dict[str, object]]:
+        sent = False
+
+        async def receive() -> dict[str, object]:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        scope = {
+            "type": "http",
+            "method": "PATCH",
+            "path": "/v1/gateway/config",
+            "headers": [],
+            "app": SimpleNamespace(state=SimpleNamespace()),
+        }
+        resp = await patch_route.endpoint(Request(scope, receive))
+        return resp.status_code, json.loads(resp.body)
+
+    for bad_body in (
+        b"not-json",
+        b'{"max_concurrency": 0}',
+        b'{"max_concurrency": true}',
+        b'{"max_queue": 1001}',
+        b'{"queue_timeout_seconds": -1}',
+        b'{"web_task_approvals_enabled": "yes"}',
+        b'{"task_prefer_conversation_allow": 1}',
+    ):
+        status, payload = asyncio.run(_call(bad_body))
+        assert status == 400
+        assert payload["error"]["type"] == "invalid_request_error"
+        assert isinstance(payload["error"]["message"], str) and payload["error"]["message"]
+
+
+def test_stream_execution_helper_contracts() -> None:
+    from gemini_web_gateway.stream_helpers import (
+        build_done_payload,
+        record_emitted_text,
+        record_emitted_tool,
+    )
+
+    emitted_blocks: list[dict[str, object]] = []
+    tool_calls: list[dict[str, object]] = []
+
+    record_emitted_text(emitted_blocks, "hi ")
+    record_emitted_text(emitted_blocks, "there")
+    assert emitted_blocks == [{"type": "text", "text": "hi there"}]
+
+    tool_call = {"id": "call_1", "name": "read", "input": {"path": "README.md"}}
+    tool_calls.append(tool_call)
+    record_emitted_tool(emitted_blocks, tool_call)
+    assert emitted_blocks[-1] == {
+        "type": "tool_use",
+        "id": "call_1",
+        "name": "read",
+        "input": {"path": "README.md"},
+    }
+
+    done = build_done_payload(
+        cid="c_1",
+        saved_images=[],
+        full_visible="hi there",
+        thinking_text="",
+        tool_calls=tool_calls,
+        emitted_blocks=emitted_blocks,
+    )
+    assert isinstance(done, dict)
+    assert done.get("chat_id") == "c_1"
+    assert done.get("text") == "hi there"

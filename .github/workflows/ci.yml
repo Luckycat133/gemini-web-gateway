@@ -45,7 +45,7 @@ jobs:
         continue-on-error: true
         run: |
           test -f src/gemini_web_gateway/py.typed
-          python -m mypy --ignore-missing-imports src || true
+          python -m mypy --ignore-missing-imports src
 
   test:
     name: Tests / Python ${{ matrix.python-version }}
