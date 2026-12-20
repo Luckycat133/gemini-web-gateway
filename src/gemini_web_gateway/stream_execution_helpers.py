@@ -43,6 +43,7 @@ class StreamExecutionState:
     completed_failure_retries: int = 0
     canned_refusal_retries: int = 0
     tool_amnesia_retry_count: int = 0
+    # Mirror of canned_refusal_retries kept for telemetry/record_and_log_outcome reporting.
     canned_refusal_retry_count: int = 0
     last_retry_reason: str | None = None
 

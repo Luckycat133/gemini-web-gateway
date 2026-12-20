@@ -37,6 +37,20 @@ from .stream_filter import _iter_with_keepalive
 from .telemetry import GatewayTelemetry, RequestRecord
 
 
+def _anthropic_error_response(
+    message: str,
+    *,
+    error_type: str = "invalid_request_error",
+    status_code: int = 400,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        {"type": "error", "error": {"type": error_type, "message": message}},
+        status_code=status_code,
+        headers=headers,
+    )
+
+
 def build_anthropic_routes(
     *,
     store: StickyChatStore,
@@ -57,11 +71,11 @@ def build_anthropic_routes(
     async def count_tokens(request: Request) -> JSONResponse:
         body_map, err_resp = await read_json_object(request, True)
         if err_resp is not None or body_map is None:
-            return err_resp or JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "Expected JSON object"}}, status_code=400)
+            return err_resp or _anthropic_error_response("Expected JSON object")
         try:
             sys_text, msgs = _prepare_conversation(body_map)
         except ValueError as exc:
-            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}, status_code=400)
+            return _anthropic_error_response(str(exc))
         tools, choice_mode = _extract_tools(body_map)
         effective_system = "\n\n".join(p for p in (sys_text, _format_tools_instructions(tools, choice_mode)) if p)
         total = _estimate_tokens(effective_system) + sum(_estimate_tokens(m.text) for m in msgs)
@@ -70,16 +84,13 @@ def build_anthropic_routes(
     async def anthropic_messages(request: Request) -> Response:
         body, err_resp = await read_json_object(request, True)
         if err_resp is not None or body is None:
-            return err_resp or JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "Expected JSON object"}}, status_code=400)
+            return err_resp or _anthropic_error_response("Expected JSON object")
         try:
             system_text, messages = _prepare_conversation(body)
         except ValueError as exc:
-            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}, status_code=400)
+            return _anthropic_error_response(str(exc))
         if not messages:
-            return JSONResponse(
-                {"type": "error", "error": {"type": "invalid_request_error", "message": "messages must not be empty"}},
-                status_code=400,
-            )
+            return _anthropic_error_response("messages must not be empty")
         tools, choice_mode = _extract_tools(body)
         tools_prompt = _format_tools_instructions(tools, choice_mode)
         effective_system = "\n\n".join(p for p in (system_text, tools_prompt) if p)
@@ -318,10 +329,7 @@ def build_anthropic_routes(
                 elif kind == "done" and isinstance(payload, dict):
                     done_info = payload
         except asyncio.CancelledError:
-            return JSONResponse(
-                {"type": "error", "error": {"type": "client_cancelled", "message": "Client disconnected before completion."}},
-                status_code=499,
-            )
+            return _anthropic_error_response("Client disconnected before completion.", error_type="client_cancelled", status_code=499)
         except Exception as err:
             code, error_body, err_hdrs = chat_error(err, True)
             if not getattr(events, "telemetry_recorded", False):

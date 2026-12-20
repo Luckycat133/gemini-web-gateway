@@ -254,6 +254,20 @@ def _enter_image_scope(
     return scope_factory(**kwargs)
 
 
+def _openai_error_response(
+    message: str,
+    *,
+    error_type: str = "invalid_request_error",
+    status_code: int = 400,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"message": message, "type": error_type}},
+        status_code=status_code,
+        headers=headers,
+    )
+
+
 def build_image_routes(
     *,
     limiter: _ConcurrencyLimiter,
@@ -267,13 +281,13 @@ def build_image_routes(
     async def openai_images_generations(request: Request) -> JSONResponse:
         body, err_resp = await read_json_object(request, False)
         if err_resp is not None or body is None:
-            return err_resp or JSONResponse({"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400)
+            return err_resp or _openai_error_response("Expected JSON object")
         raw_prompt = str(body.get("prompt") or "").strip()
         if not raw_prompt:
-            return JSONResponse({"error": {"message": "prompt must not be empty", "type": "invalid_request_error"}}, status_code=400)
+            return _openai_error_response("prompt must not be empty")
         aspect_ratio, resolution, output_format, opt_err = _parse_image_generation_options(body)
         if opt_err is not None:
-            return JSONResponse({"error": {"message": opt_err, "type": "invalid_request_error"}}, status_code=400)
+            return _openai_error_response(opt_err)
         prompt = (
             f"Generate a GIF: {raw_prompt}"
             if output_format == "gif"
@@ -305,7 +319,7 @@ def build_image_routes(
                     )
         except Exception as err:
             code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
-            return JSONResponse({"error": {"message": msg, "type": err_type}}, status_code=code, headers=err_hdrs)
+            return _openai_error_response(msg, error_type=err_type, status_code=code, headers=err_hdrs)
         save_images_fn = _http_api_attr("_save_generated_images", _save_generated_images)
         saved = await save_images_fn(response, client, media_dir, base_url)
         cid = extract_remote_chat_id(response)
@@ -342,7 +356,7 @@ def build_image_routes(
             )
         aspect_ratio, resolution, output_format, opt_err = _parse_image_generation_options(fields)
         if opt_err is not None:
-            return JSONResponse({"error": {"message": opt_err, "type": "invalid_request_error"}}, status_code=400)
+            return _openai_error_response(opt_err)
         if output_format == "gif":
             prefix = (
                 "Edit the first attached image using the other images as references to create an animated GIF: "
@@ -389,7 +403,7 @@ def build_image_routes(
                         )
         except Exception as err:
             code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
-            return JSONResponse({"error": {"message": msg, "type": err_type}}, status_code=code, headers=err_hdrs)
+            return _openai_error_response(msg, error_type=err_type, status_code=code, headers=err_hdrs)
         save_images_fn = _http_api_attr("_save_generated_images", _save_generated_images)
         saved = await save_images_fn(response, client, media_dir, base_url)
         cid = extract_remote_chat_id(response)

@@ -174,19 +174,31 @@ class _GatewayAuthMiddleware:
             if auth_header.lower().startswith("bearer "):
                 candidate = auth_header[7:].strip()
         if not candidate or not any(hmac.compare_digest(candidate, expected) for expected in keys):
-            resp = JSONResponse(
-                {
-                    "error": {
-                        "type": "authentication_error",
-                        "message": "Invalid or missing gateway API key",
-                    }
-                },
+            resp = _json_error_response(
+                "Invalid or missing gateway API key",
                 status_code=401,
+                error_type="authentication_error",
                 headers={"WWW-Authenticate": "Bearer"},
             )
             await resp(scope, receive, send)
             return
         await self.app(scope, receive, send)
+
+
+def _json_error_response(
+    message: str,
+    *,
+    status_code: int = 400,
+    error_type: str | None = None,
+    code: str | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    if error_type is None:
+        return JSONResponse({"error": message}, status_code=status_code, headers=headers)
+    err_obj: dict[str, Any] = {"type": error_type, "message": message}
+    if code is not None:
+        err_obj["code"] = code
+    return JSONResponse({"error": err_obj}, status_code=status_code, headers=headers)
 
 
 def build_gateway_routes(
@@ -281,10 +293,9 @@ def build_gateway_routes(
         return JSONResponse(_gateway_config_payload(request))
 
     def _invalid_config_request(message: str) -> JSONResponse:
-        return JSONResponse(
-            {"error": {"type": "invalid_request_error", "message": message}},
-            status_code=400,
-        )
+        return _json_error_response(message, status_code=400, error_type="invalid_request_error")
+
+
 
     async def gateway_patch_config(request: Request) -> JSONResponse:
         try:
@@ -420,10 +431,7 @@ def build_gateway_routes(
                 or (canonical_base and item_id == f"gemini-4-{canonical_base}")
             ):
                 return JSONResponse(dict(item))
-        return JSONResponse(
-            {"error": {"type": "invalid_request_error", "message": f"Model '{raw_id}' not found", "code": "model_not_found"}},
-            status_code=404,
-        )
+        return _json_error_response(f"Model '{raw_id}' not found", status_code=404, error_type="invalid_request_error", code="model_not_found")
 
     async def quota(_request: Request) -> JSONResponse:
         get_client_fn = _http_api_attr("get_gemini_client", get_gemini_client)
@@ -438,10 +446,10 @@ def build_gateway_routes(
     async def get_media(request: Request) -> Response:
         name = request.path_params.get("filename", "")
         if not _SAFE_MEDIA_NAME.fullmatch(name):
-            return JSONResponse({"error": "Invalid filename"}, status_code=400)
+            return _json_error_response("Invalid filename", status_code=400)
         target = (media_dir / name).resolve()
         if target.parent != media_dir.resolve() or not target.is_file():
-            return JSONResponse({"error": "Media not found"}, status_code=404)
+            return _json_error_response("Media not found", status_code=404)
         return FileResponse(target)
 
     return [
