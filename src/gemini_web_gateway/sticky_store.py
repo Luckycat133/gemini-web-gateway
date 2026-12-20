@@ -522,12 +522,12 @@ class StickyChatStore:
             if acquired:
                 lock.release()
             async with self._guard:
-                    remaining = self._cid_lock_users.get(chat_id, 1) - 1
-                    if remaining <= 0:
-                        self._cid_lock_users.pop(chat_id, None)
-                        self._cleanup_cid_lock_locked(chat_id)
-                    else:
-                        self._cid_lock_users[chat_id] = remaining
+                remaining = self._cid_lock_users.get(chat_id, 1) - 1
+                if remaining <= 0:
+                    self._cid_lock_users.pop(chat_id, None)
+                    self._cleanup_cid_lock_locked(chat_id)
+                else:
+                    self._cid_lock_users[chat_id] = remaining
 
     @asynccontextmanager
     async def request_scope(
@@ -562,11 +562,13 @@ class StickyChatStore:
             if acquired:
                 lock.release()
             async with self._guard:
-                _, users = self._request_locks[key]
-                if users == 1:
-                    self._request_locks.pop(key)
-                else:
-                    self._request_locks[key] = (lock, users - 1)
+                entry = self._request_locks.get(key)
+                if entry is not None:
+                    lock_obj, users = entry
+                    if users <= 1:
+                        self._request_locks.pop(key, None)
+                    else:
+                        self._request_locks[key] = (lock_obj, users - 1)
 
     async def record(
         self,

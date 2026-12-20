@@ -6,6 +6,7 @@
 - Add CLI port (`1..65535`) validation and bounded/safe telemetry & log rotation hygiene.
 - Harden CI workflow triggers (`refactor/*`), concurrency cancellation, explicit read permissions, and blocking `mypy` type checking.
 - Deduplicate tool JSON serialization, align retry counters/config rollback, harden sticky-store eviction/reservations, and move cleanup off async `finally` blocks (`d0cb3a3`, `493c1b2`, `135483e`, `6039bc9`).
+- Note `gemini-web-core>=0.1.22,<0.2` baseline parity in `pyproject.toml` and pin `gemini-auto-approver` (`@v0.1.7`) / `gemini-web-core` (`@v0.1.22`) in `.github/workflows/ci.yml` with `0.1.28` release parity.
 
 ## 0.1.28 (2026-12-19)
 
