@@ -593,7 +593,9 @@ class StickyChatStore:
                 oldest = self._entries.pop(oldest_key)
                 if oldest.chat_id:
                     self._remove_key_tracking_locked(oldest_key, oldest.chat_id, evict_cids)
-        if cid and not self._cid_protected(cid):
+        async with self._guard:
+            should_schedule_cleanup = bool(cid and not self._cid_protected(cid))
+        if should_schedule_cleanup:
             schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
             with suppress(Exception):
                 schedule_fn(

@@ -118,7 +118,7 @@ def rotate_gateway_log_if_needed(
                 stream.flush()
                 fd = stream.fileno()
                 fd_st = os.fstat(fd)
-                if fd_st.st_dev == st.st_dev and fd_st.st_ino == st.st_ino:
+                if stat.S_ISREG(fd_st.st_mode) and fd_st.st_dev == st.st_dev and fd_st.st_ino == st.st_ino:
                     os.ftruncate(fd, 0)
                     os.lseek(fd, 0, os.SEEK_SET)
             except (OSError, ValueError, AttributeError):

@@ -83,7 +83,7 @@ async def _await_or_disconnect(
                 task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await task
-            if on_cancel_result is not None and task.done() and not task.cancelled() and task.exception() is None:
+            elif on_cancel_result is not None and not task.cancelled() and task.exception() is None:
                 with suppress(Exception):
                     on_cancel_result(task.result())
             raise

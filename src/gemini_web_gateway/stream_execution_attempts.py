@@ -130,9 +130,7 @@ def strip_post_emission_text_suffix(
     cleaned_piece, stripped_err = _strip_transient_generation_failure_suffix(piece_str)
     if stripped_err is not None:
         attempt.post_emission_failure_reason = stripped_err[:120]
-        if not cleaned_piece:
-            return None
-        return cleaned_piece
+        return cleaned_piece or None
     return piece_str
 
 
