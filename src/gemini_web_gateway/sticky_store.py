@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import sys
+import threading
 import time
 from typing import Any
 
@@ -235,6 +236,7 @@ class StickyChatStore:
         self._hits = 0
         self._misses = 0
         self._guard = asyncio.Lock()
+        self._sync_guard = threading.Lock()
 
     def _uncertain_fence_ttl(self) -> float:
         if self._uncertain_fence_ttl_override is not None:
@@ -282,10 +284,14 @@ class StickyChatStore:
 
     def mark_spilled(self, cid: str | None) -> None:
         if cid:
-            self._spilled_cids.add(cid)
+            with self._sync_guard:
+                self._spilled_cids.add(cid)
 
     def was_spilled(self, cid: str | None) -> bool:
-        return bool(cid and cid in self._spilled_cids)
+        if not cid:
+            return False
+        with self._sync_guard:
+            return cid in self._spilled_cids
 
     def cleanup_lease(self) -> _HttpChatCleanupLease:
         acct_key_fn = _http_api_attr("current_account_key", current_account_key)
@@ -381,11 +387,12 @@ class StickyChatStore:
     def lock_for(self, chat_id: str | None) -> asyncio.Lock:
         if not chat_id:
             return asyncio.Lock()
-        lock = self._cid_locks.get(chat_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._cid_locks[chat_id] = lock
-        return lock
+        with self._sync_guard:
+            lock = self._cid_locks.get(chat_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._cid_locks[chat_id] = lock
+            return lock
 
     @property
     def active_count(self) -> int:

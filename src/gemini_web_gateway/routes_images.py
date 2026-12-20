@@ -19,12 +19,10 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from gemini_web_core.client_wrapper import initialize_client
-from gemini_web_core.utils import extract_remote_chat_id
 
 from .concurrency import _ConcurrencyLimiter, _api_error_response_parts
-from .protocol import _save_generated_images, _resolve_model_and_thinking
+from .protocol import _resolve_model_and_thinking
 from .routes_gateway import _temporary_chat_enabled
-from .sticky_store import _cleanup_chat_ids
 
 _IMAGE_SIZE_MAP: dict[str, tuple[str | None, str | None]] = {
     "1024x1024": ("1:1", "1K"),
@@ -108,15 +106,42 @@ def _decode_image_b64(raw: str) -> tuple[bytes | None, str | None]:
     return data, None
 
 
+async def _read_multipart_body_with_limit(
+    request: Request,
+    *,
+    max_bytes: int,
+) -> tuple[bytes | None, str | None]:
+    content_length_header = request.headers.get("content-length")
+    if content_length_header:
+        try:
+            content_length = int(content_length_header.strip())
+        except ValueError:
+            content_length = None
+        if content_length is not None and content_length > max_bytes:
+            return None, f"Multipart request exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)."
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            return None, f"Multipart request exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)."
+        chunks.append(chunk)
+    return b"".join(chunks), None
+
+
 async def _parse_image_edit_request(
     request: Request,
 ) -> tuple[dict[str, Any] | None, list[tuple[str, bytes]] | None, str | None]:
     content_type = (request.headers.get("content-type") or "").strip()
     ct_lower = content_type.lower()
     if ct_lower.startswith("multipart/form-data"):
-        raw_body = await request.body()
-        if len(raw_body) > _MAX_EDIT_BODY_BYTES:
-            return None, None, f"Multipart request exceeds maximum size ({_MAX_EDIT_BODY_BYTES // (1024 * 1024)} MiB)."
+        raw_body, size_err = await _read_multipart_body_with_limit(
+            request, max_bytes=_MAX_EDIT_BODY_BYTES
+        )
+        if size_err is not None or raw_body is None:
+            return None, None, f"__413__:{size_err or 'Multipart request exceeds maximum size.'}"
         msg = BytesParser(policy=email_default_policy).parsebytes(
             f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + raw_body
         )
@@ -228,6 +253,40 @@ def _parse_image_generation_options(
     return aspect_ratio, resolution, output_format, None
 
 
+async def _finalize_image_response(
+    response: Any,
+    client: Any,
+    media_dir: Path,
+    base_url: str,
+    *,
+    response_format: Any,
+    now_ts: int,
+) -> JSONResponse:
+    from gemini_web_core.utils import extract_remote_chat_id
+
+    from .protocol import _save_generated_images
+    from .sticky_store import _cleanup_chat_ids
+
+    save_images_fn = _http_api_attr("_save_generated_images", _save_generated_images)
+    saved = await save_images_fn(response, client, media_dir, base_url)
+    cid = extract_remote_chat_id(response)
+    if cid:
+        cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
+        await cleanup_fn([cid], retry_delay=1.5)
+    if not saved:
+        return JSONResponse(
+            {"error": {"message": getattr(response, "text", None) or "No image generated"}},
+            status_code=502,
+        )
+    items: list[dict[str, str]] = []
+    for entry in saved:
+        item: dict[str, str] = {"url": entry["url"]}
+        if response_format == "b64_json":
+            item["b64_json"] = base64.b64encode(Path(entry["local_path"]).read_bytes()).decode("ascii")
+        items.append(item)
+    return JSONResponse({"created": now_ts, "data": items})
+
+
 def _enter_image_scope(
     client: Any,
     *,
@@ -320,21 +379,14 @@ def build_image_routes(
         except Exception as err:
             code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
             return _openai_error_response(msg, error_type=err_type, status_code=code, headers=err_hdrs)
-        save_images_fn = _http_api_attr("_save_generated_images", _save_generated_images)
-        saved = await save_images_fn(response, client, media_dir, base_url)
-        cid = extract_remote_chat_id(response)
-        if cid:
-            cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
-            await cleanup_fn([cid], retry_delay=1.5)
-        if not saved:
-            return JSONResponse({"error": {"message": getattr(response, "text", None) or "No image generated"}}, status_code=502)
-        items: list[dict[str, str]] = []
-        for entry in saved:
-            item: dict[str, str] = {"url": entry["url"]}
-            if body.get("response_format") == "b64_json":
-                item["b64_json"] = base64.b64encode(Path(entry["local_path"]).read_bytes()).decode("ascii")
-            items.append(item)
-        return JSONResponse({"created": int(time_mod_fn().time()), "data": items})
+        return await _finalize_image_response(
+            response,
+            client,
+            media_dir,
+            base_url,
+            response_format=body.get("response_format"),
+            now_ts=int(time_mod_fn().time()),
+        )
 
     async def openai_images_edits(request: Request) -> JSONResponse:
         fields, images, parse_err = await _parse_image_edit_request(request)
@@ -404,24 +456,14 @@ def build_image_routes(
         except Exception as err:
             code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
             return _openai_error_response(msg, error_type=err_type, status_code=code, headers=err_hdrs)
-        save_images_fn = _http_api_attr("_save_generated_images", _save_generated_images)
-        saved = await save_images_fn(response, client, media_dir, base_url)
-        cid = extract_remote_chat_id(response)
-        if cid:
-            cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
-            await cleanup_fn([cid], retry_delay=1.5)
-        if not saved:
-            return JSONResponse(
-                {"error": {"message": getattr(response, "text", None) or "No image generated"}},
-                status_code=502,
-            )
-        items: list[dict[str, str]] = []
-        for entry in saved:
-            item: dict[str, str] = {"url": entry["url"]}
-            if fields.get("response_format") == "b64_json":
-                item["b64_json"] = base64.b64encode(Path(entry["local_path"]).read_bytes()).decode("ascii")
-            items.append(item)
-        return JSONResponse({"created": int(time_mod_fn().time()), "data": items})
+        return await _finalize_image_response(
+            response,
+            client,
+            media_dir,
+            base_url,
+            response_format=fields.get("response_format"),
+            now_ts=int(time_mod_fn().time()),
+        )
 
     return [
         Route("/v1/images/generations", openai_images_generations, methods=["POST"]),

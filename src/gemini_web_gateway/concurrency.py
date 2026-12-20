@@ -469,7 +469,11 @@ class _ConcurrencyLimiter:
             return await init_fn()
 
     async def close(self) -> None:
-        return None
+        """Reset transient limiter state on shutdown without blocking on active slots."""
+        self._sg_cooldown_until = 0.0
+        self._sg_pace_until = 0.0
+        self._ps_cooldown_until = 0.0
+        self._ps_heavy_pace_until = 0.0
 
     @asynccontextmanager
     async def slot(

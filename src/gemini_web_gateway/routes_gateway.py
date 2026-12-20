@@ -143,7 +143,7 @@ def gateway_runtime_summary() -> dict[str, Any]:
         "process_session_models": sorted(process_session_models()) if process_session_enabled() else [],
         "process_session_max_prompt_bytes": _ps_max_prompt_bytes(),
         "auth_required": bool(_gateway_api_keys()),
-        "cors_origins": _cors_origins(),
+        "cors_origins": _cors_policy()[2],
     }
 
 
@@ -385,6 +385,11 @@ def build_gateway_routes(
                 )
                 set_task_prefer_conversation_allow(prev_prefer_conv)
                 set_web_task_approvals_enabled(prev_web_approvals)
+                current_watcher = getattr(request.app.state, "approval_task", None)
+                if current_watcher is not None and current_watcher is not prev_watcher and not current_watcher.done():
+                    current_watcher.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await current_watcher
                 request.app.state.approval_task = prev_watcher
                 raise
         return JSONResponse(_gateway_config_payload(request))
