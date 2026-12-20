@@ -238,11 +238,18 @@ class StickyChatStore:
         self._misses = 0
         self._guard = asyncio.Lock()
         self._sync_guard = threading.Lock()
+        self._cached_uncertain_ttl: tuple[float, float] | None = None
 
     def _uncertain_fence_ttl(self) -> float:
         if self._uncertain_fence_ttl_override is not None:
             return self._uncertain_fence_ttl_override
-        return _uncertain_fence_ttl_seconds()
+        now = _time_mod().monotonic()
+        cached = self._cached_uncertain_ttl
+        if cached is not None and now - cached[1] < 1.0:
+            return cached[0]
+        ttl = _uncertain_fence_ttl_seconds()
+        self._cached_uncertain_ttl = (ttl, now)
+        return ttl
 
     def _get_uncertain_request_locked(self, key: tuple[Any, ...]) -> str | None:
         entry = self._uncertain_requests.get(key)

@@ -240,7 +240,7 @@ def create_app() -> Starlette:
                 try:
                     from .cli import rotate_gateway_log_if_needed
 
-                    rotate_gateway_log_if_needed()
+                    await asyncio.to_thread(rotate_gateway_log_if_needed)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Gateway log rotation failed: %s", exc)
 

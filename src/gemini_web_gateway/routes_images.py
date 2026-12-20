@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 from collections.abc import Awaitable, Callable, Mapping
@@ -282,7 +283,8 @@ async def _finalize_image_response(
     for entry in saved:
         item: dict[str, str] = {"url": entry["url"]}
         if response_format == "b64_json":
-            item["b64_json"] = base64.b64encode(Path(entry["local_path"]).read_bytes()).decode("ascii")
+            raw_bytes = await asyncio.to_thread(Path(entry["local_path"]).read_bytes)
+            item["b64_json"] = base64.b64encode(raw_bytes).decode("ascii")
         items.append(item)
     return JSONResponse({"created": now_ts, "data": items})
 
