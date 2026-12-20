@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.29 (2026-12-20)
+
+- **Sticky Prompt-Cache & Latency Optimizations (Zero Concurrency Changes):**
+  - **Additive-tool sticky matching (`sticky_store.py`, `stream_prompt_prep.py`, `stream_runner.py`):** Preserve sticky server-chat hits when clients add new tools mid-session (e.g. Claude Code `ToolSearch`), injecting only `Newly available tools for this session:` in the delta prompt while strictly missing if tools are removed or modified; track multi-branch base entries and raise per-chat checkpoints from `4` to `8`.
+  - **Volatile header normalization & tool signature caching (`tool_protocol.py`, `protocol.py`):** Strip volatile `x-anthropic-billing-header` and `claude-mem` observer-outage counter lines when computing sticky hashes, and memoize `_format_tool_signature_from_json` (`lru_cache(256)`).
+  - **Lazy `fresh_prompt` & non-blocking remote chat cleanup:** Skip building full multi-turn `fresh_prompt` strings on sticky hits unless `retry_fresh` fires, and dispatch remote chat cleanup via tracked background tasks (with bounded shutdown drain) instead of blocking the request hot path.
+- **Refusal Hardening & Modular Stream Split:**
+  - Harden `refusal_detector.py` against `claude-mem` outage echoes and `default_api:*` tool-amnesia phrases, and split `stream_helpers.py` / `stream_policy.py` into `stream_prompt_prep.py` and `stream_outcome.py`.
+
 ## 0.1.28 (2026-12-19)
 
 - **P0 — Stop 3× repeated upstream error leaks after tool emission & harden sticky-chat eviction:**
