@@ -280,22 +280,23 @@ def build_openai_routes(
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
         message: dict[str, Any] = {"role": "assistant", "content": final_text if (final_text or not done_tools) else None}
         if done_tools:
+            serialized_tools: list[tuple[dict[str, Any], str]] = [
+                (call, json.dumps(call["input"], ensure_ascii=False)) for call in done_tools
+            ]
             message["tool_calls"] = [
                 {
                     "id": call["id"],
                     "type": "function",
-                    "function": {"name": call["name"], "arguments": json.dumps(call["input"], ensure_ascii=False)},
+                    "function": {"name": call["name"], "arguments": args_json},
                 }
-                for call in done_tools
+                for call, args_json in serialized_tools
             ]
-        if done_info.get("thinking"):
-            message["reasoning_content"] = done_info["thinking"]
-        if done_info.get("images"):
-            message["images"] = done_info["images"]
+            comp_tokens = _estimate_tokens(final_text) + sum(
+                _estimate_tokens(args_json) for _call, args_json in serialized_tools
+            )
+        else:
+            comp_tokens = _estimate_tokens(final_text)
         finish_reason = "tool_calls" if done_tools else "stop"
-        comp_tokens = _estimate_tokens(final_text) + sum(
-            _estimate_tokens(json.dumps(call["input"], ensure_ascii=False)) for call in done_tools
-        )
         return JSONResponse(
             {
                 "id": req_id,

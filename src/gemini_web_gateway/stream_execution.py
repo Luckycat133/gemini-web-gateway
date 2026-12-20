@@ -451,7 +451,6 @@ async def run_locked_stream_execution(
                                         exec_state.completed_failure_error = candidate_visible
                                         exec_state.completed_failure_retries += 1
                                     else:
-                                        exec_state.canned_refusal_retries += 1
                                         if failure_decision.retry_kind == "tool_amnesia":
                                             exec_state.tool_amnesia_retry_count += 1
                                         else:

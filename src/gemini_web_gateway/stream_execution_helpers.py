@@ -49,6 +49,7 @@ class StreamExecutionState:
         """Return total retries performed across all retry categories."""
         return (
             self.canned_refusal_retries
+            + self.tool_amnesia_retry_count
             + self.completed_failure_retries
             + self.code_1095_retries
             + (1 if self.continuation_retried else 0)

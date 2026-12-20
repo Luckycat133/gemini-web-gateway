@@ -452,9 +452,9 @@ def _format_tool_use_snippet(name: str, args_value: Any) -> str:
         except Exception:
             inp = args_value.strip() or "{}"
     elif isinstance(args_value, Mapping):
-        inp = json.dumps(dict(args_value), ensure_ascii=False, sort_keys=True)
+        inp = json.dumps(dict(args_value), ensure_ascii=False, sort_keys=True) if args_value else "{}"
     else:
-        inp = json.dumps({}, ensure_ascii=False, sort_keys=True)
+        inp = "{}"
     return f"[tool_use:{name}] {inp}"
 
 

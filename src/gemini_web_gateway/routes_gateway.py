@@ -367,7 +367,7 @@ def build_gateway_routes(
                     if web_approvals:
                         if current_watcher is not None and not current_watcher.done():
                             pass
-                        elif os.environ.get("GEMINI_API_SKIP_WARMUP") != "1":
+                        else:
                             watch_fn = _http_api_attr("watch_web_task_approvals", watch_web_task_approvals)
                             request.app.state.approval_task = asyncio.create_task(watch_fn())
                     else:

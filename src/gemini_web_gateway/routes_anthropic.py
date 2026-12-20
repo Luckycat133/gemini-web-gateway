@@ -366,8 +366,12 @@ def build_anthropic_routes(
         raw_done_tools = done_info.get("tool_calls")
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
         raw_done_blocks = done_info.get("blocks")
+        done_tool_jsons: list[str] = []
         if isinstance(raw_done_blocks, list) and raw_done_blocks:
             content_blocks.extend(raw_done_blocks)
+            for block in raw_done_blocks:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    done_tool_jsons.append(json.dumps(block.get("input", {}), ensure_ascii=False))
         else:
             if final_text or not done_tools:
                 content_blocks.append({"type": "text", "text": final_text})
@@ -378,9 +382,10 @@ def build_anthropic_routes(
                     "name": call["name"],
                     "input": call["input"],
                 })
+                done_tool_jsons.append(json.dumps(call["input"], ensure_ascii=False))
         stop_reason = "tool_use" if done_tools else "end_turn"
         out_tokens = _estimate_tokens(final_text) + sum(
-            _estimate_tokens(json.dumps(call["input"], ensure_ascii=False)) for call in done_tools
+            _estimate_tokens(args_json) for args_json in done_tool_jsons
         )
         return JSONResponse(
             {
