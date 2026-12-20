@@ -199,6 +199,8 @@ async def finalize_sticky_session(
     prev_cid: str | None,
     store: Any,
     cleanup_lease: Any,
+    base_system_hash: str = "",
+    tool_signatures: dict[str, str] | None = None,
 ) -> tuple[str | None, bool]:
     """Resolve final chat ID and either release one-shot chats or record the sticky turn."""
     cid = (
@@ -226,6 +228,8 @@ async def finalize_sticky_session(
             system_hash=system_hash,
             fingerprints=[*fingerprints, assistant_fp],
             metadata=observed_meta,
+            base_system_hash=base_system_hash,
+            tool_signatures=tool_signatures,
         )
         if used_spilled_file or (prev_cid and store.was_spilled(prev_cid)):
             store.mark_spilled(cid)

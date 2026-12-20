@@ -50,12 +50,13 @@ from .protocol import (
     _PreparedMessage,
     _estimate_tokens,
     _extract_chat_cid,
+    _extract_sticky_system_parts,
     _format_images_markdown,
     _inline_prompt_max_bytes,
     _materialize_attachments,
     _normalize_chat_metadata,
     _save_generated_images,
-    _sha256_text,
+    _serialize_fresh_prompt,
 )
 from .routes_gateway import _ps_max_prompt_bytes, _temporary_chat_enabled
 from .sticky_store import StickyChatStore
@@ -130,14 +131,16 @@ async def _execute_gemini_stream(
     ticket_id = limiter.reserve(endpoint=endpoint, model=model, thinking_level=thinking_level)
     cleanup_lease = store.cleanup_lease()
     try:
-        system_hash = _sha256_text(effective_system)
+        system_hash, base_system_hash, tool_signatures = _extract_sticky_system_parts(effective_system)
         fingerprints = [m.fingerprint for m in messages]
-        match = await store.match_prefix(
+        match = await store.match_prefix_additive(
             model=model,
             thinking_level=thinking_level,
             system_hash=system_hash,
             fingerprints=fingerprints,
             cleanup_lease=cleanup_lease,
+            base_system_hash=base_system_hash,
+            tool_signatures=tool_signatures,
         )
         sticky_hit = match is not None
         (
@@ -170,7 +173,7 @@ async def _execute_gemini_stream(
     telemetry_state = {"recorded": False}
 
     async def run_stream_locked() -> AsyncGenerator[tuple[str, Any], None]:
-        nonlocal client, prev_cid, existing_meta, prompt_text, attach_msgs
+        nonlocal client, prev_cid, existing_meta, prompt_text, attach_msgs, fresh_prompt
         started = time.monotonic()
         slot_acquired_at: float | None = None
         upstream_timeout = _resolve_hook("_upstream_timeout", _upstream_timeout)(thinking_level, model=model)
@@ -800,6 +803,8 @@ async def _execute_gemini_stream(
                         retry_delay, is_disconnected=is_disconnected
                     )
                 if retry_fresh:
+                    if fresh_prompt is None:
+                        fresh_prompt = _serialize_fresh_prompt(effective_system, messages)
                     prompt_text = fresh_prompt
                     attach_msgs = messages
                     existing_meta = None
@@ -828,6 +833,8 @@ async def _execute_gemini_stream(
                 prev_cid=prev_cid,
                 store=store,
                 cleanup_lease=cleanup_lease,
+                base_system_hash=base_system_hash,
+                tool_signatures=tool_signatures,
             )
 
             _record_outcome(full_visible=full_visible)

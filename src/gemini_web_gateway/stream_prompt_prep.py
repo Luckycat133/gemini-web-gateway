@@ -28,19 +28,27 @@ logger = logging.getLogger(__name__)
 def prepare_sticky_prompt(
     *,
     store: Any,
-    match: tuple[int, tuple[str, ...], str] | None,
+    match: tuple[int, tuple[str, ...], str | None] | tuple[int, tuple[str, ...], str | None, tuple[str, ...]] | None,
     effective_system: str,
     messages: list[_PreparedMessage],
     allowed_tools: set[str],
     large_tool_result_anchor_bytes: int,
-) -> tuple[str, str, str, str, str, list[_PreparedMessage], tuple[str, ...] | None, str | None, int]:
-    """Build fresh vs delta sticky prompt, attachment subset, and cached token estimate."""
-    fresh_prompt = _serialize_fresh_prompt(effective_system, messages)
+) -> tuple[str | None, str, str, str, str, list[_PreparedMessage], tuple[str, ...] | None, str | None, int]:
+    """Build fresh vs delta sticky prompt, attachment subset, and cached token estimate.
+
+    On a sticky hit, ``fresh_prompt`` is returned as ``None`` to avoid serializing
+    full multi-turn history unless a retry actually falls back to a fresh turn.
+    """
     latest_user_text = _extract_latest_user_text(messages)
     latest_user_goal = _extract_latest_user_goal(messages)
     tools_bridge = _extract_tools_bridge_section(effective_system) if allowed_tools else ""
     if match is not None:
-        split_idx, prev_meta, prev_cid = match
+        fresh_prompt: str | None = None
+        if len(match) == 4:
+            split_idx, prev_meta, prev_cid, added_tools = match
+        else:
+            split_idx, prev_meta, prev_cid = match
+            added_tools = ()
         delta_msgs = messages[split_idx:]
         prompt_text = _serialize_delta_prompt(delta_msgs)
         attach_msgs = delta_msgs
@@ -48,6 +56,9 @@ def prepare_sticky_prompt(
         cached_tokens = _estimate_tokens(effective_system) + sum(
             _estimate_tokens(m.text) for m in messages[:split_idx]
         )
+        if added_tools:
+            added_block = "Newly available tools for this session:\n" + "\n".join(added_tools)
+            prompt_text = f"{added_block}\n\n{prompt_text}" if prompt_text else added_block
         if allowed_tools:
             anchor_parts = [prompt_text, _format_sticky_tool_reminder(allowed_tools)]
             large_tool_batch = len(prompt_text.encode("utf-8")) >= large_tool_result_anchor_bytes
@@ -60,6 +71,7 @@ def prepare_sticky_prompt(
                 anchor_parts.append(f"Current user request:\n{latest_user_goal}")
             prompt_text = "\n\n".join(p for p in anchor_parts if p)
     else:
+        fresh_prompt = _serialize_fresh_prompt(effective_system, messages)
         prompt_text = fresh_prompt
         attach_msgs = messages
         prev_cid = None
