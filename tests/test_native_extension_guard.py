@@ -39,7 +39,7 @@ def _setup_stub_client(monkeypatch: Any) -> SimpleNamespace:
     return stub
 
 
-def test_prompts_forbid_retriever_expand_and_notebooklm_mutations() -> None:
+def test_tool_prompts_stay_compact_and_forbid_native_extensions() -> None:
     tools = [
         {"name": "Read", "description": "Read a file", "parameters": {"type": "object"}},
         {"name": "NotebookEdit", "description": "Edit local ipynb", "parameters": {"type": "object"}},
@@ -48,13 +48,14 @@ def test_prompts_forbid_retriever_expand_and_notebooklm_mutations() -> None:
     sticky_rem = _format_sticky_tool_reminder({"Read", "NotebookEdit"})
     retry_anchor = format_tool_amnesia_retry_anchor({"Read", "NotebookEdit"})
 
-    for text in (full_inst, sticky_rem, retry_anchor):
-        assert "retriever:expand_tools" in text
-        assert "NotebookLM" in text
-        assert "notebooklm:*" in text
-        assert "STRICTLY FORBIDDEN" not in text
-        assert "real Google account" not in text
-    assert ".ipynb" in full_inst
+    # Keep gateway prompts lean so we never bloat upstream Gemini Web context.
+    header_only = full_inst.split("Available tools:", 1)[0]
+    assert len(header_only) < 650
+    assert len(sticky_rem) < 260
+    assert len(retry_anchor) < 320
+    assert "notebooklm:*" in full_inst
+    assert "built-in Gemini tools/extensions" in sticky_rem
+    assert "notebooklm:*" in retry_anchor
     assert _is_truncated_unclosed_tool_call("I cannot execute client-side `<tool_call>` blocks directly.") is False
 
 
@@ -172,7 +173,7 @@ def test_messages_retries_fresh_on_native_action_card_reply(monkeypatch: Any) ->
     assert resp.status_code == 200
     body = resp.json()
     assert len(seen_prompts) == 2
-    assert "retriever:expand_tools" in seen_prompts[1]
+    assert "[Protocol Reminder:" in seen_prompts[1]
     assert body["stop_reason"] == "tool_use"
     assert body["content"][0]["name"] == "Read"
 

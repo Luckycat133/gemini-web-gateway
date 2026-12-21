@@ -39,14 +39,13 @@ def test_tool_prompts_explicitly_forbid_native_gemini_declarations() -> None:
     full_inst = _format_tools_instructions(tools, None)
     sticky_rem = _format_sticky_tool_reminder({"Bash", "Read"})
 
-    for text in (full_inst, sticky_rem):
-        assert "default_api:*" in text
-        assert "google:*" in text
-        assert "notebooklm:*" in text
-        assert "retriever:*" in text
-        assert "INVALID_ARGUMENT" in text
-        assert "agent_error" in text
-        assert "<tool_call>" in text
+    assert "default_api:*" in full_inst
+    assert "google:*" in full_inst
+    assert "notebooklm:*" in full_inst
+    assert "retriever:*" in full_inst
+    assert "<tool_call>" in full_inst
+    assert "<tool_call>" in sticky_rem
+    assert "built-in Gemini tools/extensions" in sticky_rem
 
 
 def test_all_six_production_tool_amnesia_transcripts_detected_including_long_rambling() -> None:

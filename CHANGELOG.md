@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.33 (2026-12-21)
+
+- **Slim Down Gateway Tool Prompts (`tool_protocol.py`, `stream_outcome.py`):**
+  - Cut `_format_tools_instructions`, `_format_sticky_tool_reminder`, and `format_tool_amnesia_retry_anchor` prompt boilerplate by >55% (removing redundant per-turn prose while keeping the core `<tool_call>` protocol and relying on zero-token runtime guards for action-card retry, sticky eviction, and `<TemplateWidget>` filtering).
+
 ## 0.1.32 (2026-12-21)
 
 - **Refine Anti-Extension Prompt Phrasing & Backticked `<tool_call>` Guard (`tool_protocol.py`, `stream_outcome.py`, `refusal_detector.py`):**

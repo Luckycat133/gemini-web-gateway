@@ -46,11 +46,9 @@ def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
     names = ", ".join(sorted(allowed_tools))
     return (
         "\n\n[Protocol Reminder: Do NOT invoke native/built-in function declarations "
-        "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`, `retriever:expand_tools`) "
-        "for client tools—they fail natively with `INVALID_ARGUMENT` / `agent_error`, and keep any "
-        "notes in your reply or local files rather than Google NotebookLM. Emit client tools right now "
-        "as plain-text `<tool_call>{\"name\": \"<tool_name>\", \"arguments\": {...}}</tool_call>` XML "
-        f"blocks in your visible reply text. Available client tools: {names}.]"
+        "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`). "
+        "Emit client tools directly as raw `<tool_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</tool_call>` "
+        f"blocks. Available client tools: {names}.]"
     )
 
 

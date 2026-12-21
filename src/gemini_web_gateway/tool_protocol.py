@@ -463,18 +463,12 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         return ""
     lines = [
         "Output Protocol (Client-Side Tool Execution):",
-        "You do not need built-in shell or filesystem access yourself. My local client program automatically parses raw `<tool_call>` JSON blocks from your plain visible reply text, executes each requested tool on my machine, and sends the real output back in the next message as `[tool_result:...]`.",
-        "Whenever a request calls for reading, editing, writing, searching, or running commands, immediately output one or more raw `<tool_call>` JSON blocks in this exact format (do NOT wrap in markdown code fences, and do NOT use `<function=...>` or `<parameter=...>` tags):",
+        "My local client parses raw `<tool_call>` JSON blocks from your reply, runs them locally, and returns `[tool_result:...]` next turn. Format (no markdown code fences):",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
-        "Rules:",
-        "- Act immediately by emitting `<tool_call>` block(s) and stopping your turn so my client can run them and reply with `[tool_result:...]`.",
-        "- Only use `<tool_call>` blocks for the tools listed below; do not invoke Gemini's built-in `default_api:*`, `google:*`, `notebooklm:*`, or `retriever:*` declarations (calling client tools natively fails with `INVALID_ARGUMENT` / `agent_error`, and `retriever:expand_tools` / NotebookLM / Google Workspace apps are not part of this workflow).",
-        "- Keep any notes, summaries, or drafts in your text reply or in local workspace files via `<tool_call>` rather than creating or editing Google NotebookLM notebooks or UI cards; if `NotebookEdit` is listed below, it edits a local `.ipynb` file through `<tool_call>`.",
-        "- Emit `<tool_call>` blocks directly instead of telling me to run commands manually or stopping with a 'Planned' table.",
-        "- Close each `<tool_call>` block with `</tool_call>` before starting another; multiple blocks run in parallel.",
-        "- Only use tool names from the list below and never invent `[tool_result:...]` outputs.",
+        "- Emit `<tool_call>` block(s) directly and stop for `[tool_result:...]` (multiple blocks run in parallel; never invent `[tool_result:...]`).",
+        "- Use only listed tool names via `<tool_call>`; do not call built-in Gemini tools/extensions (e.g. `default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`).",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: Output at least one `<tool_call>` block from the list below in this reply.")
@@ -492,9 +486,9 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f"(Client parser active for tools: {names}. "
-        'To read, edit, write, search, or run commands, emit raw plain-text `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks (no code fences) and stop for `[tool_result:...]`. '
-        "Do not invoke built-in `default_api:*`/`google:*`/`notebooklm:*`/`retriever:*` or `retriever:expand_tools` calls (client tools fail natively with `INVALID_ARGUMENT` / `agent_error`; keep notes in your reply or local files rather than Google NotebookLM), and never stop with a plan or say tools cannot execute in this turn.)"
+        f'(Client parser active for tools: {names}. Emit raw `<tool_call>{{"name":"<tool_name>","arguments":{{...}}}}</tool_call>` '
+        "blocks directly (no fences) and stop for `[tool_result:...]`; "
+        "do not call built-in Gemini tools/extensions.)"
     )
 
 
