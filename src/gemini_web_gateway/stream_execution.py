@@ -237,6 +237,8 @@ async def run_locked_stream_execution(
             final_response = None
             observed_meta = []
             active_chat = None
+            used_temporary = False
+            used_spilled_file = False
 
             retry_requested = False
             retry_fresh = False

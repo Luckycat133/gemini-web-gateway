@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager, suppress
@@ -251,6 +252,7 @@ class _ConcurrencyLimiter:
         self.max_concurrent = max(1, max_concurrent)
         self.max_queued: int | None = None if (max_queued is None or max_queued < 0) else max_queued
         self.queue_timeout = max(0.0, queue_timeout)
+        self._slot_lock = threading.Lock()
         self._slot_queue: asyncio.Queue[int] = asyncio.Queue()
         for slot_id in range(self.max_concurrent):
             self._slot_queue.put_nowait(slot_id)
@@ -345,35 +347,36 @@ class _ConcurrencyLimiter:
         queue_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Dynamically update concurrency and queue limits without disrupting in-flight requests."""
-        if max_concurrent is not None:
-            target = max(1, min(16, int(max_concurrent)))
-            delta = target - self.max_concurrent
-            if delta > 0:
-                reclaimed = min(delta, self._retired_slots)
-                self._retired_slots -= reclaimed
-                delta -= reclaimed
-                for _ in range(delta):
-                    self._slot_queue.put_nowait(self._next_slot_id)
-                    self._next_slot_id += 1
-            elif delta < 0:
-                to_remove = -delta
-                while to_remove > 0:
-                    try:
-                        self._slot_queue.get_nowait()
-                        to_remove -= 1
-                    except asyncio.QueueEmpty:
-                        break
-                self._retired_slots += to_remove
-            self.max_concurrent = target
-        if update_max_queued:
-            self.max_queued = None if (max_queued is None or max_queued < 0) else min(1000, int(max_queued))
-        if queue_timeout is not None:
-            self.queue_timeout = max(0.0, float(queue_timeout))
-        return {
-            "max_concurrency": self.max_concurrent,
-            "max_queue": self.max_queued,
-            "queue_timeout_seconds": self.queue_timeout,
-        }
+        with self._slot_lock:
+            if max_concurrent is not None:
+                target = max(1, min(16, int(max_concurrent)))
+                delta = target - self.max_concurrent
+                if delta > 0:
+                    reclaimed = min(delta, self._retired_slots)
+                    self._retired_slots -= reclaimed
+                    delta -= reclaimed
+                    for _ in range(delta):
+                        self._slot_queue.put_nowait(self._next_slot_id)
+                        self._next_slot_id += 1
+                elif delta < 0:
+                    to_remove = -delta
+                    while to_remove > 0:
+                        try:
+                            self._slot_queue.get_nowait()
+                            to_remove -= 1
+                        except asyncio.QueueEmpty:
+                            break
+                    self._retired_slots += to_remove
+                self.max_concurrent = target
+            if update_max_queued:
+                self.max_queued = None if (max_queued is None or max_queued < 0) else min(1000, int(max_queued))
+            if queue_timeout is not None:
+                self.queue_timeout = max(0.0, float(queue_timeout))
+            return {
+                "max_concurrency": self.max_concurrent,
+                "max_queue": self.max_queued,
+                "queue_timeout_seconds": self.queue_timeout,
+            }
 
     def reserve(
         self,
@@ -569,10 +572,11 @@ class _ConcurrencyLimiter:
                 self._entries.pop(ticket_id, None)
             if slot_id is not None:
                 self._active = max(0, self._active - 1)
-                if self._retired_slots > 0:
-                    self._retired_slots -= 1
-                else:
-                    self._slot_queue.put_nowait(slot_id)
+                with self._slot_lock:
+                    if self._retired_slots > 0:
+                        self._retired_slots -= 1
+                    else:
+                        self._slot_queue.put_nowait(slot_id)
             if model_sem_acquired and model_sem is not None:
                 model_sem.release()
             if heavy_acquired:

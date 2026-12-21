@@ -51,7 +51,11 @@ def _resolve_log_max_bytes(override: int | None = None) -> int:
 
 
 def _discover_redirected_log_path() -> Path | None:
-    """Return the regular file path behind stderr/stdout when redirected (e.g. launchd)."""
+    """Return the regular file path behind stderr/stdout when redirected (e.g. launchd).
+
+    Checks GEMINI_API_LOG_PATH first, then inspects redirected stdio descriptors,
+    and finally falls back to ~/.local/state/crouter/logs/gemini-web-api.log.
+    """
     explicit = os.environ.get("GEMINI_API_LOG_PATH", "").strip()
     if explicit:
         return Path(explicit).expanduser()

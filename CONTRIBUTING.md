@@ -31,7 +31,7 @@ Run these checks before opening a pull request:
 1. Base your work on `main` via short-lived feature/fix branches.
 2. Use a descriptive branch name (e.g., `fix/stream-retry-guard` or `feat/control-plane-metric`).
 3. Include regression tests for bug fixes and new behaviors.
-4. Fill out the [Pull Request template](.github/PULL_REQUEST_TEMPLATE.md) with exact test evidence.
+4. Include exact test evidence in your pull request description.
 5. Never include cookies, account emails, or real user session captures in diffs or PR comments.
 
 ## Security Issues
