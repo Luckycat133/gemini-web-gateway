@@ -181,6 +181,19 @@ async def handle_attempt_exception(
         attachment_scope_changed = False
         if isinstance(error, ProcessSessionUncertainError):
             await retain_uncertain_fn(error)
+            return RetryDirective(
+                retry_requested=False,
+                retry_fresh=False,
+                prev_cid=prev_cid,
+                existing_meta=existing_meta,
+                active_chat=active_chat,
+                final_response=final_response,
+                client=client,
+                observed_meta=None,
+                attachment_scope_changed=False,
+                break_loop=True,
+                suppress_error=True,
+            )
         elif isinstance(error, ProcessSessionAttachmentScopeChanged):
             attachment_scope_changed = True
             state.attachment_scope_changed = True

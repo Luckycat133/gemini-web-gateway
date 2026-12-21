@@ -225,6 +225,7 @@ async def run_locked_stream_execution(
             if exec_state.completed_failure_error is not None and _acct_key() != cleanup_lease.owner:
                 raise ProcessSessionAttachmentScopeChanged("Chat account changed before retrying a completed failure.")
             exec_state.observed_cids.clear()
+            observed_cids.clear()
             attempt_state = AttemptStreamState(allowed_tools=allowed_tools, downstream_emitted=downstream_emitted)
             text_acc = attempt_state.text_acc
             thought_acc = attempt_state.thought_acc
