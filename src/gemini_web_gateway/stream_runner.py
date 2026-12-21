@@ -39,6 +39,7 @@ from gemini_web_core.utils import extract_remote_chat_id
 from .concurrency import (
     _SERIALIZED_PROCESS_SESSION_MODELS,
     _SERIALIZED_STREAM_MODELS,
+    _AccountAbusePausedError,
     _ChatRetriesPaused,
     _ChatUpstreamError,
     _ConcurrencyLimiter,
@@ -422,6 +423,8 @@ async def _execute_gemini_stream(
                         async with store.acquire_cid_lock(prev_cid, is_disconnected=is_disconnected):
                             store.require_verified_previous_turn(cleanup_lease.owner, prev_cid)
                             client = await limiter.acquire_slot_client(0)
+                            limiter.note_client_abuse_status(getattr(client, "_abuse_status", None))
+                            limiter.check_abuse_guard()
                             use_reserved = not reservation_consumed
                             reservation_consumed = True
                             attempt_prompt_bytes = len(attempt_prompt.encode("utf-8"))
@@ -700,10 +703,14 @@ async def _execute_gemini_stream(
                                     elif isinstance(error, ProcessSessionAttachmentScopeChanged):
                                         attachment_scope_changed = True
                                         raise
-                                    elif isinstance(error, (ProcessSessionAttachmentError, _ChatUpstreamError)):
+                                    elif isinstance(error, (ProcessSessionAttachmentError, _ChatUpstreamError, _AccountAbusePausedError)):
                                         raise
                                     elif isinstance(error, ProcessSessionAuthError):
-                                        pass
+                                        if getattr(error, "status_code", None) == 403:
+                                            limiter.note_upstream_block(status_code=403, reason=str(error))
+                                    elif type(error).__name__ == "TemporarilyBlockedError" or "Status: 429" in str(error):
+                                        limiter.note_upstream_block(status_code=429, reason=str(error))
+                                        raise _ChatUpstreamError(str(error), original_error=error) from error
                                     elif use_ps:
                                         is_empty_output = (
                                             type(error).__name__ == "ProcessSessionEmptyOutputError"

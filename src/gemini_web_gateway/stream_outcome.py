@@ -157,11 +157,14 @@ def evaluate_completed_attempt_failure(
     if (can_retry_ps or can_retry_tool_amnesia) and is_canned_refusal and canned_refusal_retries < 2:
         next_attempt = canned_refusal_retries + 1
         refusal_kind = "tool_amnesia" if is_tool_amnesia else "canned_refusal"
-        retry_delay = (
-            0.0
-            if os.environ.get("PYTEST_CURRENT_TEST")
-            else (1.5 if next_attempt == 1 else 2.5)
-        )
+        if refusal_kind == "canned_refusal" and hasattr(limiter, "note_canned_refusal"):
+            retry_delay = float(limiter.note_canned_refusal(next_attempt))
+        else:
+            retry_delay = (
+                0.0
+                if os.environ.get("PYTEST_CURRENT_TEST")
+                else (1.5 if next_attempt == 1 else 2.5)
+            )
         logger.warning(
             "Retrying %s fresh attempt=%d/2 backoff=%.1fs endpoint=%s model=%s reason=%r",
             refusal_kind,

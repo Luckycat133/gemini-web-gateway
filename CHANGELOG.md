@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.34 (2026-12-21)
+
+- **Account Abuse Circuit-Breaker & Traffic Smoothing (`concurrency.py`, `stream_runner.py`, `stream_outcome.py`, `routes_gateway.py`, `cli.py`):**
+  - Add a hard circuit-breaker (`_AccountAbusePausedError` -> HTTP 503 with `Retry-After` and `x-should-retry: false`) that immediately pauses gateway traffic for 30 minutes when Google reports a non-clean `_abuse_status` (or 5 minutes after 3 consecutive upstream `403`/`429`/temporary-block responses), surfacing `account_abuse_guard` and degraded reasons on `/health`.
+  - Add lightweight randomized launch jitter (150–650ms default, configurable via `GEMINI_API_REQUEST_JITTER_MS`) and adaptive soft-refusal (`canned_refusal`) jittered backoff + burst pacing without altering configured concurrency limits.
+  - Set `GEMINI_API_FRESH_INIT=1` on gateway startup so the long-running daemon always performs a fresh `abuse_status` check while short-lived CLI processes reuse `gemini-web-core`'s 10-minute bootstrap cache.
+
 ## 0.1.33 (2026-12-21)
 
 - **Slim Down Gateway Tool Prompts (`tool_protocol.py`, `stream_outcome.py`):**

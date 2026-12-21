@@ -206,6 +206,8 @@ def build_gateway_routes(
 
         cm = getattr(client_wrapper, "_client_manager", None)
         client = getattr(cm, "_client", None)
+        if client is not None:
+            limiter.note_client_abuse_status(getattr(client, "_abuse_status", None))
         auth_snap = cm.auth_status_snapshot() if cm is not None and hasattr(cm, "auth_status_snapshot") else {
             "auth_status": "uninitialized",
             "auth_reason": None,
@@ -244,6 +246,7 @@ def build_gateway_routes(
             "process_session_models": summary["process_session_models"],
             "process_session_max_prompt_bytes": summary["process_session_max_prompt_bytes"],
             "process_session_cooldowns": limiter.process_session_cooldowns(),
+            "account_abuse_guard": limiter.abuse_guard_snapshot(),
             "auth_required": summary["auth_required"],
             "cors_origins": summary["cors_origins"],
             "prompt_cache_ttl_seconds": int(store.idle_ttl_seconds),
