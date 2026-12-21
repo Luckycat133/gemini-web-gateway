@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.32 (2026-12-21)
+
+- **Refine Anti-Extension Prompt Phrasing & Backticked `<tool_call>` Guard (`tool_protocol.py`, `stream_outcome.py`, `refusal_detector.py`):**
+  - Replace ALL-CAPS prohibition phrasing in tool prompts with neutral, cooperative instructions so Gemini's prompt-injection filter does not refuse `<tool_call>` emission while still preventing `retriever:expand_tools` / NotebookLM creation.
+  - Ignore inline backticked `` `<tool_call>` `` mentions in `_is_truncated_unclosed_tool_call` so refusal text discussing `<tool_call>` is not misclassified as a truncated tool call or given a `processSession` cooldown.
+
 ## 0.1.31 (2026-12-21)
 
 - **Prevent Gemini Web Server-Side NotebookLM & Extension Leaks (`tool_protocol.py`, `refusal_detector.py`, `stream_filter.py`, `stream_outcome.py`, `stream_runner.py`):**

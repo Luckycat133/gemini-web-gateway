@@ -16,6 +16,7 @@ from gemini_web_gateway.refusal_detector import (
     _is_native_action_card_reply,
     _is_retryable_canned_refusal,
     _is_tool_amnesia_refusal,
+    _is_truncated_unclosed_tool_call,
 )
 from gemini_web_gateway.stream_filter import _StreamTagFilter
 from gemini_web_gateway.stream_outcome import format_tool_amnesia_retry_anchor
@@ -51,7 +52,10 @@ def test_prompts_forbid_retriever_expand_and_notebooklm_mutations() -> None:
         assert "retriever:expand_tools" in text
         assert "NotebookLM" in text
         assert "notebooklm:*" in text
+        assert "STRICTLY FORBIDDEN" not in text
+        assert "real Google account" not in text
     assert ".ipynb" in full_inst
+    assert _is_truncated_unclosed_tool_call("I cannot execute client-side `<tool_call>` blocks directly.") is False
 
 
 def test_native_action_card_detector_catches_real_cards_and_ignores_code_examples() -> None:

@@ -46,13 +46,11 @@ def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
     names = ", ".join(sorted(allowed_tools))
     return (
         "\n\n[Protocol Reminder: Do NOT invoke native/built-in function declarations "
-        "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`, `retriever:expand_tools`, "
-        "`retriever:expand_skills`) for ANY reason—client tools are not registered in Gemini's "
-        "native runtime (failing with `INVALID_ARGUMENT` / `agent_error`), and NEVER create, edit, "
-        "or delete Google NotebookLM notebooks, Google Workspace docs/notes, or action cards. "
-        "Emit client tools right now as plain-text "
-        "`<tool_call>{\"name\": \"<tool_name>\", \"arguments\": {...}}</tool_call>` XML blocks "
-        f"in your visible reply text. Available client tools: {names}.]"
+        "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`, `retriever:expand_tools`) "
+        "for client tools—they fail natively with `INVALID_ARGUMENT` / `agent_error`, and keep any "
+        "notes in your reply or local files rather than Google NotebookLM. Emit client tools right now "
+        "as plain-text `<tool_call>{\"name\": \"<tool_name>\", \"arguments\": {...}}</tool_call>` XML "
+        f"blocks in your visible reply text. Available client tools: {names}.]"
     )
 
 

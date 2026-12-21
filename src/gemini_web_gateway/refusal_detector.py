@@ -414,7 +414,7 @@ def _is_truncated_unclosed_tool_call(text: str) -> bool:
         return False
     lower = stripped.lower()
     open_idx = lower.find("<tool_call")
-    if open_idx < 0:
+    if open_idx < 0 or _is_quoted_match(stripped, open_idx):
         return False
     if "</tool_call>" in lower[open_idx:]:
         return False
