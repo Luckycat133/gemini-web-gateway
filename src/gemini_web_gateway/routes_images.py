@@ -11,7 +11,6 @@ from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import inspect
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -24,6 +23,13 @@ from gemini_web_core.client_wrapper import initialize_client
 from .concurrency import _ConcurrencyLimiter, _api_error_response_parts
 from .protocol import _resolve_model_and_thinking
 from .routes_gateway import _temporary_chat_enabled
+from .protocol import _http_api_attr
+
+
+def _read_json_body_with_limit_hook(request: Request, *, max_bytes: int) -> Any:
+    from .routes_inference import _read_json_body_with_limit
+
+    return _http_api_attr("_read_json_body_with_limit", _read_json_body_with_limit)(request, max_bytes=max_bytes)
 
 _IMAGE_SIZE_MAP: dict[str, tuple[str | None, str | None]] = {
     "1024x1024": ("1:1", "1K"),
@@ -59,13 +65,6 @@ _MAX_EDIT_IMAGES = 10
 _MAX_EDIT_IMAGE_BYTES = 25 * 1024 * 1024
 _MAX_EDIT_BODY_BYTES = 64 * 1024 * 1024
 _MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 def _sniff_image_ext(data: bytes, filename: str = "") -> str | None:
@@ -192,9 +191,8 @@ async def _parse_image_edit_request(
         return fields, images, None
 
     max_json_bytes = _http_api_attr("_MAX_JSON_BODY_BYTES", _MAX_JSON_BODY_BYTES)
-    from .routes_inference import _read_json_body_with_limit
 
-    body, status_code, _err_type, err_msg = await _read_json_body_with_limit(
+    body, status_code, _err_type, err_msg = await _read_json_body_with_limit_hook(
         request, max_bytes=max_json_bytes
     )
     if status_code is not None or body is None:

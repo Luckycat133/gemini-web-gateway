@@ -9,7 +9,6 @@ import hmac
 import math
 import os
 from pathlib import Path
-import sys
 from typing import Any
 
 from starlette.requests import Request
@@ -40,15 +39,11 @@ from .concurrency import _ConcurrencyLimiter
 from .protocol import (
     _MODEL_BASE_ALIASES,
     _SAFE_MEDIA_NAME,
+    _http_api_attr,
     build_live_advertised_models,
 )
 from .sticky_store import StickyChatStore
 from .telemetry import GatewayTelemetry
-
-async def _read_json_body_with_limit(request: Request, *, max_bytes: int = 256 * 1024) -> tuple[Any, int | None, str | None, str | None]:
-    from .routes_inference import _read_json_body_with_limit as _impl
-
-    return await _impl(request, max_bytes=max_bytes)
 
 _DEFAULT_PS_MAX_PROMPT_BYTES = 700000
 _DEFAULT_CORS_ORIGIN_REGEX = r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$"
@@ -76,13 +71,6 @@ def _auth_degraded_reason(auth_status: str | None, auth_reason: str | None) -> s
     ):
         return "auth_expired"
     return "auth_missing"
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 def _peek_initialized_client() -> Any | None:
@@ -303,7 +291,10 @@ def build_gateway_routes(
     config_lock = asyncio.Lock()
 
     async def gateway_patch_config(request: Request) -> JSONResponse:
-        body, status_code, error_type, message = await _read_json_body_with_limit(
+        from .routes_inference import _read_json_body_with_limit
+
+        read_json_body = _http_api_attr("_read_json_body_with_limit", _read_json_body_with_limit)
+        body, status_code, error_type, message = await read_json_body(
             request,
             max_bytes=256 * 1024,
         )

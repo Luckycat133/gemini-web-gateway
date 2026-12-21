@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 import logging
 import math
 import os
-import sys
 import threading
 import time
 from typing import Any
@@ -29,7 +28,7 @@ from gemini_web_core.services.web_context_transport import delete_task_metadata
 from gemini_web_core.session_manager import SessionState
 
 from .concurrency import _await_or_disconnect
-from .protocol import _normalize_chat_metadata
+from .protocol import _http_api_attr, _normalize_chat_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -38,13 +37,6 @@ _STICKY_IDLE_TTL_SECONDS = 3600.0
 _STICKY_MAX_CHECKPOINTS_PER_CHAT = 4
 _SWEEP_INTERVAL_SECONDS = 30.0
 _UNCERTAIN_REQUEST_TTL_SECONDS = 60.0
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 def _time_mod() -> Any:

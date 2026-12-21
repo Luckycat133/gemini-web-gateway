@@ -444,3 +444,70 @@ def test_stream_execution_helper_contracts() -> None:
     assert isinstance(done, dict)
     assert done.get("chat_id") == "c_1"
     assert done.get("text") == "hi there"
+
+
+def test_per_attempt_observed_cids_reset_and_uncertain_retains_sticky() -> None:
+    import inspect
+    from gemini_web_gateway import stream_execution, stream_execution_attempts
+
+    exec_src = inspect.getsource(stream_execution.run_locked_stream_execution)
+    assert "exec_state.observed_cids.clear()" in exec_src
+    assert "observed_cids.clear()" in exec_src
+
+    attempts_src = inspect.getsource(stream_execution_attempts.handle_attempt_exception)
+    uncertain_branch = attempts_src.split("if isinstance(error, ProcessSessionUncertainError):", 1)[1]
+    uncertain_return = uncertain_branch.split("return RetryDirective(", 1)[1].split(")", 1)[0]
+    assert "suppress_error=True" in uncertain_return
+    assert "store.evict_chat" not in uncertain_branch.split("elif isinstance(error, ProcessSessionAttachmentScopeChanged):", 1)[0]
+
+
+def test_refusal_retry_budget_combines_canned_and_tool_amnesia() -> None:
+    import inspect
+    from gemini_web_gateway import stream_execution
+
+    src = inspect.getsource(stream_execution.run_locked_stream_execution)
+    assert "(exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2" in src
+    assert "canned_refusal_retries=exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count," in src
+
+
+def test_concurrency_limiter_reserve_duplicate_ticket_raises() -> None:
+    from gemini_web_gateway.concurrency import _ConcurrencyLimiter
+    import pytest
+
+    limiter = _ConcurrencyLimiter(max_concurrent=1, max_queued=2)
+    tid = limiter.reserve(request_id="dup-ticket-1")
+    assert tid == "dup-ticket-1"
+    with pytest.raises(ValueError, match="Duplicate reservation ticket_id"):
+        limiter.reserve(request_id="dup-ticket-1")
+    limiter.cancel_reservation(tid)
+
+
+def test_refusal_budget_boundary_canned_plus_amnesia_equals_two() -> None:
+    from types import SimpleNamespace
+    from gemini_web_gateway.concurrency import _ChatUpstreamError
+    from gemini_web_gateway.stream_helpers import evaluate_completed_attempt_failure
+    import pytest
+
+    limiter = SimpleNamespace(is_process_session_cooling_down=lambda _m: False)
+    final_resp = SimpleNamespace(is_final=True, images=[])
+    with pytest.raises(_ChatUpstreamError):
+        evaluate_completed_attempt_failure(
+            candidate_visible="I cannot assist with that.",
+            allowed_tools={"Bash"},
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=False,
+            use_ps=True,
+            final_response=final_resp,
+            limiter=limiter,
+            endpoint="/v1/chat/completions",
+            model="neon",
+            upstream_timeout=30.0,
+            started=0.0,
+            slot_acquired_at=0.0,
+            completed_failure_retries=0,
+            canned_refusal_retries=2,
+            backoff_schedule=(1.0,),
+            retry_budget_fn=lambda _t: 60.0,
+            early_aborted_tool_amnesia=False,
+        )
