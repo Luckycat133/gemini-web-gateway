@@ -196,14 +196,17 @@ class _HttpChatCleanupLease:
         await self.release_cids(list(self.cids))
 
     async def release_cids(self, cids: list[str], *, cleanup: bool = False) -> None:
-        owned_cids = set(cids) & self.cids
+        requested = list(dict.fromkeys(cids))
+        owned_cids = set(requested) & self.cids
         if cleanup and owned_cids:
             async with self.store._guard:
                 self.store._pending_cid_cleanup.update((self.owner, cid) for cid in owned_cids)
         targets = []
         for cid in owned_cids:
-            self.cids.discard(cid)
-            if self.store._unpin_cid(self.owner, cid):
+            unpinned = self.store._unpin_cid(self.owner, cid)
+            if cid not in self.store._cid_pins or (self.owner, cid) not in self.store._cid_pins:
+                self.cids.discard(cid)
+            if unpinned:
                 targets.append(cid)
         if targets:
             cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
@@ -312,10 +315,12 @@ class StickyChatStore:
     def _cid_protected(self, cid: str) -> bool:
         if not cid:
             return False
-        count = self._cid_pin_counts.get(cid)
-        if count is not None:
-            return count > 0
-        return any(key[1] == cid for key in self._cid_pins)
+        with self._sync_guard:
+            pin_total = sum(users for (_, pin_cid), (_, users) in self._cid_pins.items() if pin_cid == cid)
+            count = self._cid_pin_counts.get(cid)
+            if count is not None:
+                return max(count, pin_total) > 0
+            return pin_total > 0
 
     def _cleanup_cid_lock_locked(self, cid: str) -> None:
         lock = self._cid_locks.get(cid)

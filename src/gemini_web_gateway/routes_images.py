@@ -161,7 +161,12 @@ async def _parse_image_edit_request(
             return None, None, "Malformed multipart/form-data request body."
         fields: dict[str, Any] = {}
         images: list[tuple[str, bytes]] = []
+        part_count = 0
+        max_parts = _MAX_EDIT_IMAGES * 4 + 16
         for part in msg.iter_parts():
+            part_count += 1
+            if part_count > max_parts:
+                return None, None, f"Multipart form exceeds maximum allowed parts ({max_parts})."
             field_name = part.get_param("name", header="content-disposition")
             if not isinstance(field_name, str) or not field_name:
                 continue
