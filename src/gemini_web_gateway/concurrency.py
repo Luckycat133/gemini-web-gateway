@@ -520,25 +520,18 @@ class _ConcurrencyLimiter:
                     cooldown_rem = self.stream_generate_cooldown_remaining()
                     if cooldown_rem > 0:
                         raise _StreamGenerateRateLimitedError(retry_after=max(1, int(cooldown_rem + 0.99)))
-                    pace_rem = self._sg_pace_until - tmod.monotonic()
-                    if pace_rem > 0:
-                        if deadline is not None:
-                            rem_wait = deadline - tmod.monotonic()
-                            if rem_wait <= 0:
-                                raise asyncio.TimeoutError()
-                            await _sleep_or_disconnect(min(pace_rem, rem_wait), is_disconnected=is_disconnected)
-                        else:
-                            await _sleep_or_disconnect(pace_rem, is_disconnected=is_disconnected)
+                    pace_until = self._sg_pace_until
                 else:
-                    ps_pace_rem = self._ps_heavy_pace_until - tmod.monotonic()
-                    if ps_pace_rem > 0:
-                        if deadline is not None:
-                            rem_wait = deadline - tmod.monotonic()
-                            if rem_wait <= 0:
-                                raise asyncio.TimeoutError()
-                            await _sleep_or_disconnect(min(ps_pace_rem, rem_wait), is_disconnected=is_disconnected)
-                        else:
-                            await _sleep_or_disconnect(ps_pace_rem, is_disconnected=is_disconnected)
+                    pace_until = self._ps_heavy_pace_until
+                pace_rem = pace_until - tmod.monotonic()
+                if pace_rem > 0:
+                    if deadline is not None:
+                        rem_wait = deadline - tmod.monotonic()
+                        if rem_wait <= 0:
+                            raise asyncio.TimeoutError()
+                        await _sleep_or_disconnect(min(pace_rem, rem_wait), is_disconnected=is_disconnected)
+                    else:
+                        await _sleep_or_disconnect(pace_rem, is_disconnected=is_disconnected)
             elif model_sem is not None:
                 await _await_or_disconnect(
                     model_sem.acquire(),

@@ -117,33 +117,27 @@ async def _cleanup_chat_ids(
         return None
 
     async def _delete_one(cid: str) -> None:
-        if protected(cid):
-            return
-        deleted = False
-        live_client = await _get_live_client()
-        # Legacy HTTP no-hang turns may have Task metadata even with temporary=True.
-        # Clean only this owned target before deleting its conversation.
-        if protected(cid):
-            return
-        if live_client is not None and getattr(live_client, "client", None) is not None:
-            with suppress(Exception):
-                await delete_task_meta_fn(live_client, cid)
-        if protected(cid):
-            return
-        with suppress(Exception):
-            deleted = bool(await delete_chat_fn(cid))
-        if not deleted and retry_delay > 0:
-            await asyncio.sleep(retry_delay)
-            live_client = await _get_live_client()
+        async def _attempt_delete() -> bool:
             if protected(cid):
-                return
+                return True
+            live_client = await _get_live_client()
+            # Legacy HTTP no-hang turns may have Task metadata even with temporary=True.
+            # Clean only this owned target before deleting its conversation.
+            if protected(cid):
+                return True
             if live_client is not None and getattr(live_client, "client", None) is not None:
                 with suppress(Exception):
                     await delete_task_meta_fn(live_client, cid)
             if protected(cid):
-                return
+                return True
             with suppress(Exception):
-                deleted = bool(await delete_chat_fn(cid))
+                return bool(await delete_chat_fn(cid))
+            return False
+
+        deleted = await _attempt_delete()
+        if not deleted and retry_delay > 0:
+            await asyncio.sleep(retry_delay)
+            deleted = await _attempt_delete()
         if not deleted:
             with suppress(Exception):
                 schedule_cleanup_fn(
