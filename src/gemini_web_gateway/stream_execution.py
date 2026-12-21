@@ -388,7 +388,7 @@ async def run_locked_stream_execution(
                                                 and allowed_tools
                                                 and not tool_calls
                                                 and not attempt_state.downstream_emitted
-                                                and exec_state.canned_refusal_retries < 2
+                                                and (exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2
                                                 and not tag_filter.has_pending_tool_call()
                                             ):
                                                 raw_lower = text_acc.text.lower()
@@ -440,7 +440,7 @@ async def run_locked_stream_execution(
                                     started=started,
                                     slot_acquired_at=exec_state.slot_acquired_at,
                                     completed_failure_retries=exec_state.completed_failure_retries,
-                                    canned_refusal_retries=exec_state.canned_refusal_retries,
+                                    canned_refusal_retries=exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count,
                                     backoff_schedule=resolve_hook(
                                         "_COMPLETED_FAILURE_BACKOFF_SECONDS", completed_failure_backoff_default
                                     ),
@@ -451,11 +451,10 @@ async def run_locked_stream_execution(
                                     if failure_decision.retry_kind == "completed_failure":
                                         exec_state.completed_failure_error = candidate_visible
                                         exec_state.completed_failure_retries += 1
+                                    elif failure_decision.retry_kind == "tool_amnesia":
+                                        exec_state.tool_amnesia_retry_count += 1
                                     else:
-                                        if failure_decision.retry_kind == "tool_amnesia":
-                                            exec_state.tool_amnesia_retry_count += 1
-                                        else:
-                                            exec_state.canned_refusal_retries += 1
+                                        exec_state.canned_refusal_retries += 1
                                     exec_state.last_retry_reason = failure_decision.retry_reason
                                     retry_delay = failure_decision.retry_delay
                                     prev_cid, existing_meta = await discard_attempt_chat(
