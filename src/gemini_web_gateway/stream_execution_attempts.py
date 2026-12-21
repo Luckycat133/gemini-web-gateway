@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import logging
 import os
@@ -23,6 +24,7 @@ from .concurrency import (
 )
 from .protocol import _extract_chat_cid
 from .sticky_store import StickyChatStore
+
 from .stream_execution_helpers import (
     AttemptStreamState,
     StreamExecutionState,
@@ -184,8 +186,6 @@ async def handle_attempt_exception(
             state.attachment_scope_changed = True
         else:
             if not getattr(client, "_running", True):
-                from contextlib import suppress
-
                 with suppress(Exception):
                     client = await limiter.acquire_slot_client(slot_id, reset=False)
             prev_cid, existing_meta = await discard_attempt_chat(
@@ -380,8 +380,6 @@ async def handle_attempt_exception(
         )
 
     if decision.client_reset_mode == "reset_false":
-        from contextlib import suppress
-
         with suppress(Exception):
             client = await limiter.acquire_slot_client(slot_id, reset=False)
     if decision.should_evict_prev_cid and prev_cid:

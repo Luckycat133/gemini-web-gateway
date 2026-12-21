@@ -623,6 +623,7 @@ class StickyChatStore:
                     self._remove_key_tracking_locked(oldest_key, oldest.chat_id, evict_cids)
         async with self._guard:
             should_schedule_cleanup = bool(cid and not self._cid_protected(cid))
+            evict_cids = [c for c in evict_cids if c != cid and c not in self._cid_counts]
         if should_schedule_cleanup:
             schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
             with suppress(Exception):
@@ -633,7 +634,6 @@ class StickyChatStore:
                     source="http_api:sticky",
                     reschedule_pending=True,
                 )
-        evict_cids = [c for c in evict_cids if c != cid and c not in self._cid_counts]
         cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
         await cleanup_fn(evict_cids)
         return cid
