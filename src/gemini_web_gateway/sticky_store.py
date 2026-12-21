@@ -324,23 +324,25 @@ class StickyChatStore:
             self._cid_locks.pop(cid, None)
 
     def require_verified_previous_turn(self, owner: str | None, cid: str | None) -> None:
-        if cid:
-            exp = self._uncertain_cids.get((owner, cid))
-            if exp is not None:
-                if _time_mod().monotonic() >= exp:
-                    self._expire_uncertain_cid_locked((owner, cid))
-                else:
-                    raise ProcessSessionUncertainError("The original Chat turn has no verified outcome.")
-        if cid and (owner, cid) in self._pending_cid_cleanup:
-            raise ProcessSessionUncertainError("The queued Chat conversation was retired before dispatch.")
+        with self._sync_guard:
+            if cid:
+                exp = self._uncertain_cids.get((owner, cid))
+                if exp is not None:
+                    if _time_mod().monotonic() >= exp:
+                        self._expire_uncertain_cid_locked((owner, cid))
+                    else:
+                        raise ProcessSessionUncertainError("The original Chat turn has no verified outcome.")
+            if cid and (owner, cid) in self._pending_cid_cleanup:
+                raise ProcessSessionUncertainError("The queued Chat conversation was retired before dispatch.")
 
     def _pin_cid(self, owner: str | None, cid: str) -> None:
-        key = (owner, cid)
-        state, users = self._cid_pins.get(key, (None, 0))
-        if state is None:
-            state = SessionState(session=None, upstream_chat_id=cid, account_key=owner, unverified_chat_ids={cid})
-        self._cid_pins[key] = (state, users + 1)
-        self._cid_locks.setdefault(cid, asyncio.Lock())
+        with self._sync_guard:
+            key = (owner, cid)
+            state, users = self._cid_pins.get(key, (None, 0))
+            if state is None:
+                state = SessionState(session=None, upstream_chat_id=cid, account_key=owner, unverified_chat_ids={cid})
+            self._cid_pins[key] = (state, users + 1)
+            self._cid_locks.setdefault(cid, asyncio.Lock())
         schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
         try:
             observation = schedule_fn(
@@ -354,8 +356,9 @@ class StickyChatStore:
             ):
                 raise ProcessSessionUncertainError("The Chat conversation could not be protected from cleanup.")
         except Exception as error:
-            self._mark_uncertain_cid_locked(key)
-            self._cid_pins[key] = (state, users)
+            with self._sync_guard:
+                self._mark_uncertain_cid_locked(key)
+                self._cid_pins[key] = (state, users)
             if isinstance(error, ProcessSessionUncertainError):
                 raise
             raise ProcessSessionUncertainError("The Chat conversation cleanup protection could not be verified.") from error
@@ -370,35 +373,38 @@ class StickyChatStore:
 
     def _unpin_cid(self, owner: str | None, cid: str) -> bool:
         key = (owner, cid)
-        state, users = self._cid_pins[key]
-        if users > 1:
-            self._cid_pins[key] = (state, users - 1)
-            return False
-        exp = self._uncertain_cids.get(key)
-        if exp is not None and _time_mod().monotonic() < exp:
-            self._cid_pins[key] = (state, 0)
-            return False
-        if exp is not None:
-            self._uncertain_cids.pop(key, None)
-        self._cid_pins.pop(key)
-        if self._cid_protected(cid):
-            return False
-        self._cleanup_cid_lock_locked(cid)
-        cleanup = key in self._pending_cid_cleanup
-        self._pending_cid_cleanup.discard(key)
-        if cleanup:
-            # Deferred deletion invalidates every checkpoint, including ones
-            # recorded after retirement while another reference held the CID.
-            for entry_key in self._cid_keys.pop(cid, []):
-                self._entries.pop(entry_key, None)
-            self._cid_counts.pop(cid, None)
+        with self._sync_guard:
+            state, users = self._cid_pins[key]
+            if users > 1:
+                self._cid_pins[key] = (state, users - 1)
+                return False
+            exp = self._uncertain_cids.get(key)
+            if exp is not None and _time_mod().monotonic() < exp:
+                self._cid_pins[key] = (state, 0)
+                return False
+            if exp is not None:
+                self._uncertain_cids.pop(key, None)
+            self._cid_pins.pop(key)
+            if self._cid_protected(cid):
+                return False
             self._cleanup_cid_lock_locked(cid)
-            self._spilled_cids.discard(cid)
+            cleanup = key in self._pending_cid_cleanup
+            self._pending_cid_cleanup.discard(key)
+            if cleanup:
+                # Deferred deletion invalidates every checkpoint, including ones
+                # recorded after retirement while another reference held the CID.
+                for entry_key in self._cid_keys.pop(cid, []):
+                    self._entries.pop(entry_key, None)
+                self._cid_counts.pop(cid, None)
+                self._cleanup_cid_lock_locked(cid)
+                self._spilled_cids.discard(cid)
+            delete_after = 0 if cleanup else max(0, int(self._idle_ttl_seconds))
+            source = "http_api:cleanup_retry" if cleanup else "http_api:sticky"
         schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
         with suppress(Exception):
             schedule_fn(
-                cid, retain_chat=False, delete_after_seconds=0 if cleanup else max(0, int(self._idle_ttl_seconds)),
-                source="http_api:cleanup_retry" if cleanup else "http_api:sticky",
+                cid, retain_chat=False, delete_after_seconds=delete_after,
+                source=source,
                 reschedule_pending=True, _owner_account=owner,
             )
         return cleanup

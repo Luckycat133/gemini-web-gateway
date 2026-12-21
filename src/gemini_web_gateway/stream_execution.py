@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import nullcontext, suppress
 import logging
-import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -29,7 +28,6 @@ from gemini_web_core.services.resilience import try_auto_refresh_auth
 from gemini_web_core.utils import extract_remote_chat_id
 
 from .concurrency import (
-    _SERIALIZED_PROCESS_SESSION_MODELS,
     _ChatRetriesPaused,
     _ChatUpstreamError,
     _ConcurrencyLimiter,
@@ -293,7 +291,7 @@ async def run_locked_stream_execution(
                             endpoint=endpoint,
                             model=model,
                             thinking_level=thinking_level,
-                            serialized=(not use_ps_hint) or bool(file_paths) or (model in _SERIALIZED_PROCESS_SESSION_MODELS),
+                            serialized=(not use_ps_hint) or bool(file_paths),
                             check_sg_cooldown=not use_ps_hint,
                             is_disconnected=is_disconnected,
                         ) as slot_id:
@@ -489,8 +487,6 @@ async def run_locked_stream_execution(
                                     else:
                                         if use_ps:
                                             limiter.note_process_session_success(model)
-                                            if model in _SERIALIZED_PROCESS_SESSION_MODELS and not os.environ.get("PYTEST_CURRENT_TEST"):
-                                                limiter.note_process_session_heavy_pace()
                                         for ev in apply_provisional_flush(attempt_state):
                                             downstream_emitted = attempt_state.downstream_emitted
                                             yield ev
@@ -561,7 +557,7 @@ async def run_locked_stream_execution(
         full_visible = "".join(visible_text_parts).strip()
         gen_fail_fn = resolve_hook("is_generation_failure_reply", is_generation_failure_reply)
         if not tool_calls and (gen_fail_fn(full_visible) or _is_transient_generation_failure(full_visible)):
-            if prev_cid and cleanup_lease is None:
+            if prev_cid:
                 await store.evict_chat(prev_cid)
             raise RuntimeError(full_visible)
         cid, recorded = await finalize_sticky_session(
