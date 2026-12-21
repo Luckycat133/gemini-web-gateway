@@ -268,7 +268,7 @@ class StickyChatStore:
         if pin is not None and pin[1] == 0:
             self._cid_pins.pop(key, None)
         owner, cid = key
-        if not self._cid_protected(cid):
+        if not self._cid_protected_locked(cid):
             for entry_key in self._cid_keys.pop(cid, []):
                 self._entries.pop(entry_key, None)
             self._cid_counts.pop(cid, None)
@@ -306,21 +306,26 @@ class StickyChatStore:
         acct_key_fn = _http_api_attr("current_account_key", current_account_key)
         return _HttpChatCleanupLease(self, acct_key_fn())
 
+    def _cid_protected_locked(self, cid: str) -> bool:
+        if not cid:
+            return False
+        pin_total = sum(users for (_, pin_cid), (_, users) in self._cid_pins.items() if pin_cid == cid)
+        count = self._cid_pin_counts.get(cid)
+        if count is not None:
+            return max(count, pin_total) > 0
+        return pin_total > 0
+
     def _cid_protected(self, cid: str) -> bool:
         if not cid:
             return False
         with self._sync_guard:
-            pin_total = sum(users for (_, pin_cid), (_, users) in self._cid_pins.items() if pin_cid == cid)
-            count = self._cid_pin_counts.get(cid)
-            if count is not None:
-                return max(count, pin_total) > 0
-            return pin_total > 0
+            return self._cid_protected_locked(cid)
 
     def _cleanup_cid_lock_locked(self, cid: str) -> None:
         lock = self._cid_locks.get(cid)
         if lock is not None and lock.locked():
             return
-        if cid not in self._cid_counts and not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
+        if cid not in self._cid_counts and not self._cid_protected_locked(cid) and self._cid_lock_users.get(cid, 0) == 0:
             self._cid_locks.pop(cid, None)
 
     def require_verified_previous_turn(self, owner: str | None, cid: str | None) -> None:
@@ -385,7 +390,7 @@ class StickyChatStore:
             if exp is not None:
                 self._uncertain_cids.pop(key, None)
             self._cid_pins.pop(key)
-            if self._cid_protected(cid):
+            if self._cid_protected_locked(cid):
                 return False
             self._cleanup_cid_lock_locked(cid)
             cleanup = key in self._pending_cid_cleanup
