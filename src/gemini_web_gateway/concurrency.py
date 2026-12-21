@@ -387,31 +387,33 @@ class _ConcurrencyLimiter:
         thinking_level: str = "",
     ) -> str:
         """Reserve a queue slot up front so overload rejects with 429/529 before streaming starts."""
-        if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
-            self._rejected += 1
-            raise _GatewayOverloadedError()
-        tmod = _time_mod()
-        ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
-        if ticket_id in self._entries:
-            raise ValueError(f"Duplicate reservation ticket_id: {ticket_id}")
-        self._queued += 1
-        self._entries[ticket_id] = QueueEntry(
-            id=ticket_id,
-            endpoint=endpoint,
-            model=model,
-            thinking_level=thinking_level,
-            state="queued",
-            enqueued_at=tmod.time(),
-            enqueued_mono=tmod.monotonic(),
-        )
-        return ticket_id
+        with self._slot_lock:
+            if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
+                self._rejected += 1
+                raise _GatewayOverloadedError()
+            tmod = _time_mod()
+            ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+            if ticket_id in self._entries:
+                raise ValueError(f"Duplicate reservation ticket_id: {ticket_id}")
+            self._queued += 1
+            self._entries[ticket_id] = QueueEntry(
+                id=ticket_id,
+                endpoint=endpoint,
+                model=model,
+                thinking_level=thinking_level,
+                state="queued",
+                enqueued_at=tmod.time(),
+                enqueued_mono=tmod.monotonic(),
+            )
+            return ticket_id
 
     def cancel_reservation(self, ticket_id: str | None = None) -> None:
         if ticket_id is None:
             return
-        entry = self._entries.pop(ticket_id, None)
-        if entry is not None and entry.state == "queued" and self._queued > 0:
-            self._queued -= 1
+        with self._slot_lock:
+            entry = self._entries.pop(ticket_id, None)
+            if entry is not None and entry.state == "queued" and self._queued > 0:
+                self._queued -= 1
 
     def model_concurrency_limits(self) -> dict[str, int]:
         """Return effective per-model processSession concurrency limits (capped by global max_concurrent)."""
@@ -473,10 +475,11 @@ class _ConcurrencyLimiter:
 
     async def close(self) -> None:
         """Reset transient limiter state on shutdown without blocking on active slots."""
-        self._sg_cooldown_until = 0.0
-        self._sg_pace_until = 0.0
-        self._ps_cooldown_until = 0.0
-        self._ps_heavy_pace_until = 0.0
+        with self._slot_lock:
+            self._sg_cooldown_until = 0.0
+            self._sg_pace_until = 0.0
+            self._ps_cooldown_until = 0.0
+            self._ps_heavy_pace_until = 0.0
 
     @asynccontextmanager
     async def slot(

@@ -695,8 +695,8 @@ async def _iter_with_keepalive(
     finally:
         if not task.done():
             task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await task
+        with suppress(asyncio.CancelledError, Exception, asyncio.TimeoutError):
+            await asyncio.wait_for(task, timeout=2.0)
 
 
 class _StreamLease:

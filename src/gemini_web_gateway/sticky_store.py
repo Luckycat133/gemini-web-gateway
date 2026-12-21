@@ -318,6 +318,9 @@ class StickyChatStore:
         return any(key[1] == cid for key in self._cid_pins)
 
     def _cleanup_cid_lock_locked(self, cid: str) -> None:
+        lock = self._cid_locks.get(cid)
+        if lock is not None and lock.locked():
+            return
         if cid not in self._cid_counts and not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
             self._cid_locks.pop(cid, None)
 
