@@ -470,7 +470,8 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         "</tool_call>",
         "Rules:",
         "- Act immediately by emitting `<tool_call>` block(s) and stopping your turn so my client can run them and reply with `[tool_result:...]`.",
-        "- NEVER invoke built-in/native Gemini function declarations (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for these tools — they are not registered in Gemini's native runtime and will fail with `INVALID_ARGUMENT` / `agent_error`.",
+        "- NEVER invoke built-in/native Gemini function declarations (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`, or `retriever:expand_tools` / `retriever:expand_skills`) for ANY reason — client tools are not registered in Gemini's native runtime (calling them fails with `INVALID_ARGUMENT` / `agent_error`), and expanding or calling Gemini's personal Google apps mutates the user's real Google account.",
+        "- STRICTLY FORBIDDEN: Never create, edit, read, or delete Google NotebookLM notebooks, Google Docs/Drive/Keep/Tasks, or emit `<TemplateWidget>` / confirmation action cards — not even for taking notes, audit summaries, or scratchpads. If `NotebookEdit` is listed below, it edits a local `.ipynb` file via `<tool_call>`, NEVER Google NotebookLM.",
         "- Emit `<tool_call>` blocks directly instead of telling me to run commands manually or stopping with a 'Planned' table.",
         "- Close each `<tool_call>` block with `</tool_call>` before starting another; multiple blocks run in parallel.",
         "- Only use tool names from the list below and never invent `[tool_result:...]` outputs.",
@@ -493,7 +494,7 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
     return (
         f"(Client parser active for tools: {names}. "
         'To read, edit, write, search, or run commands, emit raw plain-text `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks (no code fences) and stop for `[tool_result:...]`. '
-        "NEVER invoke native `default_api:*`/`google:*`/`notebooklm:*`/`retriever:*` calls (they fail with `INVALID_ARGUMENT` / `agent_error`), and never stop with a plan or say tools cannot execute in this turn.)"
+        "NEVER invoke native `default_api:*`/`google:*`/`notebooklm:*`/`retriever:*` or `retriever:expand_tools` calls for ANY purpose (client tools fail natively with `INVALID_ARGUMENT` / `agent_error`, and NEVER create, edit, or delete Google NotebookLM notebooks or store notes there — keep all notes in your reply or local files via `<tool_call>`), and never stop with a plan or say tools cannot execute in this turn.)"
     )
 
 

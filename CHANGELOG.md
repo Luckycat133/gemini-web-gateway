@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.31 (2026-12-21)
+
+- **Prevent Gemini Web Server-Side NotebookLM & Extension Leaks (`tool_protocol.py`, `refusal_detector.py`, `stream_filter.py`, `stream_outcome.py`, `stream_runner.py`):**
+  - Strengthen tool bridge, sticky reminder, and tool-amnesia retry prompts to unconditionally forbid `retriever:expand_tools`, `retriever:expand_skills`, Google NotebookLM mutations, Google Workspace apps, `<TemplateWidget>`, and confirmation action cards for any purpose (clarifying that client-side `NotebookEdit` targets local `.ipynb` files via `<tool_call>`, never Google NotebookLM).
+  - Detect unquoted Gemini native confirmation action-card replies (`googleusercontent.com/action_card_content/<uuid>`) as retryable native-tool drift (ignoring code fences and backticked literals) so the gateway retries fresh instead of returning broken confirmation cards or poisoning sticky sessions.
+  - Evict sticky server-side chats whenever a completed reply leaks an unquoted `gemini.google.com/notebook/<uuid>` or native action card URL, and strip `<TemplateWidget>...</TemplateWidget>` UI tags outside markdown code blocks in `_StreamTagFilter`.
+
 ## 0.1.30 (2026-12-20)
 
 - **Accurate CJK & Thinking Token Estimation (`tool_protocol.py`, `routes_anthropic.py`, `routes_openai.py`, `stream_outcome.py`, `stream_runner.py`):**

@@ -64,6 +64,8 @@ from .stream_filter import (
     _FieldDeltaAccumulator,
     _StreamLease,
     _StreamTagFilter,
+    _has_unquoted_native_notebook_url,
+    _is_native_action_card_reply,
     _is_tool_amnesia_refusal,
     _is_transient_generation_failure,
     _should_hold_provisional_buffer,
@@ -631,7 +633,20 @@ async def _execute_gemini_stream(
                                                 if use_ps
                                                 else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
                                             )
-                                            observed_meta = _normalize_chat_metadata(chat_meta)
+                                            if _has_unquoted_native_notebook_url(candidate_visible) or _is_native_action_card_reply(candidate_visible):
+                                                logger.warning(
+                                                    "Evicting sticky chat after native Gemini extension/NotebookLM leak endpoint=%s model=%s",
+                                                    endpoint, model,
+                                                )
+                                                await _discard_attempt_chat(active_chat, final_response)
+                                                if prev_cid:
+                                                    evict_target = prev_cid
+                                                    prev_cid = None
+                                                    existing_meta = None
+                                                    await store.evict_chat(evict_target)
+                                                observed_meta = []
+                                            else:
+                                                observed_meta = _normalize_chat_metadata(chat_meta)
                                 except asyncio.CancelledError as error:
                                     if getattr(error, "process_session_uncertain", False):
                                         await _retain_uncertain(error)

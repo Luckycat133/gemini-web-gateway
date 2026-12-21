@@ -23,6 +23,14 @@ _LEADING_BOILERPLATE_RE = re.compile(
     r"\A(?:\s*(?:`?claude-mem`?\s+(?:has\s+paused|observer\s+outage\s+note)[^\n]*|#{1,6}\s+[^\n]*)\n+)+",
     re.IGNORECASE,
 )
+_NATIVE_ACTION_CARD_URL_RE = re.compile(
+    r"https?://googleusercontent\.com/action_card_content/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_NATIVE_NOTEBOOK_URL_RE = re.compile(
+    r"https?://gemini\.google\.com/notebook/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
 
 # Unconditional Gemini native-runtime leak signals (scoped to refusal/availability/tool-call context).
 _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
@@ -242,10 +250,36 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
     return has_shell or has_write
 
 
+def _is_native_action_card_reply(text: str) -> bool:
+    """Detect Gemini native confirmation/action-card replies from server-side extensions."""
+    if not text or "action_card_content/" not in text.lower():
+        return False
+    stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
+    for match in _NATIVE_ACTION_CARD_URL_RE.finditer(stripped):
+        if not _is_quoted_match(stripped, match.start()):
+            return True
+    return False
+
+
+def _has_unquoted_native_notebook_url(text: str) -> bool:
+    """Detect unquoted Gemini NotebookLM URLs created/referenced by server-side extensions."""
+    if not text or "gemini.google.com/notebook/" not in text.lower():
+        return False
+    stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
+    for match in _NATIVE_NOTEBOOK_URL_RE.finditer(stripped):
+        if not _is_quoted_match(stripped, match.start()):
+            return True
+    return False
+
+
 def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[str] | None = None) -> bool:
     """Detect EN/ZH refusals where the model forgets client-side tools are available."""
     if not text or not text.strip():
         return False
+    if _is_native_action_card_reply(text):
+        return True
     lead = _strip_amnesia_scan_copy(text)[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
     if not lead:
         return False
@@ -270,7 +304,7 @@ def _should_hold_provisional_buffer(
         return True
     if len(text) <= _PROVISIONAL_BUFFER_MAX_CHARS:
         return True
-    if _is_transient_failure_prefix(text):
+    if _is_transient_failure_prefix(text) or _is_native_action_card_reply(text):
         return True
     if not has_tools and not allowed_tools:
         return False
@@ -294,6 +328,7 @@ def _is_retryable_canned_refusal(
     return (
         normalized in _CANNED_REFUSAL_REPLIES
         or _is_transient_generation_failure(normalized)
+        or _is_native_action_card_reply(text)
         or gen_fail_fn(normalized)
         or research_refusal_fn(normalized)
         or (len(normalized) <= _PROVISIONAL_BUFFER_MAX_CHARS and bool(_CANNED_REFUSAL_RE.match(normalized)))
