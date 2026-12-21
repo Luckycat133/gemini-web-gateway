@@ -409,7 +409,7 @@ async def run_locked_stream_execution(
                                             close_fn = getattr(upstream_iter, "aclose", None)
                                             if callable(close_fn):
                                                 with suppress(Exception):
-                                                    await close_fn()
+                                                    await asyncio.wait_for(close_fn(), timeout=2.0)
 
                                 if not early_aborted_tool_amnesia:
                                     for ev in apply_tag_events(attempt_state, tag_filter.finalize(), check_hold=False):
