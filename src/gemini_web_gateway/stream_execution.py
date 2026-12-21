@@ -561,7 +561,7 @@ async def run_locked_stream_execution(
         full_visible = "".join(visible_text_parts).strip()
         gen_fail_fn = resolve_hook("is_generation_failure_reply", is_generation_failure_reply)
         if not tool_calls and (gen_fail_fn(full_visible) or _is_transient_generation_failure(full_visible)):
-            if prev_cid:
+            if prev_cid and cleanup_lease is None:
                 await store.evict_chat(prev_cid)
             raise RuntimeError(full_visible)
         cid, recorded = await finalize_sticky_session(
