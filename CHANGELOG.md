@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Rename `tests/test_wave2_gateway_hardening.py` to `tests/test_stream_filter_and_retry_hardening.py` and remove pass-through provisional/tag wrappers in `stream_execution_attempts.py`.
+- Count `tool_amnesia` retries toward the refusal retry budget (`929bf39`), reset per-attempt `observed_cids` and retain sticky chat on uncertain tool errors (`0c3681a`), deduplicate helpers/fix circular imports (`4918002`), deduplicate model family canonicalization (`9b94d56`), and clean stream execution helpers (`d043a23`).
 
 - Harden streaming pipeline (`stream_filter.py`, `stream_helpers.py`, `stream_runner.py`, `tool_protocol.py`) with pre-compiled regexes, bounded buffers, and clean cancellation/cleanup handling.
 - Add CLI port (`1..65535`) validation and bounded/safe telemetry & log rotation hygiene.
