@@ -29,7 +29,6 @@ from .stream_execution_helpers import (
     AttemptStreamState,
     StreamExecutionState,
     flush_provisional_buffer,
-    handle_tag_events,
 )
 from .stream_filter import _strip_transient_generation_failure_suffix
 from .stream_helpers import record_emitted_text, record_emitted_tool
@@ -86,25 +85,6 @@ async def discard_attempt_chat(
             cleanup_lease.pin(target)
         await cleanup_lease.release_cids(targets, cleanup=True)
     return next_prev_cid, next_existing_meta
-
-
-def apply_tag_events(
-    attempt: AttemptStreamState,
-    events: list[tuple[str, Any]],
-    *,
-    check_hold: bool,
-) -> list[tuple[str, Any]]:
-    """Delegate tag-event processing to the shared stream_execution_helpers implementation."""
-    return handle_tag_events(attempt, events, check_hold=check_hold)
-
-
-def apply_provisional_flush(
-    attempt: AttemptStreamState,
-    *,
-    drop_transient_error_text: bool = False,
-) -> list[tuple[str, Any]]:
-    """Flush buffered provisional events for the active attempt."""
-    return flush_provisional_buffer(attempt, drop_transient_error_text=drop_transient_error_text)
 
 
 def append_formatted_images_to_attempt(

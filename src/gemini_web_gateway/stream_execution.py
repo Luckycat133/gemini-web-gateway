@@ -45,12 +45,15 @@ from .routes_gateway import _ps_max_prompt_bytes, _temporary_chat_enabled
 from .sticky_store import StickyChatStore
 from .stream_execution_attempts import (
     append_formatted_images_to_attempt,
-    apply_provisional_flush,
-    apply_tag_events,
     discard_attempt_chat,
     handle_attempt_exception,
 )
-from .stream_execution_helpers import AttemptStreamState, StreamExecutionState
+from .stream_execution_helpers import (
+    AttemptStreamState,
+    StreamExecutionState,
+    flush_provisional_buffer,
+    handle_tag_events,
+)
 from .stream_filter import (
     _FieldDeltaAccumulator,
     _is_tool_amnesia_refusal,
@@ -381,7 +384,7 @@ async def run_locked_stream_execution(
                                                 tag_filter = attempt_state.tag_filter
                                             text_piece = text_acc.consume(chunk)
                                             if text_piece:
-                                                for ev in apply_tag_events(attempt_state, tag_filter.feed(text_piece), check_hold=True):
+                                                for ev in handle_tag_events(attempt_state, tag_filter.feed(text_piece), check_hold=True):
                                                     downstream_emitted = attempt_state.downstream_emitted
                                                     yield ev
                                             if (
@@ -412,7 +415,7 @@ async def run_locked_stream_execution(
                                                     await asyncio.wait_for(close_fn(), timeout=2.0)
 
                                 if not early_aborted_tool_amnesia:
-                                    for ev in apply_tag_events(attempt_state, tag_filter.finalize(), check_hold=False):
+                                    for ev in handle_tag_events(attempt_state, tag_filter.finalize(), check_hold=False):
                                         downstream_emitted = attempt_state.downstream_emitted
                                         yield ev
 
@@ -487,7 +490,7 @@ async def run_locked_stream_execution(
                                     else:
                                         if use_ps:
                                             limiter.note_process_session_success(model)
-                                        for ev in apply_provisional_flush(attempt_state):
+                                        for ev in flush_provisional_buffer(attempt_state):
                                             downstream_emitted = attempt_state.downstream_emitted
                                             yield ev
                                         chat_meta = (
