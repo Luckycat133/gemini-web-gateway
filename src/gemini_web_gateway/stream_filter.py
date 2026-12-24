@@ -21,6 +21,8 @@ from .refusal_detector import (
     _FENCED_CODE_BLOCK_RE,
     _INLINE_CODE_TOKEN_RE,
     _LEADING_BOILERPLATE_RE,
+    _NATIVE_ACTION_CARD_URL_RE,
+    _NATIVE_NOTEBOOK_URL_RE,
     _ORPHAN_CLOSE_TAG_PREFIX_RE,
     _ORPHAN_CLOSE_TAG_SUFFIX_RE,
     _PROVISIONAL_BUFFER_MAX_CHARS,
@@ -35,7 +37,9 @@ from .refusal_detector import (
     _TRANSIENT_FAILURE_SUFFIX_RE,
     _UNCLOSED_FENCE_RE,
     _has_transient_failure_keyword,
+    _has_unquoted_native_notebook_url,
     _http_api_attr,
+    _is_native_action_card_reply,
     _is_quoted_match,
     _is_retryable_canned_refusal,
     _is_tool_amnesia_refusal,
@@ -91,6 +95,8 @@ __all__ = [
     "_FieldDeltaAccumulator",
     "_INLINE_CODE_TOKEN_RE",
     "_LEADING_BOILERPLATE_RE",
+    "_NATIVE_ACTION_CARD_URL_RE",
+    "_NATIVE_NOTEBOOK_URL_RE",
     "_ORPHAN_CLOSE_TAG_PREFIX_RE",
     "_ORPHAN_CLOSE_TAG_SUFFIX_RE",
     "_PROVISIONAL_BUFFER_MAX_CHARS",
@@ -108,7 +114,9 @@ __all__ = [
     "_TRANSIENT_FAILURE_SUFFIX_RE",
     "_UNCLOSED_FENCE_RE",
     "_has_transient_failure_keyword",
+    "_has_unquoted_native_notebook_url",
     "_http_api_attr",
+    "_is_native_action_card_reply",
     "_is_quoted_match",
     "_is_retryable_canned_refusal",
     "_is_tool_amnesia_refusal",
@@ -123,12 +131,13 @@ __all__ = [
     "_strip_transient_generation_failure_suffix",
 ]
 
+
 class _StreamTagFilter:
     """Incrementally strip <FollowUp .../> UI tags and parse <tool_call>...</tool_call> blocks."""
 
     _ORPHAN_JSON_MAX_BUFFER_CHARS = 262_144
-    _HEX_ESCAPE_RE = re.compile(r'(?<!\\)((?:\\\\)*)\\x([0-9a-fA-F]{2})')
-    _INT_TOKEN_RE = re.compile(r'-?(?:0|[1-9][0-9]*)')
+    _HEX_ESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\x([0-9a-fA-F]{2})")
+    _INT_TOKEN_RE = re.compile(r"-?(?:0|[1-9][0-9]*)")
     _ORPHAN_NAME_VALUE_RE = re.compile(r'\A\{\s*"name"\s*:\s*"([^"\\]+)"')
     _ORPHAN_NAME_PREFIX_RE = re.compile(
         r'\A\{\s*(?:"(?:n(?:a(?:m(?:e(?:"(?:\s*:\s*(?:"[^"\\]*)?)?)?)?)?)?)?)?\Z'
@@ -259,6 +268,19 @@ class _StreamTagFilter:
                         self._last_was_stripped_tag = True
                         self._buf = self._buf[max(1, consumed):]
                         continue
+                elif lower.startswith("<templatewidget"):
+                    after_name = self._buf[15:16]
+                    if not after_name:
+                        if not final:
+                            break
+                    elif after_name.isspace() or after_name in {"/", ">"}:
+                        consumed = self._consume_ui_widget_tag("templatewidget", final=final)
+                        if consumed is None:
+                            break
+                        self._pending_ws = ""
+                        self._last_was_stripped_tag = True
+                        self._buf = self._buf[max(1, consumed):]
+                        continue
                 elif lower.startswith("<image"):
                     after_name = self._buf[6:7]
                     if not after_name:
@@ -330,7 +352,9 @@ class _StreamTagFilter:
         return out
 
     def _is_possible_tag_prefix(self, lower: str) -> bool:
-        ui_prefixes = [] if self._in_code_fence else ["<followup", "<elicitationsgroup", "<image"]
+        ui_prefixes = (
+            [] if self._in_code_fence else ["<followup", "<elicitationsgroup", "<templatewidget", "<image"]
+        )
         prefixes = (
             [*ui_prefixes, "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]"]
             if self._allowed_tools
