@@ -202,6 +202,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     _validate_port(args.port)
     rotate_gateway_log_if_needed()
     load_mcp_env_defaults()
+    # Always run a fresh bootstrap + abuse_status check on long-lived gateway startup.
+    os.environ.setdefault("GEMINI_API_FRESH_INIT", "1")
     if args.api_key:
         os.environ["GEMINI_GATEWAY_API_KEY"] = args.api_key
     init_startup_infrastructure()

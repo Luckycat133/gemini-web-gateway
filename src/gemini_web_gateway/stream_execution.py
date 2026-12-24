@@ -43,6 +43,10 @@ from .protocol import (
     _normalize_chat_metadata,
     _save_generated_images,
 )
+from .refusal_detector import (
+    _has_unquoted_native_notebook_url,
+    _is_native_action_card_reply,
+)
 from .routes_gateway import _ps_max_prompt_bytes, _temporary_chat_enabled
 from .sticky_store import StickyChatStore
 from .stream_execution_attempts import (
@@ -270,6 +274,9 @@ async def run_locked_stream_execution(
                     async with store.acquire_cid_lock(prev_cid, is_disconnected=is_disconnected):
                         store.require_verified_previous_turn(cleanup_lease.owner, prev_cid)
                         client = await limiter.acquire_slot_client(0)
+                        if hasattr(limiter, "note_client_abuse_status"):
+                            limiter.note_client_abuse_status(getattr(client, "_abuse_status", None))
+                            limiter.check_abuse_guard()
                         use_reserved = not reservation_consumed
                         reservation_consumed = True
                         attempt_prompt_bytes = len(attempt_prompt.encode("utf-8"))
@@ -497,7 +504,23 @@ async def run_locked_stream_execution(
                                             if use_ps
                                             else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
                                         )
-                                        observed_meta = _normalize_chat_metadata(chat_meta)
+                                        if _has_unquoted_native_notebook_url(candidate_visible) or _is_native_action_card_reply(candidate_visible):
+                                            logger.warning(
+                                                "Evicting sticky chat after native Gemini extension/NotebookLM leak endpoint=%s model=%s",
+                                                endpoint, model,
+                                            )
+                                            prev_cid, existing_meta = await discard_attempt_chat(
+                                                chat_obj=active_chat,
+                                                resp_obj=final_response,
+                                                observed_cids=observed_cids,
+                                                prev_cid=prev_cid,
+                                                existing_meta=existing_meta,
+                                                store=store,
+                                                cleanup_lease=cleanup_lease,
+                                            )
+                                            observed_meta = []
+                                        else:
+                                            observed_meta = _normalize_chat_metadata(chat_meta)
                             except asyncio.CancelledError as error:
                                 if getattr(error, "process_session_uncertain", False):
                                     await _retain_uncertain(error)
