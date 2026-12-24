@@ -20,7 +20,15 @@ _FENCED_CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
 _UNCLOSED_FENCE_RE = re.compile(r"```.*\Z", re.DOTALL)
 _INLINE_CODE_TOKEN_RE = re.compile(r"`([A-Za-z0-9_.:/*-]{1,48})`")
 _LEADING_BOILERPLATE_RE = re.compile(
-    r"\A(?:\s*(?:claude-mem\s+has\s+paused[^\n]*|#{1,6}\s+[^\n]*)\n+)+",
+    r"\A(?:\s*(?:`?claude-mem`?\s+(?:has\s+paused|observer\s+outage\s+note)[^\n]*|#{1,6}\s+[^\n]*)\n+)+",
+    re.IGNORECASE,
+)
+_NATIVE_ACTION_CARD_URL_RE = re.compile(
+    r"https?://googleusercontent\.com/action_card_content/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_NATIVE_NOTEBOOK_URL_RE = re.compile(
+    r"https?://gemini\.google\.com/notebook/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
     re.IGNORECASE,
 )
 
@@ -242,10 +250,36 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
     return has_shell or has_write
 
 
+def _is_native_action_card_reply(text: str) -> bool:
+    """Detect Gemini native confirmation/action-card replies from server-side extensions."""
+    if not text or "action_card_content/" not in text.lower():
+        return False
+    stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
+    for match in _NATIVE_ACTION_CARD_URL_RE.finditer(stripped):
+        if not _is_quoted_match(stripped, match.start()):
+            return True
+    return False
+
+
+def _has_unquoted_native_notebook_url(text: str) -> bool:
+    """Detect unquoted Gemini NotebookLM URLs created/referenced by server-side extensions."""
+    if not text or "gemini.google.com/notebook/" not in text.lower():
+        return False
+    stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
+    for match in _NATIVE_NOTEBOOK_URL_RE.finditer(stripped):
+        if not _is_quoted_match(stripped, match.start()):
+            return True
+    return False
+
+
 def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[str] | None = None) -> bool:
     """Detect EN/ZH refusals where the model forgets client-side tools are available."""
     if not text or not text.strip():
         return False
+    if _is_native_action_card_reply(text):
+        return True
     lead = _strip_amnesia_scan_copy(text)[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
     if not lead:
         return False
@@ -270,7 +304,7 @@ def _should_hold_provisional_buffer(
         return True
     if len(text) <= _PROVISIONAL_BUFFER_MAX_CHARS:
         return True
-    if _is_transient_failure_prefix(text):
+    if _is_transient_failure_prefix(text) or _is_native_action_card_reply(text):
         return True
     if not has_tools and not allowed_tools:
         return False
@@ -294,6 +328,7 @@ def _is_retryable_canned_refusal(
     return (
         normalized in _CANNED_REFUSAL_REPLIES
         or _is_transient_generation_failure(normalized)
+        or _is_native_action_card_reply(text)
         or gen_fail_fn(normalized)
         or research_refusal_fn(normalized)
         or (len(normalized) <= _PROVISIONAL_BUFFER_MAX_CHARS and bool(_CANNED_REFUSAL_RE.match(normalized)))
@@ -315,14 +350,11 @@ def _is_transient_generation_failure(text: str) -> bool:
             return True
         if _TRANSIENT_FAILURE_REPEAT_RE.match(candidate):
             return True
-        # Also catch 1+ complete error phrases followed by a truncated repeat prefix
-        # (e.g. "...something else instead?I'm having a hard").
         prefix_match = _TRANSIENT_FAILURE_PREFIX_RE.match(candidate)
         if prefix_match is not None:
             tail = candidate[prefix_match.end():].strip().lower()
             if not tail or any(p.lower().startswith(tail) for p in _TRANSIENT_FAILURE_PHRASES):
                 return True
-    # Also catch a <tool_call> block (unclosed or unparsed malformed JSON) aborted with trailing Google error phrase(s).
     lower = normalized.lower()
     if "<tool_call" in lower and _TRANSIENT_FAILURE_SUFFIX_RE.search(normalized):
         return True
@@ -330,12 +362,7 @@ def _is_transient_generation_failure(text: str) -> bool:
 
 
 def _strip_transient_generation_failure_suffix(text: str) -> tuple[str, str | None]:
-    """Strip trailing/standalone upstream transient generation failure phrases from text.
-
-    Returns (cleaned_text, matched_error_phrase_or_None). Handles 1..N repeated error
-    phrases as well as an immediately preceding orphan `</tool_call>` tag when no
-    matching `<tool_call` precedes it in this text segment.
-    """
+    """Strip trailing/standalone upstream transient generation failure phrases from text."""
     if not text or not text.strip():
         return text, None
     if not _has_transient_failure_keyword(text):
@@ -349,7 +376,6 @@ def _strip_transient_generation_failure_suffix(text: str) -> tuple[str, str | No
         return text, None
     matched = _normalize_ws(match.group(0))
     prefix = text[: match.start()]
-    # If the error suffix immediately followed a stray orphan </tool_call> with no open tag, strip that too.
     if "<tool_call" not in prefix.lower() and "[tool_call" not in prefix.lower():
         prefix = _ORPHAN_CLOSE_TAG_SUFFIX_RE.sub("", prefix)
     return prefix.rstrip(), matched
@@ -379,10 +405,9 @@ def _is_truncated_unclosed_tool_call(text: str) -> bool:
         return False
     lower = stripped.lower()
     open_idx = lower.find("<tool_call")
-    if open_idx < 0:
+    if open_idx < 0 or _is_quoted_match(stripped, open_idx):
         return False
     if "</tool_call>" in lower[open_idx:]:
         return False
-    # Only treat as truncated tool-call failure when the reply is dominated by the unclosed call.
     prefix = stripped[:open_idx].strip()
     return len(prefix) <= _PROVISIONAL_BUFFER_MAX_CHARS

@@ -113,9 +113,6 @@ def _normalize_chat_metadata(chat_meta: Any) -> list[str]:
         return []
     if is_process_session_metadata(chat_meta):
         return [str(x) for x in chat_meta[:4] if isinstance(x, str)]
-    # StreamGenerate ChatSession metadata only needs [cid, rid, rcid]; stripping
-    # positional Nones from the 10-slot SDK array shifts the trailing "" into
-    # indices 3 -> 4 -> 5 across sticky turns and causes HTTP 400 on Turn 4.
     return [str(x) for x in chat_meta[:3] if isinstance(x, str)]
 
 
@@ -393,17 +390,12 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         return ""
     lines = [
         "Output Protocol (Client-Side Tool Execution):",
-        "You do not need built-in shell or filesystem access yourself. My local client program automatically parses raw `<tool_call>` JSON blocks from your plain visible reply text, executes each requested tool on my machine, and sends the real output back in the next message as `[tool_result:...]`.",
-        "Whenever a request calls for reading, editing, writing, searching, or running commands, immediately output one or more raw `<tool_call>` JSON blocks in this exact format (do NOT wrap in markdown code fences, and do NOT use `<function=...>` or `<parameter=...>` tags):",
+        "My local client parses raw `<tool_call>` JSON blocks from your reply, runs them locally, and returns `[tool_result:...]` next turn. Format (no markdown code fences):",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
-        "Rules:",
-        "- Act immediately by emitting `<tool_call>` block(s) and stopping your turn so my client can run them and reply with `[tool_result:...]`.",
-        "- NEVER invoke built-in/native Gemini function declarations (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for these tools — they are not registered in Gemini's native runtime and will fail with `INVALID_ARGUMENT` / `agent_error`.",
-        "- Emit `<tool_call>` blocks directly instead of telling me to run commands manually or stopping with a 'Planned' table.",
-        "- Close each `<tool_call>` block with `</tool_call>` before starting another; multiple blocks run in parallel.",
-        "- Only use tool names from the list below and never invent `[tool_result:...]` outputs.",
+        "- Emit `<tool_call>` block(s) directly and stop for `[tool_result:...]` (multiple blocks run in parallel; never invent `[tool_result:...]`).",
+        "- Use only listed tool names via `<tool_call>`; do not call built-in Gemini tools/extensions (e.g. `default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`).",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: Output at least one `<tool_call>` block from the list below in this reply.")
@@ -421,9 +413,9 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f"(Client parser active for tools: {names}. "
-        'To read, edit, write, search, or run commands, emit raw plain-text `<tool_call>{"name": "<tool_name>", "arguments": {...}}</tool_call>` JSON blocks (no code fences) and stop for `[tool_result:...]`. '
-        "NEVER invoke native `default_api:*`/`google:*`/`notebooklm:*`/`retriever:*` calls (they fail with `INVALID_ARGUMENT` / `agent_error`), and never stop with a plan or say tools cannot execute in this turn.)"
+        f'(Client parser active for tools: {names}. Emit raw `<tool_call>{{"name":"<tool_name>","arguments":{{...}}}}</tool_call>` '
+        "blocks directly (no fences) and stop for `[tool_result:...]`; "
+        "do not call built-in Gemini tools/extensions.)"
     )
 
 
@@ -617,9 +609,6 @@ def _prepare_conversation(body: Mapping[str, Any]) -> tuple[str, list[_PreparedM
             if not isinstance(msg, Mapping):
                 continue
             item = _parse_message(msg)
-            # Only leading system messages belong in the invariant system prompt;
-            # mid-conversation synthetic system reminders stay in turn order so
-            # sticky prefix hashes still match previous turns.
             if item.role == "system" and not prepared:
                 if item.text:
                     sys_parts.append(item.text)
@@ -748,4 +737,3 @@ def _openai_sse(payload: dict[str, Any] | str) -> bytes:
 
 def _estimate_tokens(text: str) -> int:
     return max(1, (len(text) + 3) // 4) if text else 0
-
