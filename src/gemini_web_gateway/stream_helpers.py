@@ -275,11 +275,9 @@ def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
     names = ", ".join(sorted(allowed_tools))
     return (
         "\n\n[Protocol Reminder: Do NOT invoke native/built-in function declarations "
-        "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`) for client tools—they "
-        "are not registered in Gemini's native runtime and will fail with `INVALID_ARGUMENT` / "
-        "`agent_error`. Emit client tools right now as plain-text "
-        "`<tool_call>{\"name\": \"<tool_name>\", \"arguments\": {...}}</tool_call>` XML blocks "
-        f"in your visible reply text. Available client tools: {names}.]"
+        "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`). "
+        'Emit client tools directly as raw `<tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>` '
+        f"blocks. Available client tools: {names}.]"
     )
 
 
@@ -388,11 +386,14 @@ def evaluate_completed_attempt_failure(
     if (can_retry_ps or can_retry_tool_amnesia) and is_canned_refusal and canned_refusal_retries < 2:
         next_attempt = canned_refusal_retries + 1
         refusal_kind = "tool_amnesia" if is_tool_amnesia else "canned_refusal"
-        retry_delay = (
-            0.0
-            if os.environ.get("PYTEST_CURRENT_TEST")
-            else (1.5 if next_attempt == 1 else 2.5)
-        )
+        if refusal_kind == "canned_refusal" and hasattr(limiter, "note_canned_refusal"):
+            retry_delay = float(limiter.note_canned_refusal(next_attempt))
+        else:
+            retry_delay = (
+                0.0
+                if os.environ.get("PYTEST_CURRENT_TEST")
+                else (1.5 if next_attempt == 1 else 2.5)
+            )
         logger.warning(
             "Retrying %s fresh attempt=%d/2 backoff=%.1fs endpoint=%s model=%s reason=%r",
             refusal_kind,

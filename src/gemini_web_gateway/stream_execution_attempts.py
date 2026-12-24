@@ -17,6 +17,7 @@ from gemini_web_core.services.process_session_transport import (
 )
 
 from .concurrency import (
+    _AccountAbusePausedError,
     _ChatUpstreamError,
     _StreamGenerateRateLimitedError,
     _is_retryable_upstream_error,
@@ -259,10 +260,15 @@ async def handle_attempt_exception(
     if isinstance(error, ProcessSessionAttachmentScopeChanged):
         state.attachment_scope_changed = True
         raise error
-    if isinstance(error, (ProcessSessionAttachmentError, _ChatUpstreamError)):
+    if isinstance(error, (ProcessSessionAttachmentError, _ChatUpstreamError, _AccountAbusePausedError)):
         raise error
     if isinstance(error, ProcessSessionAuthError):
-        pass
+        if getattr(error, "status_code", None) == 403 and hasattr(limiter, "note_upstream_block"):
+            limiter.note_upstream_block(status_code=403, reason=str(error))
+    elif type(error).__name__ == "TemporarilyBlockedError" or "Status: 429" in str(error):
+        if hasattr(limiter, "note_upstream_block"):
+            limiter.note_upstream_block(status_code=429, reason=str(error))
+        raise _ChatUpstreamError(str(error), original_error=error) from error
     elif use_ps:
         is_empty_output = (
             type(error).__name__ == "ProcessSessionEmptyOutputError"

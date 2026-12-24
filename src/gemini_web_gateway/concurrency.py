@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections import OrderedDict, deque
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager, suppress
+import logging
 import math
 import os
+import random
 import sys
 import time
 from typing import Any, TypedDict
@@ -46,6 +48,15 @@ _CODE_1095_COOLDOWN_SECONDS = 20.0
 _PS_FAILURE_THRESHOLD = 2
 _PS_COOLDOWN_SECONDS = 120.0
 _PS_HEAVY_PACE_SECONDS = 2.0
+_ABUSE_PAUSE_SECONDS = 1800.0
+_UPSTREAM_BLOCK_THRESHOLD = 3
+_UPSTREAM_BLOCK_PAUSE_SECONDS = 300.0
+_SOFT_REFUSAL_WINDOW_SECONDS = 120.0
+_SOFT_REFUSAL_BURST_THRESHOLD = 4
+_DEFAULT_JITTER_MIN_MS = 150
+_DEFAULT_JITTER_MAX_MS = 650
+
+logger = logging.getLogger(__name__)
 
 
 def _http_api_attr(name: str, default: Any) -> Any:
@@ -191,6 +202,48 @@ def _ps_heavy_pace_seconds() -> float:
     return max(0.0, parsed) if math.isfinite(parsed) else _PS_HEAVY_PACE_SECONDS
 
 
+def _abuse_pause_seconds() -> float:
+    raw = os.environ.get("GEMINI_API_ABUSE_PAUSE_SECONDS", "").strip()
+    if not raw:
+        return _ABUSE_PAUSE_SECONDS
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return _ABUSE_PAUSE_SECONDS
+    return max(0.0, parsed) if math.isfinite(parsed) else _ABUSE_PAUSE_SECONDS
+
+
+def _request_jitter_seconds() -> float:
+    """Return a small randomized launch delay (seconds) to break robotic request pulses."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return 0.0
+    raw = os.environ.get("GEMINI_API_REQUEST_JITTER_MS", "").strip()
+    lo_ms, hi_ms = _DEFAULT_JITTER_MIN_MS, _DEFAULT_JITTER_MAX_MS
+    if raw:
+        if raw.lower() in {"0", "off", "false", "none"}:
+            return 0.0
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        try:
+            if len(parts) == 1:
+                hi_ms = max(0, int(parts[0]))
+                lo_ms = hi_ms // 3
+            elif len(parts) >= 2:
+                lo_ms = max(0, int(parts[0]))
+                hi_ms = max(lo_ms, int(parts[1]))
+        except ValueError:
+            lo_ms, hi_ms = _DEFAULT_JITTER_MIN_MS, _DEFAULT_JITTER_MAX_MS
+    return 0.0 if hi_ms <= 0 else (random.uniform(lo_ms, hi_ms) / 1000.0)
+
+
+class _AccountAbusePausedError(RuntimeError):
+    """Hard circuit-breaker raised when Google reports a non-clean account abuse status or repeated blocks."""
+
+    def __init__(self, message: str, *, retry_after: int = 300, reason: str = "account_abuse_flagged") -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after))
+        self.reason = reason
+
+
 class _GatewayOverloadedError(RuntimeError):
     """Raised when the local gateway concurrency queue is full or wait timed out."""
 
@@ -269,12 +322,111 @@ class _ConcurrencyLimiter:
         self._sg_1095_cooldown_until = 0.0
         self._sg_pace_until = 0.0
         self._ps_heavy_pace_until = 0.0
+        self._soft_refusal_pace_until = 0.0
+        self._canned_refusal_times: deque[float] = deque()
+        self._abuse_status: dict[str, Any] | None = None
+        self._abuse_pause_until = 0.0
+        self._abuse_pause_reason: str | None = None
+        self._upstream_block_streak = 0
         self._ps_failure_streak: dict[str, int] = {}
         self._ps_cooldown_until: dict[str, float] = {}
         self._active = 0
         self._queued = 0
         self._rejected = 0
         self._entries: OrderedDict[str, QueueEntry] = OrderedDict()
+
+    def note_client_abuse_status(self, abuse_status: Mapping[str, Any] | None) -> None:
+        """Inspect Google's abuse_status flag and hard-pause traffic immediately if non-clean."""
+        if not isinstance(abuse_status, Mapping):
+            return
+        is_clean = abuse_status.get("is_clean")
+        if not isinstance(is_clean, bool):
+            return
+        self._abuse_status = {
+            "is_clean": is_clean,
+            "status_code": abuse_status.get("status_code"),
+            "signal": abuse_status.get("signal"),
+        }
+        if is_clean:
+            if self._abuse_pause_reason == "account_abuse_flagged":
+                self._abuse_pause_until = 0.0
+                self._abuse_pause_reason = None
+            return
+        pause_s = _abuse_pause_seconds()
+        if pause_s > 0:
+            self._abuse_pause_until = max(self._abuse_pause_until, _time_mod().monotonic() + pause_s)
+            self._abuse_pause_reason = "account_abuse_flagged"
+            logger.error(
+                "Abuse circuit-breaker TRIPPED: pausing gateway traffic for %.0fs status_code=%s signal=%s",
+                pause_s, self._abuse_status.get("status_code"), self._abuse_status.get("signal"),
+            )
+
+    def note_upstream_block(self, status_code: int | None = None, reason: str = "") -> float:
+        """Track consecutive 403/429/TemporarilyBlocked responses and engage a protective cooldown."""
+        self._upstream_block_streak += 1
+        if self._upstream_block_streak >= _UPSTREAM_BLOCK_THRESHOLD:
+            pause_s = _UPSTREAM_BLOCK_PAUSE_SECONDS
+            self._abuse_pause_until = max(self._abuse_pause_until, _time_mod().monotonic() + pause_s)
+            if self._abuse_pause_reason != "account_abuse_flagged":
+                self._abuse_pause_reason = "upstream_block_cooldown"
+            logger.error(
+                "Upstream block circuit-breaker TRIPPED after %d consecutive blocks (status=%s reason=%r); pausing %.0fs",
+                self._upstream_block_streak, status_code, reason[:80], pause_s,
+            )
+            return pause_s
+        return 0.0
+
+    def abuse_pause_remaining(self) -> float:
+        if self._abuse_pause_until <= 0.0:
+            return 0.0
+        rem = self._abuse_pause_until - _time_mod().monotonic()
+        if rem <= 0.0:
+            self._abuse_pause_until = 0.0
+            self._abuse_pause_reason = None
+            return 0.0
+        return rem
+
+    def check_abuse_guard(self) -> None:
+        rem = self.abuse_pause_remaining()
+        if rem <= 0.0:
+            return
+        reason = self._abuse_pause_reason or "account_abuse_flagged"
+        detail = (
+            f"Gateway traffic paused: Google reported a non-clean account abuse status; protecting account for {int(rem + 0.99)}s."
+            if reason == "account_abuse_flagged"
+            else f"Gateway traffic paused after repeated upstream blocks (403/429); retry in {int(rem + 0.99)}s."
+        )
+        raise _AccountAbusePausedError(detail, retry_after=max(1, int(rem + 0.99)), reason=reason)
+
+    def abuse_guard_snapshot(self) -> dict[str, Any]:
+        rem = self.abuse_pause_remaining()
+        status = self._abuse_status or {}
+        return {
+            "checked": bool(self._abuse_status),
+            "is_clean": status.get("is_clean"),
+            "status_code": status.get("status_code"),
+            "signal": status.get("signal"),
+            "paused": rem > 0.0,
+            "pause_reason": self._abuse_pause_reason if rem > 0.0 else None,
+            "pause_remaining_seconds": int(rem + 0.99) if rem > 0.0 else 0,
+            "upstream_block_streak": self._upstream_block_streak,
+        }
+
+    def note_canned_refusal(self, attempt: int = 1) -> float:
+        """Record a soft canned refusal, return jittered retry delay, and gently pace bursts."""
+        now = _time_mod().monotonic()
+        cutoff = now - _SOFT_REFUSAL_WINDOW_SECONDS
+        while self._canned_refusal_times and self._canned_refusal_times[0] < cutoff:
+            self._canned_refusal_times.popleft()
+        self._canned_refusal_times.append(now)
+        burst = len(self._canned_refusal_times) >= _SOFT_REFUSAL_BURST_THRESHOLD
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return 0.0
+        base = 2.0 if attempt <= 1 else 4.0
+        delay = min(12.0, (base + random.uniform(0.3, 1.2)) * (2.0 if burst else 1.0))
+        if burst:
+            self._soft_refusal_pace_until = max(self._soft_refusal_pace_until, now + random.uniform(2.0, 3.5))
+        return round(delay, 2)
 
     def note_process_session_heavy_pace(self, seconds: float | None = None) -> None:
         pace_fn = _http_api_attr("_ps_heavy_pace_seconds", _ps_heavy_pace_seconds)
@@ -296,6 +448,7 @@ class _ConcurrencyLimiter:
     def note_process_session_success(self, model: str) -> None:
         self._ps_failure_streak.pop(model, None)
         self._ps_cooldown_until.pop(model, None)
+        self._upstream_block_streak = 0
 
     def note_process_session_failure(
         self,
@@ -309,8 +462,6 @@ class _ConcurrencyLimiter:
         if streak >= max(1, threshold) and cooldown_seconds > 0:
             until = max(self._ps_cooldown_until.get(model, 0.0), tmod.monotonic() + cooldown_seconds)
             self._ps_cooldown_until[model] = until
-            # Keep streak at threshold - 1 so if the post-cooldown half-open probe fails,
-            # cooldown re-engages immediately without burning two more attempts.
             self._ps_failure_streak[model] = max(0, threshold - 1)
             return max(0.0, until - tmod.monotonic())
         self._ps_failure_streak[model] = streak
@@ -384,6 +535,7 @@ class _ConcurrencyLimiter:
         thinking_level: str = "",
     ) -> str:
         """Reserve a queue slot up front so overload rejects with 429/529 before streaming starts."""
+        self.check_abuse_guard()
         if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
             self._rejected += 1
             raise _GatewayOverloadedError()
@@ -430,6 +582,8 @@ class _ConcurrencyLimiter:
             degraded_reasons.append("queue_wait_high")
         if oldest_running_ms >= _HEALTH_DEGRADED_RUNNING_MS:
             degraded_reasons.append("request_slow")
+        if self.abuse_pause_remaining() > 0.0 and self._abuse_pause_reason:
+            degraded_reasons.append(self._abuse_pause_reason)
         return {
             "oldest_running_ms": oldest_running_ms,
             "oldest_queued_ms": oldest_queued_ms,
@@ -485,9 +639,6 @@ class _ConcurrencyLimiter:
     ) -> AsyncIterator[int]:
         if not reserved:
             ticket_id = self.reserve(endpoint=endpoint, model=model or "", thinking_level=thinking_level)
-        # Google rejects concurrent in-flight Pro (neon/carbon) turns across BOTH
-        # StreamGenerate (code 1095) and /v1/processSession (backend error refusal),
-        # while Helium /v1/processSession runs safely in parallel in the remaining slot.
         need_serial = serialized if serialized is not None else bool(model and model in _SERIALIZED_STREAM_MODELS)
         need_sg_cooldown = need_serial if check_sg_cooldown is None else check_sg_cooldown
         model_sem = None if need_serial or not model else self._ps_model_sems.get(model)
@@ -548,6 +699,10 @@ class _ConcurrencyLimiter:
                 entry.state = "running"
                 entry.started_at = tmod.time()
                 entry.started_mono = tmod.monotonic()
+            soft_rem = max(0.0, self._soft_refusal_pace_until - tmod.monotonic())
+            launch_wait = max(soft_rem, _request_jitter_seconds())
+            if launch_wait > 0.0:
+                await _sleep_or_disconnect(launch_wait, is_disconnected=is_disconnected)
             yield slot_id
         except asyncio.TimeoutError as exc:
             if slot_id is not None:
@@ -663,6 +818,13 @@ def _is_retryable_upstream_error(
 def _api_error_response_parts(err: Exception, *, anthropic: bool) -> tuple[int, str, str, dict[str, str]]:
     """Map exceptions to cloud-compatible HTTP status, error type, message, and headers."""
     retry_headers = {"x-should-retry": "false"} if isinstance(err, ProcessSessionUncertainError) else {}
+    if isinstance(err, _AccountAbusePausedError):
+        return (
+            503,
+            "overloaded_error" if anthropic else "server_error",
+            str(err),
+            {"Retry-After": str(err.retry_after_seconds), "x-should-retry": "false"},
+        )
     if isinstance(err, _GatewayOverloadedError):
         status = 529 if anthropic else 429
         err_type = "overloaded_error" if anthropic else "rate_limit_error"
