@@ -180,6 +180,8 @@ async def _execute_gemini_stream(
         nonlocal client, prev_cid, existing_meta, prompt_text, attach_msgs, fresh_prompt
         started = time.monotonic()
         slot_acquired_at: float | None = None
+        exec_start_mono: float | None = None
+        first_token_mono: float | None = None
         upstream_timeout = _resolve_hook("_upstream_timeout", _upstream_timeout)(thinking_level, model=model)
         thought_acc = _FieldDeltaAccumulator("thoughts_delta", "thoughts")
         visible_text_parts: list[str] = []
@@ -266,7 +268,18 @@ async def _execute_gemini_stream(
                 observed_cids.append(cand)
             cleanup_lease.pin(cand)
 
+        def _mark_first_token() -> None:
+            nonlocal first_token_mono
+            if first_token_mono is None:
+                first_token_mono = time.monotonic()
+
         def _record_outcome(*, full_visible: str = "", full_thinking: str = "", error: BaseException | None = None, cancelled: bool = False) -> None:
+            ref_start = exec_start_mono if exec_start_mono is not None else (slot_acquired_at if slot_acquired_at is not None else started)
+            ttft_ms = (
+                max(0, int((first_token_mono - ref_start) * 1000))
+                if first_token_mono is not None
+                else None
+            )
             record_and_log_outcome(
                 telemetry=telemetry,
                 telemetry_state=telemetry_state,
@@ -290,6 +303,7 @@ async def _execute_gemini_stream(
                 canned_refusal_retries=canned_refusal_retry_count,
                 slow_wait_ms=_SLOW_WAIT_WARNING_MS,
                 slow_elapsed_ms=_SLOW_ELAPSED_WARNING_MS,
+                ttft_ms=ttft_ms,
                 full_visible=full_visible,
                 full_thinking=full_thinking,
                 error=error,
@@ -372,6 +386,7 @@ async def _execute_gemini_stream(
                                         continue
                             visible_text_parts.append(piece_str)
                             record_emitted_text(emitted_blocks, piece_str)
+                            _mark_first_token()
                             if provisional_mode:
                                 provisional_events.append((ev_kind, piece_str))
                                 if check_hold and not _should_hold_provisional_buffer(
@@ -389,6 +404,7 @@ async def _execute_gemini_stream(
                                 emitted.extend(_flush_provisional(drop_transient_error_text=True))
                             tool_calls.append(ev_payload)
                             record_emitted_tool(emitted_blocks, ev_payload)
+                            _mark_first_token()
                             downstream_emitted = True
                             emitted.append((ev_kind, ev_payload))
                     return emitted
@@ -453,6 +469,8 @@ async def _execute_gemini_stream(
                             ) as slot_id:
                                 if slot_acquired_at is None:
                                     slot_acquired_at = time.monotonic()
+                                if exec_start_mono is None:
+                                    exec_start_mono = time.monotonic()
                                 if not getattr(client, "_running", True):
                                     client = await limiter.acquire_slot_client(slot_id)
                                 if completed_failure_error is not None and _acct_key() != cleanup_lease.owner:
@@ -508,6 +526,7 @@ async def _execute_gemini_stream(
                                                 final_response = chunk
                                                 thought_piece = thought_acc.consume(chunk)
                                                 if thought_piece:
+                                                    _mark_first_token()
                                                     if provisional_mode:
                                                         provisional_events.append(("thinking", thought_piece))
                                                     else:

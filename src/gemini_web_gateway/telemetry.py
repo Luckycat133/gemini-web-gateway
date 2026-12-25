@@ -84,6 +84,7 @@ class RequestRecord:
     wait_ms: int
     elapsed_ms: int
     status: str
+    ttft_ms: int | None = None
     error_type: str | None = None
     error_code: str | None = None
     retry_count: int = 0
@@ -106,6 +107,7 @@ class RequestRecord:
             "cached_tokens_est": self.cached_tokens_est,
             "wait_ms": self.wait_ms,
             "elapsed_ms": self.elapsed_ms,
+            "ttft_ms": self.ttft_ms,
             "status": self.status,
             "error_type": self.error_type,
             "error_code": self.error_code,
@@ -126,6 +128,8 @@ def _empty_counters() -> dict[str, int]:
         "output_tokens_est": 0,
         "cached_tokens_est": 0,
         "total_elapsed_ms": 0,
+        "total_ttft_ms": 0,
+        "ttft_samples": 0,
         "tool_amnesia_retries": 0,
         "canned_refusal_retries": 0,
     }
@@ -133,9 +137,11 @@ def _empty_counters() -> dict[str, int]:
 
 def _finalize_counters(raw: dict[str, int]) -> dict[str, Any]:
     total = raw["requests_total"]
+    ttft_samples = raw["ttft_samples"]
     return {
         **raw,
         "avg_latency_ms": int(raw["total_elapsed_ms"] / total) if total > 0 else 0,
+        "avg_ttft_ms": int(raw["total_ttft_ms"] / ttft_samples) if ttft_samples > 0 else None,
     }
 
 
@@ -188,6 +194,9 @@ class GatewayTelemetry:
                 bucket["output_tokens_est"] += max(0, entry.output_tokens_est)
                 bucket["cached_tokens_est"] += max(0, entry.cached_tokens_est)
                 bucket["total_elapsed_ms"] += max(0, entry.elapsed_ms)
+                if entry.ttft_ms is not None and entry.ttft_ms >= 0:
+                    bucket["total_ttft_ms"] += entry.ttft_ms
+                    bucket["ttft_samples"] += 1
                 bucket["tool_amnesia_retries"] += ta_retries
                 bucket["canned_refusal_retries"] += cr_retries
 
