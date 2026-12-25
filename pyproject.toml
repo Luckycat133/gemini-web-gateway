@@ -1,6 +1,6 @@
 [project]
 name = "gemini-web-gateway"
-version = "0.1.28"
+version = "0.1.37"
 description = "Local Anthropic + OpenAI HTTP API gateway over Gemini Web"
 requires-python = ">=3.11"
 readme = "README.md"
@@ -8,7 +8,7 @@ license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 dependencies = [
     "gemini-auto-approver>=0.1.7,<0.2",
-    "gemini-web-core>=0.1.22,<0.2",
+    "gemini-web-core>=0.1.25,<0.2",
     "starlette>=0.27,<2",
     "uvicorn>=0.31.1,<1",
 ]

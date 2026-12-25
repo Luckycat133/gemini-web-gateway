@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from gemini_web_core.constants import gemini_4_model_family, is_auto_model_name
+from gemini_web_core.services.model_policy import account_model_tier, membership_restriction
 
 _ADVERTISED_MODELS: tuple[dict[str, Any], ...] = tuple(
     {
@@ -173,7 +174,7 @@ def build_live_advertised_models(client: Any | None) -> list[dict[str, Any]]:
             discovered = list(registry.values())
 
     if not discovered:
-        return fallback
+        return _filter_models_for_account_tier(fallback, client)
 
     results: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -214,7 +215,33 @@ def build_live_advertised_models(client: Any | None) -> list[dict[str, Any]]:
         seen_ids.add(canonical_id)
         results.append(entry)
 
-    return results if results else fallback
+    return _filter_models_for_account_tier(results if results else fallback, client)
+
+
+def _filter_models_for_account_tier(
+    models: list[dict[str, Any]], client: Any | None
+) -> list[dict[str, Any]]:
+    if client is None:
+        return models
+    tier = None
+    with suppress(Exception):
+        tier = account_model_tier(client)
+    if tier is None:
+        return models
+    filtered: list[dict[str, Any]] = []
+    for entry in models:
+        slug = str(entry.get("id") or "").lower()
+        fam = _MODEL_BASE_ALIASES.get(slug)
+        if fam is None:
+            fam = gemini_4_model_family(slug)
+        if fam is not None:
+            policy_fam = "flash" if fam in {"helium", "hydrogen"} else fam
+            if membership_restriction(tier, policy_fam, "query") is not None:
+                continue
+        filtered.append(entry)
+    if filtered:
+        return filtered
+    return [_copy_advertised_model(_ADVERTISED_MODELS_BY_FAMILY["auto"])]
 
 
 def _resolve_model_and_thinking(

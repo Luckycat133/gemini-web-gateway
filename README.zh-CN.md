@@ -32,6 +32,16 @@ uv pip install --python .venv/bin/python -e ../gemini-auto-approver -e ../gemini
 gemini-web-gateway --host 127.0.0.1 --port 18090
 ```
 
+### 多设备局域网共享
+
+推荐只在**一台主机**上保持浏览器会话并刷新 Cookie，其他 Mac、Windows、Linux 或手机设备通过局域网加 API Key 接入这台主机网关：
+
+```bash
+GEMINI_GATEWAY_API_KEY="$(openssl rand -hex 16)" gemini-web-gateway --host 0.0.0.0 --port 18090
+```
+
+> 请勿在多台设备上同时独立刷新同一个 Google 账号的 Cookie（容易触发会话互踢）；统一走一台主网关 + Bearer Key 更稳定。
+
 接入 **Claude Code**：
 
 ```bash

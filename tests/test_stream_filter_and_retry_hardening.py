@@ -42,6 +42,13 @@ def test_dogfooded_tool_amnesia_phrasings_detected_with_read_only_safety() -> No
         "I don't have access to a `Bash` or shell execution tool in this environment, so I can't run `pwd` for you.",
         allowed_tools=full_tools,
     )
+    assert _is_tool_amnesia_refusal(
+        "`claude-mem` observer outage note: `npx claude-mem doctor` exited `1`.\n\n"
+        "I cannot execute local filesystem edits, file splits, or the required `.venv/bin/python` "
+        "verification commands directly in this environment because `default_api:Bash` / `default_api:Read` "
+        "are not callable here, and no edits or verification runs were completed in this turn.",
+        allowed_tools=full_tools,
+    )
 
     # Read-only subagent genuinely without Write/Edit/Bash must NOT false-trigger on file-write wording:
     assert not _is_tool_amnesia_refusal(

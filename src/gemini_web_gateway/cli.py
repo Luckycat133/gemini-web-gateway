@@ -229,6 +229,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"gemini-web-gateway v{__version__} listening on http://{args.host}:{args.port}",
         f"  Anthropic base URL : {base_url}",
         f"  OpenAI base URL    : {base_url}/v1",
+        f"  Responses API      : {base_url}/v1/responses  (alias: {base_url}/responses)",
         f"  Health / Models    : {base_url}/health  |  {base_url}/v1/models",
         f"  Temporary chat     : {'on' if summary['temporary_chat'] else 'off'}",
         f"  Chat transport     : {ps_models}",

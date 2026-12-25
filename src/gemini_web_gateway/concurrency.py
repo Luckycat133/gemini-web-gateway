@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-import threading
 from contextlib import aclosing, asynccontextmanager, suppress
 import logging
 import math
@@ -95,7 +94,7 @@ async def _await_or_disconnect(
                 task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await task
-            elif on_cancel_result is not None and not task.cancelled() and task.exception() is None:
+            if on_cancel_result is not None and task.done() and not task.cancelled() and task.exception() is None:
                 with suppress(Exception):
                     on_cancel_result(task.result())
             raise
@@ -233,13 +232,21 @@ def _request_jitter_seconds() -> float:
                 hi_ms = max(lo_ms, int(parts[1]))
         except ValueError:
             lo_ms, hi_ms = _DEFAULT_JITTER_MIN_MS, _DEFAULT_JITTER_MAX_MS
-    return 0.0 if hi_ms <= 0 else (random.uniform(lo_ms, hi_ms) / 1000.0)
+    if hi_ms <= 0:
+        return 0.0
+    return random.uniform(lo_ms, hi_ms) / 1000.0
 
 
 class _AccountAbusePausedError(RuntimeError):
     """Hard circuit-breaker raised when Google reports a non-clean account abuse status or repeated blocks."""
 
-    def __init__(self, message: str, *, retry_after: int = 300, reason: str = "account_abuse_flagged") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after: int = 300,
+        reason: str = "account_abuse_flagged",
+    ) -> None:
         super().__init__(message)
         self.retry_after_seconds = max(1, int(retry_after))
         self.reason = reason
@@ -305,7 +312,6 @@ class _ConcurrencyLimiter:
         self.max_concurrent = max(1, max_concurrent)
         self.max_queued: int | None = None if (max_queued is None or max_queued < 0) else max_queued
         self.queue_timeout = max(0.0, queue_timeout)
-        self._slot_lock = threading.Lock()
         self._slot_queue: asyncio.Queue[int] = asyncio.Queue()
         for slot_id in range(self.max_concurrent):
             self._slot_queue.put_nowait(slot_id)
@@ -360,7 +366,9 @@ class _ConcurrencyLimiter:
             self._abuse_pause_reason = "account_abuse_flagged"
             logger.error(
                 "Abuse circuit-breaker TRIPPED: pausing gateway traffic for %.0fs status_code=%s signal=%s",
-                pause_s, self._abuse_status.get("status_code"), self._abuse_status.get("signal"),
+                pause_s,
+                self._abuse_status.get("status_code"),
+                self._abuse_status.get("signal"),
             )
 
     def note_upstream_block(self, status_code: int | None = None, reason: str = "") -> float:
@@ -373,7 +381,10 @@ class _ConcurrencyLimiter:
                 self._abuse_pause_reason = "upstream_block_cooldown"
             logger.error(
                 "Upstream block circuit-breaker TRIPPED after %d consecutive blocks (status=%s reason=%r); pausing %.0fs",
-                self._upstream_block_streak, status_code, reason[:80], pause_s,
+                self._upstream_block_streak,
+                status_code,
+                reason[:80],
+                pause_s,
             )
             return pause_s
         return 0.0
@@ -394,7 +405,8 @@ class _ConcurrencyLimiter:
             return
         reason = self._abuse_pause_reason or "account_abuse_flagged"
         detail = (
-            f"Gateway traffic paused: Google reported a non-clean account abuse status; protecting account for {int(rem + 0.99)}s."
+            "Gateway traffic paused: Google reported a non-clean account abuse status; "
+            f"protecting account for {int(rem + 0.99)}s."
             if reason == "account_abuse_flagged"
             else f"Gateway traffic paused after repeated upstream blocks (403/429); retry in {int(rem + 0.99)}s."
         )
@@ -425,9 +437,11 @@ class _ConcurrencyLimiter:
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return 0.0
         base = 2.0 if attempt <= 1 else 4.0
-        delay = min(12.0, (base + random.uniform(0.3, 1.2)) * (2.0 if burst else 1.0))
+        jitter = random.uniform(0.3, 1.2)
+        delay = min(12.0, (base + jitter) * (2.0 if burst else 1.0))
         if burst:
-            self._soft_refusal_pace_until = max(self._soft_refusal_pace_until, now + random.uniform(2.0, 3.5))
+            pace = random.uniform(2.0, 3.5)
+            self._soft_refusal_pace_until = max(self._soft_refusal_pace_until, now + pace)
         return round(delay, 2)
 
     def note_process_session_heavy_pace(self, seconds: float | None = None) -> None:
@@ -464,6 +478,8 @@ class _ConcurrencyLimiter:
         if streak >= max(1, threshold) and cooldown_seconds > 0:
             until = max(self._ps_cooldown_until.get(model, 0.0), tmod.monotonic() + cooldown_seconds)
             self._ps_cooldown_until[model] = until
+            # Keep streak at threshold - 1 so if the post-cooldown half-open probe fails,
+            # cooldown re-engages immediately without burning two more attempts.
             self._ps_failure_streak[model] = max(0, threshold - 1)
             return max(0.0, until - tmod.monotonic())
         self._ps_failure_streak[model] = streak
@@ -498,36 +514,35 @@ class _ConcurrencyLimiter:
         queue_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Dynamically update concurrency and queue limits without disrupting in-flight requests."""
-        with self._slot_lock:
-            if max_concurrent is not None:
-                target = max(1, min(16, int(max_concurrent)))
-                delta = target - self.max_concurrent
-                if delta > 0:
-                    reclaimed = min(delta, self._retired_slots)
-                    self._retired_slots -= reclaimed
-                    delta -= reclaimed
-                    for _ in range(delta):
-                        self._slot_queue.put_nowait(self._next_slot_id)
-                        self._next_slot_id += 1
-                elif delta < 0:
-                    to_remove = -delta
-                    while to_remove > 0:
-                        try:
-                            self._slot_queue.get_nowait()
-                            to_remove -= 1
-                        except asyncio.QueueEmpty:
-                            break
-                    self._retired_slots += to_remove
-                self.max_concurrent = target
-            if update_max_queued:
-                self.max_queued = None if (max_queued is None or max_queued < 0) else min(1000, int(max_queued))
-            if queue_timeout is not None:
-                self.queue_timeout = max(0.0, float(queue_timeout))
-            return {
-                "max_concurrency": self.max_concurrent,
-                "max_queue": self.max_queued,
-                "queue_timeout_seconds": self.queue_timeout,
-            }
+        if max_concurrent is not None:
+            target = max(1, min(16, int(max_concurrent)))
+            delta = target - self.max_concurrent
+            if delta > 0:
+                reclaimed = min(delta, self._retired_slots)
+                self._retired_slots -= reclaimed
+                delta -= reclaimed
+                for _ in range(delta):
+                    self._slot_queue.put_nowait(self._next_slot_id)
+                    self._next_slot_id += 1
+            elif delta < 0:
+                to_remove = -delta
+                while to_remove > 0:
+                    try:
+                        self._slot_queue.get_nowait()
+                        to_remove -= 1
+                    except asyncio.QueueEmpty:
+                        break
+                self._retired_slots += to_remove
+            self.max_concurrent = target
+        if update_max_queued:
+            self.max_queued = None if (max_queued is None or max_queued < 0) else min(1000, int(max_queued))
+        if queue_timeout is not None:
+            self.queue_timeout = max(0.0, float(queue_timeout))
+        return {
+            "max_concurrency": self.max_concurrent,
+            "max_queue": self.max_queued,
+            "queue_timeout_seconds": self.queue_timeout,
+        }
 
     def reserve(
         self,
@@ -539,33 +554,30 @@ class _ConcurrencyLimiter:
     ) -> str:
         """Reserve a queue slot up front so overload rejects with 429/529 before streaming starts."""
         self.check_abuse_guard()
-        with self._slot_lock:
-            if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
-                self._rejected += 1
-                raise _GatewayOverloadedError()
-            tmod = _time_mod()
-            ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
-            if ticket_id in self._entries:
-                raise ValueError(f"Duplicate reservation ticket_id: {ticket_id}")
-            self._queued += 1
-            self._entries[ticket_id] = QueueEntry(
-                id=ticket_id,
-                endpoint=endpoint,
-                model=model,
-                thinking_level=thinking_level,
-                state="queued",
-                enqueued_at=tmod.time(),
-                enqueued_mono=tmod.monotonic(),
-            )
-            return ticket_id
+        if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
+            self._rejected += 1
+            raise _GatewayOverloadedError()
+        tmod = _time_mod()
+        self._queued += 1
+        ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+        self._entries[ticket_id] = QueueEntry(
+            id=ticket_id,
+            endpoint=endpoint,
+            model=model,
+            thinking_level=thinking_level,
+            state="queued",
+            enqueued_at=tmod.time(),
+            enqueued_mono=tmod.monotonic(),
+        )
+        return ticket_id
 
     def cancel_reservation(self, ticket_id: str | None = None) -> None:
         if ticket_id is None:
-            return
-        with self._slot_lock:
-            entry = self._entries.pop(ticket_id, None)
-            if entry is not None and entry.state == "queued" and self._queued > 0:
+            if self._queued > 0:
                 self._queued -= 1
+            return
+        if self._entries.pop(ticket_id, None) is not None and self._queued > 0:
+            self._queued -= 1
 
     def model_concurrency_limits(self) -> dict[str, int]:
         """Return effective per-model processSession concurrency limits (capped by global max_concurrent)."""
@@ -628,12 +640,7 @@ class _ConcurrencyLimiter:
             return await init_fn()
 
     async def close(self) -> None:
-        """Reset transient limiter state on shutdown without blocking on active slots."""
-        with self._slot_lock:
-            self._sg_cooldown_until = 0.0
-            self._sg_pace_until = 0.0
-            self._ps_cooldown_until = 0.0
-            self._ps_heavy_pace_until = 0.0
+        return None
 
     @asynccontextmanager
     async def slot(
@@ -650,6 +657,9 @@ class _ConcurrencyLimiter:
     ) -> AsyncIterator[int]:
         if not reserved:
             ticket_id = self.reserve(endpoint=endpoint, model=model or "", thinking_level=thinking_level)
+        # Google rejects concurrent in-flight Pro (neon/carbon) turns across BOTH
+        # StreamGenerate (code 1095) and /v1/processSession (backend error refusal),
+        # while Helium /v1/processSession runs safely in parallel in the remaining slot.
         need_serial = serialized if serialized is not None else bool(model and model in _SERIALIZED_STREAM_MODELS)
         need_sg_cooldown = need_serial if check_sg_cooldown is None else check_sg_cooldown
         model_sem = None if need_serial or not model else self._ps_model_sems.get(model)
@@ -671,18 +681,25 @@ class _ConcurrencyLimiter:
                     cooldown_rem = self.stream_generate_cooldown_remaining()
                     if cooldown_rem > 0:
                         raise _StreamGenerateRateLimitedError(retry_after=max(1, int(cooldown_rem + 0.99)))
-                    pace_until = self._sg_pace_until
+                    pace_rem = self._sg_pace_until - tmod.monotonic()
+                    if pace_rem > 0:
+                        if deadline is not None:
+                            rem_wait = deadline - tmod.monotonic()
+                            if rem_wait <= 0:
+                                raise asyncio.TimeoutError()
+                            await _sleep_or_disconnect(min(pace_rem, rem_wait), is_disconnected=is_disconnected)
+                        else:
+                            await _sleep_or_disconnect(pace_rem, is_disconnected=is_disconnected)
                 else:
-                    pace_until = self._ps_heavy_pace_until
-                pace_rem = pace_until - tmod.monotonic()
-                if pace_rem > 0:
-                    if deadline is not None:
-                        rem_wait = deadline - tmod.monotonic()
-                        if rem_wait <= 0:
-                            raise asyncio.TimeoutError()
-                        await _sleep_or_disconnect(min(pace_rem, rem_wait), is_disconnected=is_disconnected)
-                    else:
-                        await _sleep_or_disconnect(pace_rem, is_disconnected=is_disconnected)
+                    ps_pace_rem = self._ps_heavy_pace_until - tmod.monotonic()
+                    if ps_pace_rem > 0:
+                        if deadline is not None:
+                            rem_wait = deadline - tmod.monotonic()
+                            if rem_wait <= 0:
+                                raise asyncio.TimeoutError()
+                            await _sleep_or_disconnect(min(ps_pace_rem, rem_wait), is_disconnected=is_disconnected)
+                        else:
+                            await _sleep_or_disconnect(ps_pace_rem, is_disconnected=is_disconnected)
             elif model_sem is not None:
                 await _await_or_disconnect(
                     model_sem.acquire(),
@@ -723,11 +740,10 @@ class _ConcurrencyLimiter:
                 self._entries.pop(ticket_id, None)
             if slot_id is not None:
                 self._active = max(0, self._active - 1)
-                with self._slot_lock:
-                    if self._retired_slots > 0:
-                        self._retired_slots -= 1
-                    else:
-                        self._slot_queue.put_nowait(slot_id)
+                if self._retired_slots > 0:
+                    self._retired_slots -= 1
+                else:
+                    self._slot_queue.put_nowait(slot_id)
             if model_sem_acquired and model_sem is not None:
                 model_sem.release()
             if heavy_acquired:
@@ -861,3 +877,8 @@ def _api_error_response_parts(err: Exception, *, anthropic: bool) -> tuple[int, 
         return 429, "rate_limit_error", str(err) if raw_upstream else classified.error.message, {**retry_headers, "Retry-After": str(wait)}
     msg = str(err) if raw_upstream else (classified.error.message if classified.error else str(err))
     return 502, "api_error", msg, retry_headers
+
+
+def _api_error_status_and_message(err: Exception) -> tuple[int, str]:
+    status, _err_type, msg, _hdrs = _api_error_response_parts(err, anthropic=True)
+    return status, msg

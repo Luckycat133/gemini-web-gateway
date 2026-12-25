@@ -24,6 +24,7 @@ def test_abuse_status_non_clean_trips_hard_circuit_breaker_and_health_degraded()
     assert limiter.abuse_guard_snapshot()["paused"] is False
     assert limiter.abuse_guard_snapshot()["is_clean"] is True
 
+    # Non-clean status must trip hard pause immediately and surface in health signals.
     limiter.note_client_abuse_status({"is_clean": False, "status_code": 7, "signal": "RESTRICTED"})
     snap = limiter.abuse_guard_snapshot()
     assert snap["paused"] is True
@@ -40,6 +41,7 @@ def test_abuse_status_non_clean_trips_hard_circuit_breaker_and_health_degraded()
     assert headers.get("x-should-retry") == "false"
     assert int(headers["Retry-After"]) > 0
 
+    # Clean re-check clears the abuse pause.
     limiter.note_client_abuse_status({"is_clean": True, "status_code": None, "signal": None})
     assert limiter.abuse_guard_snapshot()["paused"] is False
 
@@ -50,6 +52,7 @@ def test_consecutive_upstream_blocks_trip_cooldown_and_reset_on_success() -> Non
     assert limiter.note_upstream_block(status_code=429, reason="rate limited") == 0.0
     assert limiter.abuse_guard_snapshot()["paused"] is False
 
+    # 3rd consecutive block trips protective cooldown.
     pause = limiter.note_upstream_block(status_code=429, reason="rate limited")
     assert pause > 0.0
     assert limiter.abuse_guard_snapshot()["paused"] is True
@@ -60,8 +63,10 @@ def test_consecutive_upstream_blocks_trip_cooldown_and_reset_on_success() -> Non
 
 
 def test_request_jitter_and_soft_refusal_burst_backoff(monkeypatch: Any) -> None:
+    # Under pytest, jitter defaults to 0.0 for fast deterministic tests.
     assert _request_jitter_seconds() == 0.0
 
+    # Outside pytest, jitter respects configured bounds and soft-refusal scales up under bursts.
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setenv("GEMINI_API_REQUEST_JITTER_MS", "200,400")
     val = _request_jitter_seconds()
@@ -75,6 +80,7 @@ def test_request_jitter_and_soft_refusal_burst_backoff(monkeypatch: Any) -> None
     assert 2.0 <= d1 <= 3.5
     limiter.note_canned_refusal(1)
     limiter.note_canned_refusal(1)
+    # 4th refusal within 120s triggers burst scaling + brief global pace.
     d_burst = limiter.note_canned_refusal(2)
     assert d_burst >= 8.0
     assert limiter._soft_refusal_pace_until > 0.0
