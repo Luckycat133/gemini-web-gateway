@@ -19,6 +19,7 @@ from starlette.routing import Route
 from gemini_auto_approver import __version__ as mac_app_approver_version
 from gemini_auto_approver import prefer_conversation_allow_enabled
 from gemini_web_core.client_wrapper import get_gemini_client, initialize_client
+from gemini_web_core.constants import DEPRECATED_MODEL_MIGRATIONS
 from gemini_web_core.services.process_session_transport import (
     process_session_enabled,
     process_session_models,
@@ -36,7 +37,11 @@ from gemini_web_core.services.web_task_approvals import (
 
 from . import __version__
 from .concurrency import _ConcurrencyLimiter
-from .protocol import _ADVERTISED_MODELS, _MODEL_BASE_ALIASES, _SAFE_MEDIA_NAME
+from .protocol import (
+    _MODEL_BASE_ALIASES,
+    _SAFE_MEDIA_NAME,
+    build_live_advertised_models,
+)
 from .sticky_store import StickyChatStore
 from .telemetry import GatewayTelemetry
 
@@ -48,6 +53,8 @@ _HEALTH_DEGRADED_REASONS = frozenset({
     "request_slow",
     "auth_expired",
     "auth_missing",
+    "account_abuse_flagged",
+    "upstream_block_cooldown",
 })
 
 
@@ -73,6 +80,19 @@ def _http_api_attr(name: str, default: Any) -> Any:
     if mod is not None and hasattr(mod, name):
         return getattr(mod, name)
     return default
+
+
+def _peek_initialized_client() -> Any | None:
+    """Return an already-initialized Gemini client without triggering blocking auth/init."""
+    get_client_fn = _http_api_attr("get_gemini_client", get_gemini_client)
+    if get_client_fn is not get_gemini_client:
+        with suppress(Exception):
+            return get_client_fn()
+        return None
+    from gemini_web_core import client_wrapper
+
+    cm = getattr(client_wrapper, "_client_manager", None)
+    return getattr(cm, "_client", None)
 
 
 def _ps_max_prompt_bytes() -> int:
@@ -389,19 +409,37 @@ def build_gateway_routes(
         return JSONResponse({"count": len(items), "requests": items})
 
     async def list_models(_request: Request) -> JSONResponse:
-        return JSONResponse({"object": "list", "data": list(_ADVERTISED_MODELS)})
+        build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
+        data = list(build_live_fn(_peek_initialized_client()))
+        return JSONResponse({"object": "list", "data": data})
+
+    async def gateway_catalog(_request: Request) -> JSONResponse:
+        build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
+        return JSONResponse({
+            "web_models": build_live_fn(_peek_initialized_client()),
+            "deprecated_migrations": dict(DEPRECATED_MODEL_MIGRATIONS),
+        })
 
     async def get_model(request: Request) -> JSONResponse:
         raw_id = str(request.path_params.get("model_id") or "").strip().lower()
+        build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
+        live_models = build_live_fn(_peek_initialized_client())
         canonical_base = _MODEL_BASE_ALIASES.get(raw_id)
-        for item in _ADVERTISED_MODELS:
-            item_id = item["id"].lower()
+        for item in live_models:
+            item_id = str(item.get("id") or "").lower()
+            upstream_id = str(item.get("upstream_model_id") or "").lower()
             if (
                 item_id == raw_id
+                or (upstream_id and upstream_id == raw_id)
                 or (canonical_base and item_id == f"gemini-4-{canonical_base}")
             ):
                 return JSONResponse(dict(item))
-        return _json_error_response(f"Model '{raw_id}' not found", status_code=404, error_type="invalid_request_error", code="model_not_found")
+        return _json_error_response(
+            f"Model '{raw_id}' not found",
+            status_code=404,
+            error_type="invalid_request_error",
+            code="model_not_found",
+        )
 
     async def quota(_request: Request) -> JSONResponse:
         get_client_fn = _http_api_attr("get_gemini_client", get_gemini_client)
@@ -430,6 +468,7 @@ def build_gateway_routes(
         Route("/v1/gateway/config", gateway_patch_config, methods=["PATCH"]),
         Route("/v1/gateway/stats", gateway_stats, methods=["GET"]),
         Route("/v1/gateway/requests", gateway_requests, methods=["GET"]),
+        Route("/v1/gateway/catalog", gateway_catalog, methods=["GET"]),
         Route("/v1/models", list_models, methods=["GET"]),
         Route("/v1/models/{model_id:path}", get_model, methods=["GET"]),
         Route("/v1/quota", quota, methods=["GET"]),
