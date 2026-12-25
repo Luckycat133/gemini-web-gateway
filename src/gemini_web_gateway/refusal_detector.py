@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 import sys
 from typing import Any
@@ -275,6 +276,20 @@ def _has_unquoted_native_notebook_url(text: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=64)
+def _compile_declared_tool_amnesia_re(names: tuple[str, ...]) -> re.Pattern[str] | None:
+    if not names:
+        return None
+    escaped_names = "|".join(re.escape(name) for name in names)
+    return re.compile(
+        rf"\b(?:I\s+(?:currently\s+|still\s+)?(?:(?:do\s+not|don['’]t)\s+have|have\s+no)\s+"
+        rf"(?:direct\s+)?(?:access\s+to\s+)?(?:a|an|the)\s+(?:{escaped_names})\s+tool"
+        rf"|I\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+"
+        rf"(?:call|invoke|use|run|execute|emit\s+a\s+call\s+for)\s+(?:the\s+|a\s+|an\s+)?(?:{escaped_names})(?:\s+tool)?)\b",
+        re.IGNORECASE,
+    )
+
+
 def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[str] | None = None) -> bool:
     """Detect EN/ZH refusals where the model forgets client-side tools are available."""
     if not text or not text.strip():
@@ -291,18 +306,10 @@ def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[s
         for match in pattern.finditer(lead):
             if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
                 return True
-    if allowed_tools:
-        escaped_names = "|".join(
-            re.escape(name) for name in sorted(allowed_tools, key=len, reverse=True) if name
-        )
-        if escaped_names:
-            declared_re = re.compile(
-                rf"\b(?:I\s+(?:currently\s+|still\s+)?(?:(?:do\s+not|don['’]t)\s+have|have\s+no)\s+"
-                rf"(?:direct\s+)?(?:access\s+to\s+)?(?:a|an|the)\s+(?:{escaped_names})\s+tool"
-                rf"|I\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+"
-                rf"(?:call|invoke|use|run|execute|emit\s+a\s+call\s+for)\s+(?:the\s+|a\s+|an\s+)?(?:{escaped_names})(?:\s+tool)?)\b",
-                re.IGNORECASE,
-            )
+    if allowed_tools and ("i " in lead.lower() or "i'" in lead.lower() or "i’" in lead.lower()):
+        cache_key = tuple(sorted((n for n in allowed_tools if n), key=lambda s: (-len(s), s)))
+        declared_re = _compile_declared_tool_amnesia_re(cache_key)
+        if declared_re is not None:
             for match in declared_re.finditer(lead):
                 if not _is_quoted_match(lead, match.start()):
                     return True

@@ -227,6 +227,9 @@ def test_responses_validation_and_stream_failure(monkeypatch) -> None:
 
     assert events[-1][0] == "response.failed"
     assert events[-1][1]["response"]["status"] == "failed"
+    stats_res = client.get("/v1/gateway/stats")
+    assert stats_res.status_code == 200
+    assert stats_res.json()["totals"]["requests_failed"] >= 1
 
 
 def test_root_path_aliases_for_chat_messages_and_models(monkeypatch) -> None:
@@ -350,9 +353,14 @@ def test_responses_sticky_fingerprint_matches_parse_message_and_base64_image(mon
         }
     )
     assert msgs[1].fingerprint == expected_assistant.fingerprint
-    # Mapping function_call_output serialized as JSON
+    # Mapping function_call_output serialized as JSON (and multi-key dicts with "text" preserve sibling fields)
     assert '{"exit_code": 0}' in msgs[2].text
     assert msgs[3].role == "system"
+
+    _, msgs_multi = _parse_responses_input(
+        {"input": [{"type": "function_call_output", "call_id": "call_2", "output": {"text": "ok", "exit_code": 1}}]}
+    )
+    assert '"exit_code": 1' in msgs_multi[0].text and '"text": "ok"' in msgs_multi[0].text
 
 
 def test_responses_streaming_item_ids_match_completed_and_interleaved_events(monkeypatch) -> None:
