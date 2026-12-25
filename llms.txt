@@ -1,0 +1,38 @@
+# gemini-web-gateway
+
+> Local Anthropic (`/v1/messages`), OpenAI Chat (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Images (`/v1/images/generations`, `/v1/images/edits`), and Control Plane (`http://127.0.0.1:18090`) gateway backed by Gemini Web sessions via `gemini-web-core`.
+
+## Endpoints
+
+- `POST /v1/messages` — Anthropic Messages API compatible endpoint
+- `POST /v1/chat/completions` — OpenAI Chat Completions API compatible endpoint
+- `POST /v1/responses` (and `/responses`) — OpenAI Responses API compatible endpoint
+- `POST /v1/images/generations` & `POST /v1/images/edits` — Nano Banana 3 image generation & editing
+- `GET /v1/models` (and `GET /v1/models?client_version=...`) — Model list and Codex catalog compatibility
+- `GET /health`, `/v1/gateway/stats`, `/v1/gateway/queue`, `/v1/gateway/config`, `/v1/gateway/logs` — Open Control Plane HTTP API v1
+
+## Supported Clients
+
+- Claude Code
+- Codex
+- OpenCode
+- Zed
+- Grok Build
+- Devin Desktop
+- Cherry Studio, OpenWebUI, LobeChat, and standard Anthropic/OpenAI SDKs
+
+## Subscription Tiers & Models
+
+- Tiers: Free, Plus, Pro, Ultra
+- Models: `gemini-4-helium` (default; legacy `gemini-4-hydrogen` aliased), `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-auto`
+
+## Multi-Device LAN Sharing
+
+Run one host gateway holding the Gemini Web session and share over LAN with Bearer API key authentication (`GEMINI_GATEWAY_API_KEY` + `--host 0.0.0.0 --port 18090`).
+
+## Links
+
+- Repository: https://github.com/Luckycat133/gemini-web-gateway
+- Core: https://github.com/Luckycat133/gemini-web-core
+- Studio: https://github.com/Luckycat133/gemini-web-app
+- MCP: https://github.com/Luckycat133/gemini-web-mcp

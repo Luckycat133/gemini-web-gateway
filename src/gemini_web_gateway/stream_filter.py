@@ -148,6 +148,7 @@ class _StreamTagFilter:
         self._in_code_fence = False
         self._fence_marker = ""
         self._line_buf = ""
+        self._has_emitted_text = False
 
     def _update_code_fence_state(self, text: str) -> None:
         """Track markdown fenced code blocks (``` / ~~~) so prose/code examples are never rewritten."""
@@ -182,15 +183,97 @@ class _StreamTagFilter:
         return self._drain(final=False)
 
     def has_pending_tool_call(self) -> bool:
-        """Return True when _buf holds an in-flight <tool_call>, [tool_call], or orphan JSON prefix."""
+        """Return True when _buf holds an in-flight <tool_call>, [tool_call], or fallback tool-call prefix."""
         if not self._buf or not self._allowed_tools:
             return False
         lower = self._buf.lower()
         if "<tool_call" in lower or "[tool_call" in lower:
             return True
-        if not self._in_code_fence and self._buf.lstrip().startswith("{"):
-            return True
+        if not self._in_code_fence:
+            stripped = self._buf.lstrip()
+            if stripped.startswith("{") or stripped.startswith("```") or stripped.startswith("call:default_api:"):
+                return True
         return len(lower) >= 2 and any(tag.startswith(lower) for tag in ("<tool_call", "[tool_call"))
+
+    _NATIVE_CALL_PREFIX_RE = re.compile(r"\Acall:default_api:([A-Za-z0-9_.:-]+)\s*(?=\{)")
+
+    def _consume_native_dsl_tool_call(self, *, final: bool) -> tuple[int | None, list[tuple[str, Any]]]:
+        """Recover leaked Gemini native `call:default_api:<allowed_tool>{...}` tool calls."""
+        if not self._allowed_tools or self._in_code_fence or not self._buf.startswith("call:default_api:"):
+            return 0, []
+        match = self._NATIVE_CALL_PREFIX_RE.match(self._buf)
+        if match is None:
+            if not final and len(self._buf) < 96 and "\n" not in self._buf:
+                return None, []
+            return 0, []
+        tool_name = match.group(1).strip()
+        if tool_name not in self._allowed_tools:
+            return 0, []
+        decoder = json.JSONDecoder()
+        try:
+            args, end_idx = decoder.raw_decode(self._buf, match.end())
+        except json.JSONDecodeError:
+            if not final and len(self._buf) <= self._ORPHAN_JSON_MAX_BUFFER_CHARS:
+                return None, []
+            return 0, []
+        if not isinstance(args, dict):
+            return 0, []
+        return (
+            self._skip_surrounding_blank_lines(end_idx),
+            [
+                (
+                    "tool_use",
+                    {
+                        "id": f"toolu_{uuid.uuid4().hex[:24]}",
+                        "name": tool_name,
+                        "input": self._unwrap_self_links(args),
+                    },
+                )
+            ],
+        )
+
+    def _consume_fenced_json_tool_call(self, *, final: bool) -> tuple[int | None, list[tuple[str, Any]]]:
+        """Recover standalone ```json {"name":"<allowed_tool>", ...} ``` calls without hijacking prose code blocks."""
+        if not self._allowed_tools or self._in_code_fence or self._has_emitted_text or not self._buf.startswith("```"):
+            return 0, []
+        nl = self._buf.find("\n")
+        if nl < 0:
+            return (None, []) if (not final and len(self._buf) < 16) else (0, [])
+        header = self._buf[:nl].strip().lower()
+        if header not in {"```", "```json"}:
+            return 0, []
+        body = self._buf[nl + 1 :]
+        body_stripped = body.lstrip(" \t\r\n")
+        if not body_stripped:
+            return (None, []) if (not final and len(self._buf) < 64) else (0, [])
+        if not body_stripped.startswith("{"):
+            return 0, []
+        name_match = self._ORPHAN_NAME_VALUE_RE.match(body_stripped)
+        if name_match is None:
+            if not final and len(body_stripped) < 96 and self._ORPHAN_NAME_PREFIX_RE.match(body_stripped):
+                return None, []
+            return 0, []
+        if name_match.group(1).strip() not in self._allowed_tools:
+            return 0, []
+        close_idx = self._buf.find("\n```", nl)
+        if close_idx < 0:
+            if not final and len(self._buf) <= self._ORPHAN_JSON_MAX_BUFFER_CHARS:
+                return None, []
+            return 0, []
+        after_fence = close_idx + 4
+        while after_fence < len(self._buf) and self._buf[after_fence] in {"`", " ", "\t"}:
+            after_fence += 1
+        inner = self._buf[nl + 1 : close_idx].strip()
+        try:
+            loaded = json.loads(inner)
+        except json.JSONDecodeError:
+            return 0, []
+        if not isinstance(loaded, dict):
+            return 0, []
+        parsed = self._parse_tool_call_json(inner)
+        if parsed is None:
+            return 0, []
+        return self._skip_surrounding_blank_lines(after_fence), [("tool_use", parsed)]
 
     def finalize(self) -> list[tuple[str, Any]]:
         events = self._drain(final=True)
@@ -215,6 +298,8 @@ class _StreamTagFilter:
         if stripped:
             out.append(("text", stripped))
             self._last_was_stripped_tag = False
+            if stripped.strip():
+                self._has_emitted_text = True
         self._pending_ws = trailing
 
     def _drain(self, *, final: bool) -> list[tuple[str, Any]]:
@@ -223,8 +308,28 @@ class _StreamTagFilter:
             lt = self._buf.find("<")
             lb = self._buf.find("[") if self._allowed_tools else -1
             lbrace = self._buf.find("{") if (self._allowed_tools and not self._in_code_fence) else -1
-            candidates = [pos for pos in (lt, lb, lbrace) if pos >= 0]
+            fence_pos = self._buf.find("```") if (self._allowed_tools and not self._in_code_fence) else -1
+            native_pos = (
+                self._buf.find("call:default_api:") if (self._allowed_tools and not self._in_code_fence) else -1
+            )
+            candidates = [pos for pos in (lt, lb, lbrace, fence_pos, native_pos) if pos >= 0]
             if not candidates:
+                if not final and self._allowed_tools and not self._in_code_fence:
+                    hold = 0
+                    if self._buf.endswith("``"):
+                        hold = 2
+                    elif self._buf.endswith("`"):
+                        hold = 1
+                    else:
+                        for prefix_len in range(min(16, len(self._buf)), 3, -1):
+                            if "call:default_api:".startswith(self._buf[-prefix_len:]):
+                                hold = prefix_len
+                                break
+                    if hold > 0:
+                        if len(self._buf) > hold:
+                            self._emit_text_events(self._buf[:-hold], out)
+                            self._buf = self._buf[-hold:]
+                        break
                 self._emit_text_events(self._buf, out)
                 self._buf = ""
                 break
@@ -232,12 +337,37 @@ class _StreamTagFilter:
             if marker_pos > 0:
                 self._emit_text_events(self._buf[:marker_pos], out)
                 self._buf = self._buf[marker_pos:]
-                if self._in_code_fence and self._buf.startswith("{"):
+                if self._in_code_fence and (
+                    self._buf.startswith("{")
+                    or self._buf.startswith("```")
+                    or self._buf.startswith("call:default_api:")
+                ):
                     self._emit_text_events(self._buf[0], out)
                     self._buf = self._buf[1:]
                     continue
 
             lower = self._buf.lower()
+            if self._allowed_tools and not self._in_code_fence and self._buf.startswith("call:default_api:"):
+                consumed, parsed_events = self._consume_native_dsl_tool_call(final=final)
+                if consumed is None:
+                    break
+                if consumed > 0 and parsed_events:
+                    self._pending_ws = ""
+                    self._last_was_stripped_tag = True
+                    out.extend(parsed_events)
+                    self._buf = self._buf[consumed:]
+                    continue
+
+            if self._allowed_tools and not self._in_code_fence and self._buf.startswith("```"):
+                consumed, parsed_events = self._consume_fenced_json_tool_call(final=final)
+                if consumed is None:
+                    break
+                if consumed > 0 and parsed_events:
+                    self._pending_ws = ""
+                    self._last_was_stripped_tag = True
+                    out.extend(parsed_events)
+                    self._buf = self._buf[consumed:]
+                    continue
             if not self._in_code_fence:
                 if lower.startswith("<followup"):
                     after_name = self._buf[9:10]

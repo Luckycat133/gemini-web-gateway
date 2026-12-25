@@ -477,4 +477,30 @@ def test_build_live_advertised_models_filters_by_account_tier() -> None:
     assert set(ultra_ids) >= {"gemini-4-auto", "gemini-4-helium", "gemini-4-neon", "gemini-4-carbon"}
 
 
+def test_stream_filter_recovers_fenced_json_and_native_dsl_for_allowed_tools_only() -> None:
+    from gemini_web_gateway.stream_filter import _StreamTagFilter
+
+    # 1. Fenced JSON matching an allowed tool is recovered as tool_use
+    f1 = _StreamTagFilter(allowed_tools={"Read"})
+    events1 = f1.feed('```json\n{"name": "Read", "arguments": {"path": "README.md"}}\n```') + f1.finalize()
+    tool_events1 = [p for k, p in events1 if k == "tool_use"]
+    assert len(tool_events1) == 1
+    assert tool_events1[0]["name"] == "Read"
+    assert tool_events1[0]["input"] == {"path": "README.md"}
+
+    # 2. Normal JSON code block (not an allowed tool) remains untouched as text
+    f2 = _StreamTagFilter(allowed_tools={"Read"})
+    events2 = f2.feed('```json\n{"name": "demo-app", "version": "1.0.0"}\n```') + f2.finalize()
+    assert not any(k == "tool_use" for k, _ in events2)
+
+    # 3. Leaked native `call:default_api:<allowed_tool>{...}` with trailing text is recovered cleanly
+    f3 = _StreamTagFilter(allowed_tools={"Bash"})
+    events3 = f3.feed('call:default_api:Bash{"command": "pwd"} done') + f3.finalize()
+    tool_events3 = [p for k, p in events3 if k == "tool_use"]
+    assert len(tool_events3) == 1
+    assert tool_events3[0]["name"] == "Bash"
+    assert tool_events3[0]["input"] == {"command": "pwd"}
+
+
+
 

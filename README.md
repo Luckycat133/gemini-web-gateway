@@ -70,6 +70,24 @@ A running watcher can still be waiting for authentication or a readable Mac wind
 - [**gemini-web-core**](https://github.com/Luckycat133/gemini-web-core) — Shared Gemini Web protocol, auth, and transport core
 - [**gemini-auto-approver**](https://github.com/Luckycat133/gemini-auto-approver) — macOS Accessibility auto-approver for Gemini.app confirmation cards
 
+## FAQ & Protocol Support Matrix
+
+| Protocol / Feature | Endpoint / Support | Notes |
+| --- | --- | --- |
+| Anthropic Messages | `POST /v1/messages` | Streaming & tool-call normalization |
+| OpenAI Chat Completions | `POST /v1/chat/completions` | Streaming, vision, & tools |
+| OpenAI Responses | `POST /v1/responses` (`/responses`) | SSE item state machine & `response.completed` |
+| Models & Codex Catalog | `GET /v1/models?client_version=...` | Tier-filtered list + Codex catalog compatibility |
+| Images & Edits | `POST /v1/images/generations`, `/v1/images/edits` | Nano Banana 3 (`1K`/`2K`, ratios, GIF) |
+| Control Plane | `/health`, `/v1/gateway/*` | Stats, queue, hot-reload config, logs |
+
+### Frequently Asked Questions
+
+- **Which coding agents work out of the box?** Claude Code, Codex, OpenCode, Zed, Grok Build, Devin Desktop, and any Anthropic/OpenAI SDK pointing at `http://127.0.0.1:18090`.
+- **Which Gemini subscription tiers are supported?** Free, Plus, Pro, and Ultra accounts, with tier-filtered `/v1/models` availability.
+- **How do I share one session across multiple machines?** Run one host gateway with `GEMINI_GATEWAY_API_KEY` and `--host 0.0.0.0 --port 18090`; avoid independent cookie refreshes on the same Google account.
+- **Is any data sent to third-party telemetry servers?** No. The gateway binds locally by default with zero telemetry or prompt/cookie logging.
+
 ## Roadmap, Contributing & Security
 
 - **Ecosystem Roadmap:** [ROADMAP.md](https://github.com/Luckycat133/gemini-web-app/blob/main/ROADMAP.md)
