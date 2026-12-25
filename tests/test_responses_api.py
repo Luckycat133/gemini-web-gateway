@@ -265,3 +265,16 @@ def test_root_path_aliases_for_chat_messages_and_models(monkeypatch) -> None:
     model_res = client.get("/models/gemini-4-helium")
     assert model_res.status_code == 200
     assert model_res.json()["id"] == "gemini-4-helium"
+
+    codex_models_res = client.get("/v1/models?client_version=0.180.0")
+    assert codex_models_res.status_code == 200
+    codex_payload = codex_models_res.json()
+    assert "models" in codex_payload
+    slugs = [m["slug"] for m in codex_payload["models"]]
+    assert "gemini-4-neon" in slugs
+    assert "gemini-4-helium" in slugs
+    assert all(m["visibility"] == "list" and m["supported_in_api"] is True for m in codex_payload["models"])
+
+    codex_root_res = client.get("/models?client_version=0.180.0")
+    assert codex_root_res.status_code == 200
+    assert "models" in codex_root_res.json()

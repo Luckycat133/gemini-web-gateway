@@ -405,9 +405,87 @@ def build_gateway_routes(
         items = telemetry.recent_requests(limit=limit, model=model_filter, status=status_filter)
         return JSONResponse({"count": len(items), "requests": items})
 
-    async def list_models(_request: Request) -> JSONResponse:
+    _CODEX_EFFORT_DESCRIPTIONS: dict[str, str] = {
+        "low": "Fast responses with lighter reasoning",
+        "medium": "Balances speed and reasoning depth for everyday tasks",
+        "high": "Greater reasoning depth for complex problems",
+    }
+    _CODEX_MODEL_PRIORITY: dict[str, int] = {
+        "gemini-4-neon": 1,
+        "gemini-4-helium": 2,
+        "gemini-4-carbon": 3,
+        "gemini-4-auto": 4,
+    }
+
+    def _build_codex_models_payload(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        ordered = sorted(
+            items,
+            key=lambda m: (_CODEX_MODEL_PRIORITY.get(str(m.get("id") or ""), 50), str(m.get("id") or "")),
+        )
+        codex_models: list[dict[str, Any]] = []
+        for idx, item in enumerate(ordered, start=1):
+            slug = str(item.get("id") or "").strip()
+            if not slug:
+                continue
+            display_name = str(item.get("name") or slug)
+            raw_efforts = item.get("effort_levels")
+            efforts = (
+                [str(e) for e in raw_efforts if isinstance(e, str) and e]
+                if isinstance(raw_efforts, list) and raw_efforts
+                else ["low", "medium", "high"]
+            )
+            default_effort = "medium" if "medium" in efforts else efforts[0]
+            ctx = int(item.get("context_length") or 1048576)
+            codex_models.append({
+                "slug": slug,
+                "display_name": display_name,
+                "description": f"{display_name} via local Gemini Web Studio gateway.",
+                "default_reasoning_level": default_effort,
+                "supported_reasoning_levels": [
+                    {
+                        "effort": e,
+                        "description": _CODEX_EFFORT_DESCRIPTIONS.get(e, f"{e} reasoning effort"),
+                    }
+                    for e in efforts
+                ],
+                "shell_type": "unified_exec",
+                "visibility": "list",
+                "supported_in_api": True,
+                "priority": _CODEX_MODEL_PRIORITY.get(slug, idx + 10),
+                "additional_speed_tiers": [],
+                "service_tiers": [],
+                "availability_nux": None,
+                "upgrade": None,
+                "base_instructions": "",
+                "include_skills_usage_instructions": False,
+                "include_plugin_usage_instructions": False,
+                "include_apps_usage_instructions": False,
+                "default_reasoning_summary": "none",
+                "support_verbosity": False,
+                "default_verbosity": "medium",
+                "apply_patch_tool_type": "freeform",
+                "web_search_tool_type": "text",
+                "truncation_policy": {"mode": "tokens", "limit": 10000},
+                "supports_image_detail_original": True,
+                "context_window": ctx,
+                "max_context_window": ctx,
+                "effective_context_window_percent": 95,
+                "experimental_supported_tools": [],
+                "input_modalities": ["text", "image"],
+                "supports_search_tool": False,
+                "supports_experimental_context": False,
+                "use_responses_lite": False,
+                "supports_reasoning_effort_updates": len(efforts) > 1,
+                "node_repl_auto_review_required": False,
+                "node_repl_disabled": False,
+            })
+        return codex_models
+
+    async def list_models(request: Request) -> JSONResponse:
         build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
         data = list(build_live_fn(_peek_initialized_client()))
+        if request.query_params.get("client_version"):
+            return JSONResponse({"models": _build_codex_models_payload(data)})
         return JSONResponse({"object": "list", "data": data})
 
     async def gateway_catalog(_request: Request) -> JSONResponse:

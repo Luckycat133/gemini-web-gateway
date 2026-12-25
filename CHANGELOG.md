@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.36 (2026-12-25)
+
+- **Codex Desktop / CLI Model Picker Discovery (`routes_gateway.py`):**
+  - Return Codex's `{"models": [...]}` catalog schema (`slug`, `display_name`, `visibility: "list"`, `supported_reasoning_levels`, `context_window`, `priority`) when `client_version` is passed to `GET /v1/models` or `GET /models`, while preserving standard OpenAI `{"object": "list", "data": [...]}` for all other clients.
+
 ## 0.1.35 (2026-12-25)
 
 - **OpenAI Responses API & Root-Path Route Aliases (`routes_responses.py`, `routes_inference.py`, `routes_openai.py`, `routes_anthropic.py`, `routes_gateway.py`, `routes_images.py`, `cli.py`):**
