@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.38 (2026-12-26)
+
+- **Real-Time TTFT Telemetry (`telemetry.py`, `stream_runner.py`, `stream_outcome.py`):**
+  - Track `ttft_ms` (time-to-first-token relative to execution start) on every `RequestRecord` and expose `avg_ttft_ms` in `/v1/gateway/stats` (`totals` and `by_model`) while remaining 100% backward-compatible.
+- **Anti-Overfit Structural Tool-Call Recovery (`stream_filter.py`, `refusal_detector.py`):**
+  - Rolled back sentence-specific refusal regexes in `refusal_detector.py` and added streaming structural fallback recovery in `_StreamTagFilter` for standalone fenced JSON tool calls and leaked `call:default_api:<allowed_tool>{...}` calls strictly gated on `allowed_tools` without hijacking prose code blocks.
+- **GEO Discoverability (`llms.txt`, `README.md`):**
+  - Added root `llms.txt`, Protocol Support Matrix, and FAQ for AI search & coding agent discovery.
+
+## 0.1.37 (2026-12-25)
+
+- **Forced `tool_choice` Enforcement & Tier-Aware Model Discovery (`routes_responses.py`, `responses_protocol.py`, `responses_stream.py`, `routes_gateway.py`, `models_catalog.py`):**
+  - Split `routes_responses.py` into focused `responses_protocol.py` + `responses_stream.py` modules, added protocol-level `require_tool_call` retry when `tool_choice` is required/named, and exposed subscription `account_tier` on `/health` with tier-filtered `/v1/models`.
+
 ## 0.1.36 (2026-12-25)
 
 - **Codex Desktop / CLI Model Picker Discovery (`routes_gateway.py`):**
