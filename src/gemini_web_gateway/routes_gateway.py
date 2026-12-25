@@ -465,7 +465,9 @@ def build_gateway_routes(
         Route("/v1/gateway/requests", gateway_requests, methods=["GET"]),
         Route("/v1/gateway/catalog", gateway_catalog, methods=["GET"]),
         Route("/v1/models", list_models, methods=["GET"]),
+        Route("/models", list_models, methods=["GET"]),
         Route("/v1/models/{model_id:path}", get_model, methods=["GET"]),
+        Route("/models/{model_id:path}", get_model, methods=["GET"]),
         Route("/v1/quota", quota, methods=["GET"]),
         Route("/v1/media/{filename}", get_media, methods=["GET"]),
     ]

@@ -405,5 +405,7 @@ def build_anthropic_routes(
 
     return [
         Route("/v1/messages/count_tokens", count_tokens, methods=["POST"]),
+        Route("/messages/count_tokens", count_tokens, methods=["POST"]),
         Route("/v1/messages", anthropic_messages, methods=["POST"]),
+        Route("/messages", anthropic_messages, methods=["POST"]),
     ]

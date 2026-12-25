@@ -328,4 +328,7 @@ def build_openai_routes(
             headers=headers,
         )
 
-    return [Route("/v1/chat/completions", openai_chat_completions, methods=["POST"])]
+    return [
+        Route("/v1/chat/completions", openai_chat_completions, methods=["POST"]),
+        Route("/chat/completions", openai_chat_completions, methods=["POST"]),
+    ]

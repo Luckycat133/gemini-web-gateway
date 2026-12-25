@@ -404,5 +404,7 @@ def build_image_routes(
 
     return [
         Route("/v1/images/generations", openai_images_generations, methods=["POST"]),
+        Route("/images/generations", openai_images_generations, methods=["POST"]),
         Route("/v1/images/edits", openai_images_edits, methods=["POST"]),
+        Route("/images/edits", openai_images_edits, methods=["POST"]),
     ]

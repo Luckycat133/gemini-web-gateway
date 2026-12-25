@@ -1,0 +1,267 @@
+"""Offline unit tests for OpenAI Responses API and root-path route aliases."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from starlette.testclient import TestClient
+
+import gemini_web_gateway.http_api as http_api
+
+
+def _parse_sse_events(raw_text: str) -> list[tuple[str, Any]]:
+    events: list[tuple[str, Any]] = []
+    current_event = "message"
+    data_lines: list[str] = []
+    for line in raw_text.splitlines():
+        if line.startswith("event: "):
+            current_event = line[len("event: "):].strip()
+        elif line.startswith("data: "):
+            data_lines.append(line[len("data: "):])
+        elif line == "":
+            if data_lines:
+                joined = "\n".join(data_lines)
+                try:
+                    parsed = json.loads(joined)
+                except json.JSONDecodeError:
+                    parsed = joined
+                events.append((current_event, parsed))
+                current_event = "message"
+                data_lines = []
+    if data_lines:
+        joined = "\n".join(data_lines)
+        try:
+            parsed = json.loads(joined)
+        except json.JSONDecodeError:
+            parsed = joined
+        events.append((current_event, parsed))
+    return events
+
+
+def _fake_exec_factory(captured: list[dict[str, Any]], scripted_events: list[tuple[str, Any]]):
+    async def _fake_execute_gemini_stream(**kwargs: Any):
+        captured.append(kwargs)
+
+        async def _gen():
+            for kind, payload in scripted_events:
+                yield kind, payload
+            yield "done", {
+                "chat_id": "chat_resp_test_1",
+                "text": "".join(p for k, p in scripted_events if k == "text"),
+                "thinking": "".join(p for k, p in scripted_events if k == "thinking"),
+                "tool_calls": [p for k, p in scripted_events if k == "tool_use"],
+            }
+
+        return True, "chat_resp_test_1", 12, _gen()
+
+    return _fake_execute_gemini_stream
+
+
+def test_responses_non_streaming_and_root_alias(monkeypatch) -> None:
+    captured: list[dict[str, Any]] = []
+    scripted = [
+        ("thinking", "Checking requirements."),
+        ("text", "Hello from Responses API."),
+    ]
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", _fake_exec_factory(captured, scripted))
+
+    app = http_api.create_app()
+    client = TestClient(app)
+
+    payload = {
+        "model": "gemini-4-helium",
+        "instructions": "Be concise.",
+        "input": "Say hi",
+        "reasoning": {"effort": "high"},
+        "max_output_tokens": 256,
+        "store": False,
+        "metadata": {"source": "codex"},
+    }
+
+    res_v1 = client.post("/v1/responses", json=payload)
+    assert res_v1.status_code == 200
+    data_v1 = res_v1.json()
+    assert data_v1["object"] == "response"
+    assert data_v1["id"].startswith("resp_")
+    assert data_v1["status"] == "completed"
+    assert data_v1["output_text"] == "Hello from Responses API."
+    assert data_v1["usage"]["input_tokens"] > 0
+    assert data_v1["usage"]["output_tokens"] > 0
+    assert data_v1["usage"]["input_tokens_details"]["cached_tokens"] == min(12, data_v1["usage"]["input_tokens"])
+    assert data_v1["usage"]["output_tokens_details"]["reasoning_tokens"] > 0
+    output_types = [item["type"] for item in data_v1["output"]]
+    assert "reasoning" in output_types
+    assert "message" in output_types
+    assert captured[-1]["effective_system"] == "Be concise."
+    assert captured[-1]["thinking_level"] == "high"
+
+    res_root = client.post("/responses", json={"model": "gemini-4-helium", "input": "Alias check"})
+    assert res_root.status_code == 200
+    assert res_root.json()["output_text"] == "Hello from Responses API."
+
+
+def test_responses_streaming_sse_with_text_and_tool_call(monkeypatch) -> None:
+    captured: list[dict[str, Any]] = []
+    scripted = [
+        ("thinking", "Planning call."),
+        ("text", "Running tool."),
+        ("tool_use", {"id": "call_abc123", "name": "shell", "input": {"cmd": "pwd"}}),
+    ]
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", _fake_exec_factory(captured, scripted))
+
+    app = http_api.create_app()
+    client = TestClient(app)
+
+    with client.stream(
+        "POST",
+        "/v1/responses",
+        json={
+            "model": "gemini-4-helium",
+            "stream": True,
+            "input": "Run pwd",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "shell",
+                    "description": "Run shell command",
+                    "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                }
+            ],
+            "tool_choice": {"type": "function", "name": "shell"},
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        raw = resp.read().decode("utf-8")
+
+    events = _parse_sse_events(raw)
+    event_names = [name for name, _ in events]
+    assert event_names[0] == "response.created"
+    assert event_names[1] == "response.in_progress"
+    assert "response.reasoning_summary_text.delta" in event_names
+    assert "response.output_text.delta" in event_names
+    assert "response.function_call_arguments.delta" in event_names
+    assert "response.function_call_arguments.done" in event_names
+    assert event_names[-1] == "response.completed"
+
+    seqs = [payload["sequence_number"] for _, payload in events if isinstance(payload, dict) and "sequence_number" in payload]
+    assert seqs == list(range(len(seqs)))
+
+    completed_resp = events[-1][1]["response"]
+    assert completed_resp["status"] == "completed"
+    fc_items = [item for item in completed_resp["output"] if item["type"] == "function_call"]
+    assert len(fc_items) == 1
+    assert fc_items[0]["call_id"] == "call_abc123"
+    assert fc_items[0]["name"] == "shell"
+    assert json.loads(fc_items[0]["arguments"]) == {"cmd": "pwd"}
+
+
+def test_responses_function_call_roundtrip_and_nested_tools(monkeypatch) -> None:
+    captured: list[dict[str, Any]] = []
+    scripted = [("text", "/workspace/repo")]
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", _fake_exec_factory(captured, scripted))
+
+    app = http_api.create_app()
+    client = TestClient(app)
+
+    res = client.post(
+        "/v1/responses",
+        json={
+            "model": "gemini-4-helium",
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Dev rule"}]},
+                {"type": "message", "role": "user", "content": "Where am I?"},
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "shell",
+                    "arguments": "{\"cmd\": \"pwd\"}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [{"type": "output_text", "text": "/workspace/repo"}],
+                },
+            ],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "shell",
+                        "description": "Nested tool schema",
+                        "parameters": {"type": "object"},
+                    },
+                }
+            ],
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["output_text"] == "/workspace/repo"
+
+    call_kwargs = captured[-1]
+    assert "Dev rule" in call_kwargs["effective_system"]
+    assert "shell" in call_kwargs["effective_system"]
+    joined_msgs = "\n".join(m.text for m in call_kwargs["messages"])
+    assert "[tool_call:call_1] shell" in joined_msgs
+    assert "[tool_result:call_1] /workspace/repo" in joined_msgs
+
+
+def test_responses_validation_and_stream_failure(monkeypatch) -> None:
+    app = http_api.create_app()
+    client = TestClient(app)
+
+    bad = client.post("/v1/responses", json={"model": "gemini-4-helium", "input": ""})
+    assert bad.status_code == 400
+
+    async def _failing_stream(**kwargs: Any):
+        async def _gen():
+            yield "text", "partial"
+            raise RuntimeError("upstream boom")
+
+        return False, None, 0, _gen()
+
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", _failing_stream)
+    with client.stream("POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}) as resp:
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.read().decode("utf-8"))
+
+    assert events[-1][0] == "response.failed"
+    assert events[-1][1]["response"]["status"] == "failed"
+
+
+def test_root_path_aliases_for_chat_messages_and_models(monkeypatch) -> None:
+    captured: list[dict[str, Any]] = []
+    scripted = [("text", "ok")]
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", _fake_exec_factory(captured, scripted))
+
+    app = http_api.create_app()
+    client = TestClient(app)
+
+    chat_res = client.post(
+        "/chat/completions",
+        json={"model": "gemini-4-helium", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert chat_res.status_code == 200
+    assert chat_res.json()["object"] == "chat.completion"
+
+    count_res = client.post(
+        "/messages/count_tokens",
+        json={"model": "gemini-4-helium", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert count_res.status_code == 200
+    assert count_res.json()["input_tokens"] >= 1
+
+    msg_res = client.post(
+        "/messages",
+        json={"model": "gemini-4-helium", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert msg_res.status_code == 200
+    assert msg_res.json()["type"] == "message"
+
+    models_res = client.get("/models")
+    assert models_res.status_code == 200
+    assert models_res.json()["object"] == "list"
+
+    model_res = client.get("/models/gemini-4-helium")
+    assert model_res.status_code == 200
+    assert model_res.json()["id"] == "gemini-4-helium"

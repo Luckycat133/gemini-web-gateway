@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.35 (2026-12-25)
+
+- **OpenAI Responses API & Root-Path Route Aliases (`routes_responses.py`, `routes_inference.py`, `routes_openai.py`, `routes_anthropic.py`, `routes_gateway.py`, `routes_images.py`, `cli.py`):**
+  - Add `POST /v1/responses` and `POST /responses` implementing OpenAI Responses API non-streaming JSON and streaming SSE (`response.created`, `response.in_progress`, reasoning summary, `response.output_text.*`, `response.function_call_arguments.*`, `response.completed`, `response.failed`) with `_iter_with_keepalive` and full `function_call` / `function_call_output` round-tripping.
+  - Add root-path route aliases for `/chat/completions`, `/messages`, `/messages/count_tokens`, `/models`, `/models/{model_id:path}`, `/images/generations`, and `/images/edits`.
+  - Update CLI startup banner to advertise `/v1/responses` and `/responses`.
+
 ## 0.1.34 (2026-12-21)
 
 - **Account Abuse Circuit-Breaker & Traffic Smoothing (`concurrency.py`, `stream_runner.py`, `stream_outcome.py`, `routes_gateway.py`, `cli.py`):**
