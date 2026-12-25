@@ -43,14 +43,13 @@ class StreamExecutionState:
     completed_failure_retries: int = 0
     canned_refusal_retries: int = 0
     tool_amnesia_retry_count: int = 0
-    # Mirror of canned_refusal_retries kept for telemetry/record_and_log_outcome reporting.
-    canned_refusal_retry_count: int = 0
     last_retry_reason: str | None = None
 
     def total_retry_count(self) -> int:
         """Return total retries performed across all retry categories."""
         return (
             self.canned_refusal_retries
+            + self.tool_amnesia_retry_count
             + self.completed_failure_retries
             + self.code_1095_retries
             + (1 if self.continuation_retried else 0)

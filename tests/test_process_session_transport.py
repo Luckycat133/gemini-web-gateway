@@ -912,3 +912,38 @@ def test_mid_stream_disconnect_cancels_and_cleans_up(monkeypatch: Any, tmp_path:
     asyncio.run(run())
     assert closed is True
 
+
+def test_release_cids_partial_ownership_and_cleanup_tracking() -> None:
+    from types import SimpleNamespace
+    from gemini_web_gateway.sticky_store import StickyChatStore
+
+    store = StickyChatStore()
+    cleaned: list[tuple[list[str], str | None]] = []
+
+    async def fake_cleanup(cids: list[str], *, retry_delay: float = 1.5, owner_account: str | None = None) -> None:
+        cleaned.append((list(cids), owner_account))
+
+    async def run() -> None:
+        lease = store.cleanup_lease()
+        lease.owner = "acct-a"
+        lease.pin("c_owned_1")
+        lease.pin("c_owned_2")
+        # Simulate another owner pinning c_shared as well.
+        store._cid_pins[("acct-b", "c_shared")] = (SimpleNamespace(), 1)
+        lease.cids.add("c_shared")
+
+        orig_cleanup = http_api._cleanup_chat_ids
+        http_api._cleanup_chat_ids = fake_cleanup
+        try:
+            await lease.release_cids(["c_owned_1", "c_foreign", "c_owned_1"], cleanup=True)
+        finally:
+            http_api._cleanup_chat_ids = orig_cleanup
+
+        assert "c_owned_1" not in lease.cids
+        assert "c_owned_2" in lease.cids
+        assert cleaned == [(["c_owned_1"], "acct-a")]
+        assert ("acct-a", "c_foreign") not in store._pending_cid_cleanup
+
+    asyncio.run(run())
+
+

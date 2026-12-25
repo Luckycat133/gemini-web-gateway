@@ -9,7 +9,6 @@ import hmac
 import math
 import os
 from pathlib import Path
-import sys
 from typing import Any
 
 from starlette.requests import Request
@@ -40,6 +39,7 @@ from .concurrency import _ConcurrencyLimiter
 from .protocol import (
     _MODEL_BASE_ALIASES,
     _SAFE_MEDIA_NAME,
+    _http_api_attr,
     build_live_advertised_models,
 )
 from .sticky_store import StickyChatStore
@@ -73,13 +73,6 @@ def _auth_degraded_reason(auth_status: str | None, auth_reason: str | None) -> s
     ):
         return "auth_expired"
     return "auth_missing"
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 def _peek_initialized_client() -> Any | None:
@@ -145,7 +138,7 @@ def gateway_runtime_summary() -> dict[str, Any]:
         "process_session_models": sorted(process_session_models()) if process_session_enabled() else [],
         "process_session_max_prompt_bytes": _ps_max_prompt_bytes(),
         "auth_required": bool(_gateway_api_keys()),
-        "cors_origins": _cors_origins(),
+        "cors_origins": _cors_policy()[2],
     }
 
 
@@ -300,11 +293,21 @@ def build_gateway_routes(
     def _invalid_config_request(message: str) -> JSONResponse:
         return _json_error_response(message, status_code=400, error_type="invalid_request_error")
 
+    config_lock = asyncio.Lock()
     async def gateway_patch_config(request: Request) -> JSONResponse:
-        try:
-            body = await request.json()
-        except Exception:
-            return _invalid_config_request("Expected JSON object")
+        from .routes_inference import _read_json_body_with_limit
+
+        read_json_body = _http_api_attr("_read_json_body_with_limit", _read_json_body_with_limit)
+        body, status_code, error_type, message = await read_json_body(
+            request,
+            max_bytes=256 * 1024,
+        )
+        if status_code is not None:
+            return _json_error_response(
+                message or "Invalid JSON payload",
+                status_code=status_code,
+                error_type=error_type or "invalid_request_error",
+            )
         if not isinstance(body, Mapping):
             return _invalid_config_request("Expected JSON object")
         max_conc: int | None = None
@@ -348,29 +351,53 @@ def build_gateway_routes(
             if type(raw_pc) is not bool:
                 return _invalid_config_request("task_prefer_conversation_allow must be a boolean")
             prefer_conv = raw_pc
-        limiter.configure(
-            max_concurrent=max_conc,
-            max_queued=max_q,
-            update_max_queued=update_mq,
-            queue_timeout=q_timeout,
-        )
-        if prefer_conv is not None:
-            set_task_prefer_conversation_allow(prefer_conv)
-        if web_approvals is not None:
-            set_web_task_approvals_enabled(web_approvals)
-            current_watcher = getattr(request.app.state, "approval_task", None)
-            if web_approvals:
-                if current_watcher is not None and not current_watcher.done():
-                    request.app.state.approval_task = current_watcher
-                elif os.environ.get("GEMINI_API_SKIP_WARMUP") != "1":
-                    watch_fn = _http_api_attr("watch_web_task_approvals", watch_web_task_approvals)
-                    request.app.state.approval_task = asyncio.create_task(watch_fn())
-            else:
-                request.app.state.approval_task = None
-                if current_watcher is not None and not current_watcher.done():
+        async with config_lock:
+            prev_conc = limiter.max_concurrent
+            prev_mq = limiter.max_queued
+            prev_qt = limiter.queue_timeout
+            prev_prefer_conv = prefer_conversation_allow_enabled()
+            prev_web_approvals = web_task_approvals_enabled()
+            prev_watcher = getattr(request.app.state, "approval_task", None)
+            try:
+                limiter.configure(
+                    max_concurrent=max_conc,
+                    max_queued=max_q,
+                    update_max_queued=update_mq,
+                    queue_timeout=q_timeout,
+                )
+                if prefer_conv is not None:
+                    set_task_prefer_conversation_allow(prefer_conv)
+                if web_approvals is not None:
+                    set_web_task_approvals_enabled(web_approvals)
+                    current_watcher = getattr(request.app.state, "approval_task", None)
+                    if web_approvals:
+                        if current_watcher is not None and not current_watcher.done():
+                            pass
+                        else:
+                            watch_fn = _http_api_attr("watch_web_task_approvals", watch_web_task_approvals)
+                            request.app.state.approval_task = asyncio.create_task(watch_fn())
+                    else:
+                        request.app.state.approval_task = None
+                        if current_watcher is not None and not current_watcher.done():
+                            current_watcher.cancel()
+                            with suppress(asyncio.CancelledError, Exception):
+                                await current_watcher
+            except Exception:
+                limiter.configure(
+                    max_concurrent=prev_conc,
+                    max_queued=prev_mq,
+                    update_max_queued=True,
+                    queue_timeout=prev_qt,
+                )
+                set_task_prefer_conversation_allow(prev_prefer_conv)
+                set_web_task_approvals_enabled(prev_web_approvals)
+                current_watcher = getattr(request.app.state, "approval_task", None)
+                if current_watcher is not None and current_watcher is not prev_watcher and not current_watcher.done():
                     current_watcher.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         await current_watcher
+                request.app.state.approval_task = prev_watcher
+                raise
         return JSONResponse(_gateway_config_payload(request))
 
     async def gateway_stats(request: Request) -> JSONResponse:

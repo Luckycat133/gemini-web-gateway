@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 import logging
 import math
 import os
-import sys
+import threading
 import time
 from typing import Any
 
@@ -28,7 +28,7 @@ from gemini_web_core.services.web_context_transport import delete_task_metadata
 from gemini_web_core.session_manager import SessionState
 
 from .concurrency import _await_or_disconnect
-from .protocol import _normalize_chat_metadata
+from .protocol import _http_api_attr, _normalize_chat_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -37,13 +37,6 @@ _STICKY_IDLE_TTL_SECONDS = 3600.0
 _STICKY_MAX_CHECKPOINTS_PER_CHAT = 4
 _SWEEP_INTERVAL_SECONDS = 30.0
 _UNCERTAIN_REQUEST_TTL_SECONDS = 60.0
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 def _time_mod() -> Any:
@@ -116,33 +109,27 @@ async def _cleanup_chat_ids(
         return None
 
     async def _delete_one(cid: str) -> None:
-        if protected(cid):
-            return
-        deleted = False
-        live_client = await _get_live_client()
-        # Legacy HTTP no-hang turns may have Task metadata even with temporary=True.
-        # Clean only this owned target before deleting its conversation.
-        if protected(cid):
-            return
-        if live_client is not None and getattr(live_client, "client", None) is not None:
-            with suppress(Exception):
-                await delete_task_meta_fn(live_client, cid)
-        if protected(cid):
-            return
-        with suppress(Exception):
-            deleted = bool(await delete_chat_fn(cid))
-        if not deleted and retry_delay > 0:
-            await asyncio.sleep(retry_delay)
-            live_client = await _get_live_client()
+        async def _attempt_delete() -> bool:
             if protected(cid):
-                return
+                return True
+            live_client = await _get_live_client()
+            # Legacy HTTP no-hang turns may have Task metadata even with temporary=True.
+            # Clean only this owned target before deleting its conversation.
+            if protected(cid):
+                return True
             if live_client is not None and getattr(live_client, "client", None) is not None:
                 with suppress(Exception):
                     await delete_task_meta_fn(live_client, cid)
             if protected(cid):
-                return
+                return True
             with suppress(Exception):
-                deleted = bool(await delete_chat_fn(cid))
+                return bool(await delete_chat_fn(cid))
+            return False
+
+        deleted = await _attempt_delete()
+        if not deleted and retry_delay > 0:
+            await asyncio.sleep(retry_delay)
+            deleted = await _attempt_delete()
         if not deleted:
             with suppress(Exception):
                 schedule_cleanup_fn(
@@ -189,16 +176,23 @@ class _HttpChatCleanupLease:
         for cid in cleanup:
             self.pin(cid)
         self.closed = True
-        self.store._pending_cid_cleanup.update((self.owner, cid) for cid in cleanup)
+        if cleanup:
+            async with self.store._guard:
+                self.store._pending_cid_cleanup.update((self.owner, cid) for cid in cleanup)
         await self.release_cids(list(self.cids))
 
     async def release_cids(self, cids: list[str], *, cleanup: bool = False) -> None:
-        if cleanup:
-            self.store._pending_cid_cleanup.update((self.owner, cid) for cid in cids)
+        requested = list(dict.fromkeys(cids))
+        owned_cids = set(requested) & self.cids
+        if cleanup and owned_cids:
+            async with self.store._guard:
+                self.store._pending_cid_cleanup.update((self.owner, cid) for cid in owned_cids)
         targets = []
-        for cid in set(cids) & self.cids:
-            self.cids.remove(cid)
-            if self.store._unpin_cid(self.owner, cid):
+        for cid in owned_cids:
+            unpinned = self.store._unpin_cid(self.owner, cid)
+            if cid not in self.store._cid_pins or (self.owner, cid) not in self.store._cid_pins:
+                self.cids.discard(cid)
+            if unpinned:
                 targets.append(cid)
         if targets:
             cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
@@ -224,6 +218,7 @@ class StickyChatStore:
         self._uncertain_requests: OrderedDict[tuple[Any, ...], tuple[str, float]] = OrderedDict()
         self._request_locks: dict[tuple[Any, ...], tuple[asyncio.Lock, int]] = {}
         self._cid_pins: dict[tuple[str | None, str], tuple[SessionState, int]] = {}
+        self._cid_pin_counts: dict[str, int] = {}
         self._uncertain_cids: OrderedDict[tuple[str | None, str], float] = OrderedDict()
         self._pending_cid_cleanup: set[tuple[str | None, str]] = set()
         self._cid_counts: dict[str, int] = {}
@@ -235,11 +230,19 @@ class StickyChatStore:
         self._hits = 0
         self._misses = 0
         self._guard = asyncio.Lock()
+        self._sync_guard = threading.Lock()
+        self._cached_uncertain_ttl: tuple[float, float] | None = None
 
     def _uncertain_fence_ttl(self) -> float:
         if self._uncertain_fence_ttl_override is not None:
             return self._uncertain_fence_ttl_override
-        return _uncertain_fence_ttl_seconds()
+        now = _time_mod().monotonic()
+        cached = self._cached_uncertain_ttl
+        if cached is not None and now - cached[1] < 1.0:
+            return cached[0]
+        ttl = _uncertain_fence_ttl_seconds()
+        self._cached_uncertain_ttl = (ttl, now)
+        return ttl
 
     def _get_uncertain_request_locked(self, key: tuple[Any, ...]) -> str | None:
         entry = self._uncertain_requests.get(key)
@@ -256,13 +259,13 @@ class StickyChatStore:
         pin = self._cid_pins.get(key)
         if pin is not None and pin[1] == 0:
             self._cid_pins.pop(key, None)
-        cid = key[1]
-        for entry_key in self._cid_keys.pop(cid, []):
-            self._entries.pop(entry_key, None)
-        self._cid_counts.pop(cid, None)
-        self._spilled_cids.discard(cid)
-        if not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
-            self._cid_locks.pop(cid, None)
+        owner, cid = key
+        if not self._cid_protected_locked(cid):
+            for entry_key in self._cid_keys.pop(cid, []):
+                self._entries.pop(entry_key, None)
+            self._cid_counts.pop(cid, None)
+            self._spilled_cids.discard(cid)
+        self._cleanup_cid_lock_locked(cid)
 
     def _prune_uncertain_locked(self) -> None:
         now = _time_mod().monotonic()
@@ -282,36 +285,61 @@ class StickyChatStore:
 
     def mark_spilled(self, cid: str | None) -> None:
         if cid:
-            self._spilled_cids.add(cid)
+            with self._sync_guard:
+                self._spilled_cids.add(cid)
 
     def was_spilled(self, cid: str | None) -> bool:
-        return bool(cid and cid in self._spilled_cids)
+        if not cid:
+            return False
+        with self._sync_guard:
+            return cid in self._spilled_cids
 
     def cleanup_lease(self) -> _HttpChatCleanupLease:
         acct_key_fn = _http_api_attr("current_account_key", current_account_key)
         return _HttpChatCleanupLease(self, acct_key_fn())
 
+    def _cid_protected_locked(self, cid: str) -> bool:
+        if not cid:
+            return False
+        pin_total = sum(users for (_, pin_cid), (_, users) in self._cid_pins.items() if pin_cid == cid)
+        count = self._cid_pin_counts.get(cid)
+        if count is not None:
+            return max(count, pin_total) > 0
+        return pin_total > 0
+
     def _cid_protected(self, cid: str) -> bool:
-        return any(key[1] == cid for key in self._cid_pins)
+        if not cid:
+            return False
+        with self._sync_guard:
+            return self._cid_protected_locked(cid)
+
+    def _cleanup_cid_lock_locked(self, cid: str) -> None:
+        lock = self._cid_locks.get(cid)
+        if lock is not None and lock.locked():
+            return
+        if cid not in self._cid_counts and not self._cid_protected_locked(cid) and self._cid_lock_users.get(cid, 0) == 0:
+            self._cid_locks.pop(cid, None)
 
     def require_verified_previous_turn(self, owner: str | None, cid: str | None) -> None:
-        if cid:
-            exp = self._uncertain_cids.get((owner, cid))
-            if exp is not None:
-                if _time_mod().monotonic() >= exp:
-                    self._expire_uncertain_cid_locked((owner, cid))
-                else:
-                    raise ProcessSessionUncertainError("The original Chat turn has no verified outcome.")
-        if cid and (owner, cid) in self._pending_cid_cleanup:
-            raise ProcessSessionUncertainError("The queued Chat conversation was retired before dispatch.")
+        with self._sync_guard:
+            if cid:
+                exp = self._uncertain_cids.get((owner, cid))
+                if exp is not None:
+                    if _time_mod().monotonic() >= exp:
+                        self._expire_uncertain_cid_locked((owner, cid))
+                    else:
+                        raise ProcessSessionUncertainError("The original Chat turn has no verified outcome.")
+            if cid and (owner, cid) in self._pending_cid_cleanup:
+                raise ProcessSessionUncertainError("The queued Chat conversation was retired before dispatch.")
 
     def _pin_cid(self, owner: str | None, cid: str) -> None:
-        key = (owner, cid)
-        state, users = self._cid_pins.get(key, (None, 0))
-        if state is None:
-            state = SessionState(session=None, upstream_chat_id=cid, account_key=owner, unverified_chat_ids={cid})
-        self._cid_pins[key] = (state, users + 1)
-        self._cid_locks.setdefault(cid, asyncio.Lock())
+        with self._sync_guard:
+            key = (owner, cid)
+            state, users = self._cid_pins.get(key, (None, 0))
+            if state is None:
+                state = SessionState(session=None, upstream_chat_id=cid, account_key=owner, unverified_chat_ids={cid})
+            self._cid_pins[key] = (state, users + 1)
+            self._cid_locks.setdefault(cid, asyncio.Lock())
         schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
         try:
             observation = schedule_fn(
@@ -325,8 +353,9 @@ class StickyChatStore:
             ):
                 raise ProcessSessionUncertainError("The Chat conversation could not be protected from cleanup.")
         except Exception as error:
-            self._mark_uncertain_cid_locked(key)
-            self._cid_pins[key] = (state, users)
+            with self._sync_guard:
+                self._mark_uncertain_cid_locked(key)
+                self._cid_pins[key] = (state, users)
             if isinstance(error, ProcessSessionUncertainError):
                 raise
             raise ProcessSessionUncertainError("The Chat conversation cleanup protection could not be verified.") from error
@@ -341,37 +370,38 @@ class StickyChatStore:
 
     def _unpin_cid(self, owner: str | None, cid: str) -> bool:
         key = (owner, cid)
-        state, users = self._cid_pins[key]
-        if users > 1:
-            self._cid_pins[key] = (state, users - 1)
-            return False
-        exp = self._uncertain_cids.get(key)
-        if exp is not None and _time_mod().monotonic() < exp:
-            self._cid_pins[key] = (state, 0)
-            return False
-        if exp is not None:
-            self._uncertain_cids.pop(key, None)
-        self._cid_pins.pop(key)
-        if self._cid_protected(cid):
-            return False
-        if cid not in self._cid_counts and self._cid_lock_users.get(cid, 0) == 0:
-            self._cid_locks.pop(cid, None)
-        cleanup = key in self._pending_cid_cleanup
-        self._pending_cid_cleanup.discard(key)
-        if cleanup:
-            # Deferred deletion invalidates every checkpoint, including ones
-            # recorded after retirement while another reference held the CID.
-            for entry_key in self._cid_keys.pop(cid, []):
-                self._entries.pop(entry_key, None)
-            self._cid_counts.pop(cid, None)
-            if self._cid_lock_users.get(cid, 0) == 0:
-                self._cid_locks.pop(cid, None)
-            self._spilled_cids.discard(cid)
+        with self._sync_guard:
+            state, users = self._cid_pins[key]
+            if users > 1:
+                self._cid_pins[key] = (state, users - 1)
+                return False
+            exp = self._uncertain_cids.get(key)
+            if exp is not None and _time_mod().monotonic() < exp:
+                self._cid_pins[key] = (state, 0)
+                return False
+            if exp is not None:
+                self._uncertain_cids.pop(key, None)
+            self._cid_pins.pop(key)
+            if self._cid_protected_locked(cid):
+                return False
+            self._cleanup_cid_lock_locked(cid)
+            cleanup = key in self._pending_cid_cleanup
+            self._pending_cid_cleanup.discard(key)
+            if cleanup:
+                # Deferred deletion invalidates every checkpoint, including ones
+                # recorded after retirement while another reference held the CID.
+                for entry_key in self._cid_keys.pop(cid, []):
+                    self._entries.pop(entry_key, None)
+                self._cid_counts.pop(cid, None)
+                self._cleanup_cid_lock_locked(cid)
+                self._spilled_cids.discard(cid)
+            delete_after = 0 if cleanup else max(0, int(self._idle_ttl_seconds))
+            source = "http_api:cleanup_retry" if cleanup else "http_api:sticky"
         schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
         with suppress(Exception):
             schedule_fn(
-                cid, retain_chat=False, delete_after_seconds=0 if cleanup else max(0, int(self._idle_ttl_seconds)),
-                source="http_api:cleanup_retry" if cleanup else "http_api:sticky",
+                cid, retain_chat=False, delete_after_seconds=delete_after,
+                source=source,
                 reschedule_pending=True, _owner_account=owner,
             )
         return cleanup
@@ -379,27 +409,32 @@ class StickyChatStore:
     def lock_for(self, chat_id: str | None) -> asyncio.Lock:
         if not chat_id:
             return asyncio.Lock()
-        lock = self._cid_locks.get(chat_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._cid_locks[chat_id] = lock
-        return lock
+        with self._sync_guard:
+            lock = self._cid_locks.get(chat_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._cid_locks[chat_id] = lock
+            return lock
 
     @property
     def active_count(self) -> int:
-        return len(self._entries)
+        with self._sync_guard:
+            return len(self._entries)
 
     @property
     def chat_count(self) -> int:
-        return len(self._cid_counts)
+        with self._sync_guard:
+            return len(self._cid_counts)
 
     @property
     def hits(self) -> int:
-        return self._hits
+        with self._sync_guard:
+            return self._hits
 
     @property
     def misses(self) -> int:
-        return self._misses
+        with self._sync_guard:
+            return self._misses
 
     @property
     def idle_ttl_seconds(self) -> float:
@@ -492,11 +527,10 @@ class StickyChatStore:
             if acquired:
                 lock.release()
             async with self._guard:
-                remaining = self._cid_lock_users.get(chat_id, 0) - 1
+                remaining = self._cid_lock_users.get(chat_id, 1) - 1
                 if remaining <= 0:
                     self._cid_lock_users.pop(chat_id, None)
-                    if chat_id not in self._cid_counts and not self._cid_protected(chat_id):
-                        self._cid_locks.pop(chat_id, None)
+                    self._cleanup_cid_lock_locked(chat_id)
                 else:
                     self._cid_lock_users[chat_id] = remaining
 
@@ -533,11 +567,13 @@ class StickyChatStore:
             if acquired:
                 lock.release()
             async with self._guard:
-                _, users = self._request_locks[key]
-                if users == 1:
-                    self._request_locks.pop(key)
-                else:
-                    self._request_locks[key] = (lock, users - 1)
+                entry = self._request_locks.get(key)
+                if entry is not None:
+                    lock_obj, users = entry
+                    if users <= 1:
+                        self._request_locks.pop(key, None)
+                    else:
+                        self._request_locks[key] = (lock_obj, users - 1)
 
     async def record(
         self,
@@ -577,7 +613,10 @@ class StickyChatStore:
                 oldest = self._entries.pop(oldest_key)
                 if oldest.chat_id:
                     self._remove_key_tracking_locked(oldest_key, oldest.chat_id, evict_cids)
-        if cid and not self._cid_protected(cid):
+        async with self._guard:
+            should_schedule_cleanup = bool(cid and not self._cid_protected(cid))
+            evict_cids = [c for c in evict_cids if c != cid and c not in self._cid_counts]
+        if should_schedule_cleanup:
             schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
             with suppress(Exception):
                 schedule_fn(
@@ -587,7 +626,6 @@ class StickyChatStore:
                     source="http_api:sticky",
                     reschedule_pending=True,
                 )
-        evict_cids = [c for c in evict_cids if c != cid and c not in self._cid_counts]
         cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
         await cleanup_fn(evict_cids)
         return cid
@@ -601,8 +639,7 @@ class StickyChatStore:
             self._cid_counts.pop(cid, None)
             self._spilled_cids.discard(cid)
             if not self._cid_protected(cid):
-                if self._cid_lock_users.get(cid, 0) == 0:
-                    self._cid_locks.pop(cid, None)
+                self._cleanup_cid_lock_locked(cid)
             else:
                 self._pending_cid_cleanup.update(key for key in self._cid_pins if key[1] == cid)
         if not self._cid_protected(cid):
@@ -619,8 +656,7 @@ class StickyChatStore:
                 self._cid_counts.pop(cid, None)
                 self._cid_keys.pop(cid, None)
                 self._spilled_cids.discard(cid)
-                if self._cid_lock_users.get(cid, 0) == 0:
-                    self._cid_locks.pop(cid, None)
+                self._cleanup_cid_lock_locked(cid)
         cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
         await cleanup_fn(all_cids)
 
@@ -651,8 +687,7 @@ class StickyChatStore:
             self._cid_counts.pop(cid, None)
             self._cid_keys.pop(cid, None)
             self._spilled_cids.discard(cid)
-            if not self._cid_protected(cid) and self._cid_lock_users.get(cid, 0) == 0:
-                self._cid_locks.pop(cid, None)
+            self._cleanup_cid_lock_locked(cid)
             out.append(cid)
         else:
             self._cid_counts[cid] = count

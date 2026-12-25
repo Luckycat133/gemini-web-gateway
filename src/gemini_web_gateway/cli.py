@@ -51,7 +51,11 @@ def _resolve_log_max_bytes(override: int | None = None) -> int:
 
 
 def _discover_redirected_log_path() -> Path | None:
-    """Return the regular file path behind stderr/stdout when redirected (e.g. launchd)."""
+    """Return the regular file path behind stderr/stdout when redirected (e.g. launchd).
+
+    Checks GEMINI_API_LOG_PATH first, then inspects redirected stdio descriptors,
+    and finally falls back to ~/.local/state/crouter/logs/gemini-web-api.log.
+    """
     explicit = os.environ.get("GEMINI_API_LOG_PATH", "").strip()
     if explicit:
         return Path(explicit).expanduser()
@@ -118,7 +122,7 @@ def rotate_gateway_log_if_needed(
                 stream.flush()
                 fd = stream.fileno()
                 fd_st = os.fstat(fd)
-                if fd_st.st_dev == st.st_dev and fd_st.st_ino == st.st_ino:
+                if stat.S_ISREG(fd_st.st_mode) and fd_st.st_dev == st.st_dev and fd_st.st_ino == st.st_ino:
                     os.ftruncate(fd, 0)
                     os.lseek(fd, 0, os.SEEK_SET)
             except (OSError, ValueError, AttributeError):

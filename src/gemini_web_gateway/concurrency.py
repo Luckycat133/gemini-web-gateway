@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+import threading
 from contextlib import aclosing, asynccontextmanager, suppress
 import logging
 import math
@@ -94,7 +95,7 @@ async def _await_or_disconnect(
                 task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
                     await task
-            if on_cancel_result is not None and task.done() and not task.cancelled() and task.exception() is None:
+            elif on_cancel_result is not None and not task.cancelled() and task.exception() is None:
                 with suppress(Exception):
                     on_cancel_result(task.result())
             raise
@@ -304,6 +305,7 @@ class _ConcurrencyLimiter:
         self.max_concurrent = max(1, max_concurrent)
         self.max_queued: int | None = None if (max_queued is None or max_queued < 0) else max_queued
         self.queue_timeout = max(0.0, queue_timeout)
+        self._slot_lock = threading.Lock()
         self._slot_queue: asyncio.Queue[int] = asyncio.Queue()
         for slot_id in range(self.max_concurrent):
             self._slot_queue.put_nowait(slot_id)
@@ -496,35 +498,36 @@ class _ConcurrencyLimiter:
         queue_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Dynamically update concurrency and queue limits without disrupting in-flight requests."""
-        if max_concurrent is not None:
-            target = max(1, min(16, int(max_concurrent)))
-            delta = target - self.max_concurrent
-            if delta > 0:
-                reclaimed = min(delta, self._retired_slots)
-                self._retired_slots -= reclaimed
-                delta -= reclaimed
-                for _ in range(delta):
-                    self._slot_queue.put_nowait(self._next_slot_id)
-                    self._next_slot_id += 1
-            elif delta < 0:
-                to_remove = -delta
-                while to_remove > 0:
-                    try:
-                        self._slot_queue.get_nowait()
-                        to_remove -= 1
-                    except asyncio.QueueEmpty:
-                        break
-                self._retired_slots += to_remove
-            self.max_concurrent = target
-        if update_max_queued:
-            self.max_queued = None if (max_queued is None or max_queued < 0) else min(1000, int(max_queued))
-        if queue_timeout is not None:
-            self.queue_timeout = max(0.0, float(queue_timeout))
-        return {
-            "max_concurrency": self.max_concurrent,
-            "max_queue": self.max_queued,
-            "queue_timeout_seconds": self.queue_timeout,
-        }
+        with self._slot_lock:
+            if max_concurrent is not None:
+                target = max(1, min(16, int(max_concurrent)))
+                delta = target - self.max_concurrent
+                if delta > 0:
+                    reclaimed = min(delta, self._retired_slots)
+                    self._retired_slots -= reclaimed
+                    delta -= reclaimed
+                    for _ in range(delta):
+                        self._slot_queue.put_nowait(self._next_slot_id)
+                        self._next_slot_id += 1
+                elif delta < 0:
+                    to_remove = -delta
+                    while to_remove > 0:
+                        try:
+                            self._slot_queue.get_nowait()
+                            to_remove -= 1
+                        except asyncio.QueueEmpty:
+                            break
+                    self._retired_slots += to_remove
+                self.max_concurrent = target
+            if update_max_queued:
+                self.max_queued = None if (max_queued is None or max_queued < 0) else min(1000, int(max_queued))
+            if queue_timeout is not None:
+                self.queue_timeout = max(0.0, float(queue_timeout))
+            return {
+                "max_concurrency": self.max_concurrent,
+                "max_queue": self.max_queued,
+                "queue_timeout_seconds": self.queue_timeout,
+            }
 
     def reserve(
         self,
@@ -536,30 +539,33 @@ class _ConcurrencyLimiter:
     ) -> str:
         """Reserve a queue slot up front so overload rejects with 429/529 before streaming starts."""
         self.check_abuse_guard()
-        if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
-            self._rejected += 1
-            raise _GatewayOverloadedError()
-        tmod = _time_mod()
-        self._queued += 1
-        ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
-        self._entries[ticket_id] = QueueEntry(
-            id=ticket_id,
-            endpoint=endpoint,
-            model=model,
-            thinking_level=thinking_level,
-            state="queued",
-            enqueued_at=tmod.time(),
-            enqueued_mono=tmod.monotonic(),
-        )
-        return ticket_id
+        with self._slot_lock:
+            if self.max_queued is not None and self._active + self._queued >= self.max_concurrent + self.max_queued:
+                self._rejected += 1
+                raise _GatewayOverloadedError()
+            tmod = _time_mod()
+            ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+            if ticket_id in self._entries:
+                raise ValueError(f"Duplicate reservation ticket_id: {ticket_id}")
+            self._queued += 1
+            self._entries[ticket_id] = QueueEntry(
+                id=ticket_id,
+                endpoint=endpoint,
+                model=model,
+                thinking_level=thinking_level,
+                state="queued",
+                enqueued_at=tmod.time(),
+                enqueued_mono=tmod.monotonic(),
+            )
+            return ticket_id
 
     def cancel_reservation(self, ticket_id: str | None = None) -> None:
         if ticket_id is None:
-            if self._queued > 0:
-                self._queued -= 1
             return
-        if self._entries.pop(ticket_id, None) is not None and self._queued > 0:
-            self._queued -= 1
+        with self._slot_lock:
+            entry = self._entries.pop(ticket_id, None)
+            if entry is not None and entry.state == "queued" and self._queued > 0:
+                self._queued -= 1
 
     def model_concurrency_limits(self) -> dict[str, int]:
         """Return effective per-model processSession concurrency limits (capped by global max_concurrent)."""
@@ -622,7 +628,12 @@ class _ConcurrencyLimiter:
             return await init_fn()
 
     async def close(self) -> None:
-        return None
+        """Reset transient limiter state on shutdown without blocking on active slots."""
+        with self._slot_lock:
+            self._sg_cooldown_until = 0.0
+            self._sg_pace_until = 0.0
+            self._ps_cooldown_until = 0.0
+            self._ps_heavy_pace_until = 0.0
 
     @asynccontextmanager
     async def slot(
@@ -660,25 +671,18 @@ class _ConcurrencyLimiter:
                     cooldown_rem = self.stream_generate_cooldown_remaining()
                     if cooldown_rem > 0:
                         raise _StreamGenerateRateLimitedError(retry_after=max(1, int(cooldown_rem + 0.99)))
-                    pace_rem = self._sg_pace_until - tmod.monotonic()
-                    if pace_rem > 0:
-                        if deadline is not None:
-                            rem_wait = deadline - tmod.monotonic()
-                            if rem_wait <= 0:
-                                raise asyncio.TimeoutError()
-                            await _sleep_or_disconnect(min(pace_rem, rem_wait), is_disconnected=is_disconnected)
-                        else:
-                            await _sleep_or_disconnect(pace_rem, is_disconnected=is_disconnected)
+                    pace_until = self._sg_pace_until
                 else:
-                    ps_pace_rem = self._ps_heavy_pace_until - tmod.monotonic()
-                    if ps_pace_rem > 0:
-                        if deadline is not None:
-                            rem_wait = deadline - tmod.monotonic()
-                            if rem_wait <= 0:
-                                raise asyncio.TimeoutError()
-                            await _sleep_or_disconnect(min(ps_pace_rem, rem_wait), is_disconnected=is_disconnected)
-                        else:
-                            await _sleep_or_disconnect(ps_pace_rem, is_disconnected=is_disconnected)
+                    pace_until = self._ps_heavy_pace_until
+                pace_rem = pace_until - tmod.monotonic()
+                if pace_rem > 0:
+                    if deadline is not None:
+                        rem_wait = deadline - tmod.monotonic()
+                        if rem_wait <= 0:
+                            raise asyncio.TimeoutError()
+                        await _sleep_or_disconnect(min(pace_rem, rem_wait), is_disconnected=is_disconnected)
+                    else:
+                        await _sleep_or_disconnect(pace_rem, is_disconnected=is_disconnected)
             elif model_sem is not None:
                 await _await_or_disconnect(
                     model_sem.acquire(),
@@ -719,10 +723,11 @@ class _ConcurrencyLimiter:
                 self._entries.pop(ticket_id, None)
             if slot_id is not None:
                 self._active = max(0, self._active - 1)
-                if self._retired_slots > 0:
-                    self._retired_slots -= 1
-                else:
-                    self._slot_queue.put_nowait(slot_id)
+                with self._slot_lock:
+                    if self._retired_slots > 0:
+                        self._retired_slots -= 1
+                    else:
+                        self._slot_queue.put_nowait(slot_id)
             if model_sem_acquired and model_sem is not None:
                 model_sem.release()
             if heavy_acquired:

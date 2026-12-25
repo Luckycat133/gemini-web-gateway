@@ -10,7 +10,7 @@
 ## 核心特性
 
 - **兼容 Anthropic & OpenAI 接口**：可直接接入 Claude Code、Codex、Cherry Studio、OpenWebUI、LobeChat 或任意标准 Anthropic / OpenAI SDK（默认 `http://127.0.0.1:18090`）。
-- **Gemini 4 Web Chat（`/v1/processSession`）**：支持 `gemini-4-helium`（默认；兼容旧 `gemini-4-hydrogen` 别名）、`gemini-4-neon`、`gemini-4-carbon` 与 `gemini-4-auto`（结合账号实时发现，无需官方 Gemini API Key），内置原生临时对话、粘性会话提示词缓存与工具调用连续性、按模型分道并发控制，以及自动鲜活重试恢复。
+- **Gemini 4 Web Chat（`/v1/processSession`）**：支持 `gemini-4-helium`（默认；兼容旧 `gemini-4-hydrogen` 别名）、`gemini-4-neon`、`gemini-4-carbon` 与 `gemini-4-auto`（结合账号实时发现，无需官方 Gemini API Key），内置原生临时对话、粘性会话提示词缓存与工具调用连续性、按模型分道并发控制，以及自动 2 次鲜活重试恢复（不触发车道冷却）。
 - **Nano Banana 3 图像生成与编辑**：
   - `POST /v1/images/generations` — Gemini Web Mode `14`，支持 `size`、`aspect_ratio`（`1:1`、`9:16`、`3:4`、`4:3`、`16:9`）、`resolution`（`1K`/`2K`）与 `output_format`（`image`/`gif`）。
   - `POST /v1/images/edits` — 支持 `multipart/form-data`（`image` / `image[]`，最多 10 张图）与 JSON base64 / data URL。
@@ -19,7 +19,7 @@
 
 ## 安装
 
-请使用匹配的 `gemini-auto-approver>=0.1.7,<0.2` 与 `gemini-web-core>=0.1.18,<0.2` 源码或 wheel：
+请使用匹配的 `gemini-auto-approver>=0.1.7,<0.2` 与 `gemini-web-core>=0.1.22,<0.2` 源码或 wheel：
 
 ```bash
 uv venv

@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import nullcontext, suppress
 import logging
-import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -29,7 +28,6 @@ from gemini_web_core.services.resilience import try_auto_refresh_auth
 from gemini_web_core.utils import extract_remote_chat_id
 
 from .concurrency import (
-    _SERIALIZED_PROCESS_SESSION_MODELS,
     _ChatRetriesPaused,
     _ChatUpstreamError,
     _ConcurrencyLimiter,
@@ -51,12 +49,15 @@ from .routes_gateway import _ps_max_prompt_bytes, _temporary_chat_enabled
 from .sticky_store import StickyChatStore
 from .stream_execution_attempts import (
     append_formatted_images_to_attempt,
-    apply_provisional_flush,
-    apply_tag_events,
     discard_attempt_chat,
     handle_attempt_exception,
 )
-from .stream_execution_helpers import AttemptStreamState, StreamExecutionState
+from .stream_execution_helpers import (
+    AttemptStreamState,
+    StreamExecutionState,
+    flush_provisional_buffer,
+    handle_tag_events,
+)
 from .stream_filter import (
     _FieldDeltaAccumulator,
     _is_tool_amnesia_refusal,
@@ -218,7 +219,7 @@ async def run_locked_stream_execution(
             retry_count=exec_state.total_retry_count(),
             last_retry_reason=exec_state.last_retry_reason,
             tool_amnesia_retries=exec_state.tool_amnesia_retry_count,
-            canned_refusal_retries=exec_state.canned_refusal_retry_count,
+            canned_refusal_retries=exec_state.canned_refusal_retries,
             slow_wait_ms=slow_wait_warning_ms,
             slow_elapsed_ms=slow_elapsed_warning_ms,
             full_visible=full_visible,
@@ -230,6 +231,8 @@ async def run_locked_stream_execution(
         while True:
             if exec_state.completed_failure_error is not None and _acct_key() != cleanup_lease.owner:
                 raise ProcessSessionAttachmentScopeChanged("Chat account changed before retrying a completed failure.")
+            exec_state.observed_cids.clear()
+            observed_cids.clear()
             attempt_state = AttemptStreamState(allowed_tools=allowed_tools, downstream_emitted=downstream_emitted)
             text_acc = attempt_state.text_acc
             thought_acc = attempt_state.thought_acc
@@ -241,6 +244,8 @@ async def run_locked_stream_execution(
             final_response = None
             observed_meta = []
             active_chat = None
+            used_temporary = False
+            used_spilled_file = False
 
             retry_requested = False
             retry_fresh = False
@@ -297,7 +302,7 @@ async def run_locked_stream_execution(
                             endpoint=endpoint,
                             model=model,
                             thinking_level=thinking_level,
-                            serialized=(not use_ps_hint) or bool(file_paths) or (model in _SERIALIZED_PROCESS_SESSION_MODELS),
+                            serialized=(not use_ps_hint) or bool(file_paths),
                             check_sg_cooldown=not use_ps_hint,
                             is_disconnected=is_disconnected,
                         ) as slot_id:
@@ -386,7 +391,7 @@ async def run_locked_stream_execution(
                                                 tag_filter = attempt_state.tag_filter
                                             text_piece = text_acc.consume(chunk)
                                             if text_piece:
-                                                for ev in apply_tag_events(attempt_state, tag_filter.feed(text_piece), check_hold=True):
+                                                for ev in handle_tag_events(attempt_state, tag_filter.feed(text_piece), check_hold=True):
                                                     downstream_emitted = attempt_state.downstream_emitted
                                                     yield ev
                                             if (
@@ -394,7 +399,7 @@ async def run_locked_stream_execution(
                                                 and allowed_tools
                                                 and not tool_calls
                                                 and not attempt_state.downstream_emitted
-                                                and exec_state.canned_refusal_retries < 2
+                                                and (exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2
                                                 and not tag_filter.has_pending_tool_call()
                                             ):
                                                 raw_lower = text_acc.text.lower()
@@ -414,10 +419,10 @@ async def run_locked_stream_execution(
                                             close_fn = getattr(upstream_iter, "aclose", None)
                                             if callable(close_fn):
                                                 with suppress(Exception):
-                                                    await close_fn()
+                                                    await asyncio.wait_for(close_fn(), timeout=2.0)
 
                                 if not early_aborted_tool_amnesia:
-                                    for ev in apply_tag_events(attempt_state, tag_filter.finalize(), check_hold=False):
+                                    for ev in handle_tag_events(attempt_state, tag_filter.finalize(), check_hold=False):
                                         downstream_emitted = attempt_state.downstream_emitted
                                         yield ev
 
@@ -446,7 +451,7 @@ async def run_locked_stream_execution(
                                     started=started,
                                     slot_acquired_at=exec_state.slot_acquired_at,
                                     completed_failure_retries=exec_state.completed_failure_retries,
-                                    canned_refusal_retries=exec_state.canned_refusal_retries,
+                                    canned_refusal_retries=exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count,
                                     backoff_schedule=resolve_hook(
                                         "_COMPLETED_FAILURE_BACKOFF_SECONDS", completed_failure_backoff_default
                                     ),
@@ -457,12 +462,10 @@ async def run_locked_stream_execution(
                                     if failure_decision.retry_kind == "completed_failure":
                                         exec_state.completed_failure_error = candidate_visible
                                         exec_state.completed_failure_retries += 1
+                                    elif failure_decision.retry_kind == "tool_amnesia":
+                                        exec_state.tool_amnesia_retry_count += 1
                                     else:
                                         exec_state.canned_refusal_retries += 1
-                                        if failure_decision.retry_kind == "tool_amnesia":
-                                            exec_state.tool_amnesia_retry_count += 1
-                                        else:
-                                            exec_state.canned_refusal_retry_count += 1
                                     exec_state.last_retry_reason = failure_decision.retry_reason
                                     retry_delay = failure_decision.retry_delay
                                     prev_cid, existing_meta = await discard_attempt_chat(
@@ -494,9 +497,7 @@ async def run_locked_stream_execution(
                                     else:
                                         if use_ps:
                                             limiter.note_process_session_success(model)
-                                            if model in _SERIALIZED_PROCESS_SESSION_MODELS and not os.environ.get("PYTEST_CURRENT_TEST"):
-                                                limiter.note_process_session_heavy_pace()
-                                        for ev in apply_provisional_flush(attempt_state):
+                                        for ev in flush_provisional_buffer(attempt_state):
                                             downstream_emitted = attempt_state.downstream_emitted
                                             yield ev
                                         chat_meta = (
@@ -563,7 +564,7 @@ async def run_locked_stream_execution(
                                     break
                 finally:
                     if ctx_temp_dir is not None:
-                        shutil.rmtree(ctx_temp_dir, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, ctx_temp_dir, True)
 
             if not retry_requested:
                 break

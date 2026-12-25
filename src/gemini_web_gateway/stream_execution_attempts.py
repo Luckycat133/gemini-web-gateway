@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import logging
 import os
@@ -24,11 +25,11 @@ from .concurrency import (
 )
 from .protocol import _extract_chat_cid
 from .sticky_store import StickyChatStore
+
 from .stream_execution_helpers import (
     AttemptStreamState,
     StreamExecutionState,
     flush_provisional_buffer,
-    handle_tag_events,
 )
 from .stream_filter import _strip_transient_generation_failure_suffix
 from .stream_helpers import record_emitted_text, record_emitted_tool
@@ -87,25 +88,6 @@ async def discard_attempt_chat(
     return next_prev_cid, next_existing_meta
 
 
-def apply_tag_events(
-    attempt: AttemptStreamState,
-    events: list[tuple[str, Any]],
-    *,
-    check_hold: bool,
-) -> list[tuple[str, Any]]:
-    """Delegate tag-event processing to the shared stream_execution_helpers implementation."""
-    return handle_tag_events(attempt, events, check_hold=check_hold)
-
-
-def apply_provisional_flush(
-    attempt: AttemptStreamState,
-    *,
-    drop_transient_error_text: bool = False,
-) -> list[tuple[str, Any]]:
-    """Flush buffered provisional events for the active attempt."""
-    return flush_provisional_buffer(attempt, drop_transient_error_text=drop_transient_error_text)
-
-
 def append_formatted_images_to_attempt(
     attempt: AttemptStreamState,
     img_md: str,
@@ -131,9 +113,7 @@ def strip_post_emission_text_suffix(
     cleaned_piece, stripped_err = _strip_transient_generation_failure_suffix(piece_str)
     if stripped_err is not None:
         attempt.post_emission_failure_reason = stripped_err[:120]
-        if not cleaned_piece:
-            return None
-        return cleaned_piece
+        return cleaned_piece or None
     return piece_str
 
 
@@ -182,13 +162,24 @@ async def handle_attempt_exception(
         attachment_scope_changed = False
         if isinstance(error, ProcessSessionUncertainError):
             await retain_uncertain_fn(error)
+            return RetryDirective(
+                retry_requested=False,
+                retry_fresh=False,
+                prev_cid=prev_cid,
+                existing_meta=existing_meta,
+                active_chat=active_chat,
+                final_response=final_response,
+                client=client,
+                observed_meta=None,
+                attachment_scope_changed=False,
+                break_loop=True,
+                suppress_error=True,
+            )
         elif isinstance(error, ProcessSessionAttachmentScopeChanged):
             attachment_scope_changed = True
             state.attachment_scope_changed = True
         else:
             if not getattr(client, "_running", True):
-                from contextlib import suppress
-
                 with suppress(Exception):
                     client = await limiter.acquire_slot_client(slot_id, reset=False)
             prev_cid, existing_meta = await discard_attempt_chat(
@@ -388,8 +379,6 @@ async def handle_attempt_exception(
         )
 
     if decision.client_reset_mode == "reset_false":
-        from contextlib import suppress
-
         with suppress(Exception):
             client = await limiter.acquire_slot_client(slot_id, reset=False)
     if decision.should_evict_prev_cid and prev_cid:

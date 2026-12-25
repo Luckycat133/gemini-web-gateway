@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+- Count `tool_amnesia` retries toward the refusal retry budget (`929bf39`), reset per-attempt `observed_cids` and retain sticky chat on uncertain tool errors (`0c3681a`), deduplicate helpers/fix circular imports (`4918002`), deduplicate model family canonicalization (`9b94d56`), and clean stream execution helpers (`d043a23`).
+
 - Harden streaming pipeline (`stream_filter.py`, `stream_helpers.py`, `stream_runner.py`, `tool_protocol.py`) with pre-compiled regexes, bounded buffers, and clean cancellation/cleanup handling.
 - Add CLI port (`1..65535`) validation and bounded/safe telemetry & log rotation hygiene.
-- Harden CI workflow triggers (`refactor/*`), concurrency cancellation, and explicit read permissions.
+- Harden CI workflow triggers (`refactor/*`), concurrency cancellation, explicit read permissions, and blocking `mypy` type checking.
+- Deduplicate tool JSON serialization, align retry counters/config rollback, harden sticky-store eviction/reservations, and move cleanup off async `finally` blocks (`d0cb3a3`, `493c1b2`, `135483e`, `6039bc9`).
+- Note `gemini-web-core>=0.1.22,<0.2` baseline parity in `pyproject.toml` and pin `gemini-auto-approver` (`@v0.1.7`) / `gemini-web-core` (`@v0.1.22`) in `.github/workflows/ci.yml` with `0.1.28` release parity.
 
 ## 0.1.28 (2026-12-19)
 
