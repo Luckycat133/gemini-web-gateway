@@ -101,6 +101,63 @@ def test_responses_non_streaming_and_root_alias(monkeypatch) -> None:
     assert res_root.json()["output_text"] == "Hello from Responses API."
 
 
+def test_telemetry_ttft_record_and_stats_snapshot() -> None:
+    from gemini_web_gateway.telemetry import GatewayTelemetry, RequestRecord
+
+    tel = GatewayTelemetry()
+    snap_empty = tel.stats_snapshot()
+    assert snap_empty["totals"]["avg_ttft_ms"] is None
+
+    rec_none = RequestRecord(
+        id="r1",
+        timestamp=1.0,
+        endpoint="/v1/responses",
+        model="gemini-4-helium",
+        thinking_level="low",
+        transport="stream_generate",
+        temporary=False,
+        sticky_hit=False,
+        tools_count=0,
+        tool_calls_count=0,
+        input_tokens_est=10,
+        output_tokens_est=5,
+        cached_tokens_est=0,
+        wait_ms=1,
+        elapsed_ms=20,
+        status="error",
+        ttft_ms=None,
+    )
+    assert rec_none.to_dict()["ttft_ms"] is None
+    tel.record(rec_none)
+    assert tel.stats_snapshot()["totals"]["avg_ttft_ms"] is None
+
+    rec_ok = RequestRecord(
+        id="r2",
+        timestamp=2.0,
+        endpoint="/v1/responses",
+        model="gemini-4-helium",
+        thinking_level="low",
+        transport="stream_generate",
+        temporary=False,
+        sticky_hit=True,
+        tools_count=0,
+        tool_calls_count=0,
+        input_tokens_est=10,
+        output_tokens_est=5,
+        cached_tokens_est=5,
+        wait_ms=1,
+        elapsed_ms=50,
+        status="ok",
+        ttft_ms=12,
+    )
+    assert rec_ok.to_dict()["ttft_ms"] == 12
+    tel.record(rec_ok)
+    snap = tel.stats_snapshot()
+    assert snap["totals"]["total_ttft_ms"] == 12
+    assert snap["totals"]["ttft_samples"] == 1
+    assert snap["totals"]["avg_ttft_ms"] == 12
+
+
 def test_responses_streaming_sse_with_text_and_tool_call(monkeypatch) -> None:
     captured: list[dict[str, Any]] = []
     scripted = [
