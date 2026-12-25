@@ -391,3 +391,21 @@ def test_responses_streaming_item_ids_match_completed_and_interleaved_events(mon
         events2 = _parse_sse_events(resp2.read().decode("utf-8"))
     assert events2[-1][1]["response"]["output"] == []
 
+
+def test_tool_amnesia_detects_declared_tool_and_local_tool_execution_refusals() -> None:
+    from gemini_web_gateway.refusal_detector import _is_tool_amnesia_refusal
+
+    reply_declared = (
+        "I don't have access to a `get_magic_code` tool, so I can't emit a call for it "
+        "or retrieve the code for room `alpha`."
+    )
+    assert _is_tool_amnesia_refusal(reply_declared, allowed_tools={"get_magic_code"}) is True
+    assert _is_tool_amnesia_refusal(reply_declared, allowed_tools={"other_tool"}) is False
+
+    reply_local_exec = (
+        "No files were modified on disk in this session because local tool execution "
+        "(`Edit`/`Write`/`Bash`) was unavailable in the response loop."
+    )
+    assert _is_tool_amnesia_refusal(reply_local_exec, allowed_tools={"Edit", "Write", "Bash"}) is True
+
+

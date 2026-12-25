@@ -96,6 +96,7 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|git|terminal|gui|execution|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?(?:\s*\([^)\n]{1,60}\))?"
     r"(?:\s+(?:is|are))?(?:\s+(?:available|enabled|provided|connected))?"
     r"|\b(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|terminal|execution)(?:\s*/\s*(?:file[- ]?system|filesystem|shell|bash|terminal|execution))?\s+tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:are|is)\s+(?:not\s+available|unavailable|disabled|missing)\b"
+    r"|\blocal\s+tool\s+execution(?:\s*\([^)\n]{1,60}\))?\s+(?:is|was)\s+(?:not\s+available|unavailable|disabled)\b"
     r"|\b(?:this|my)\s+(?:current\s+)?(?:environment|session|interface)\s+(?:does\s+not|doesn['’]t)\s+"
     r"(?:have|provide|support|include)\s+(?:access\s+to\s+)?(?:your\s+|the\s+)?(?:local\s+)?(?:file[- ]?system|files?|tools?|shell|bash|terminal)\b"
     r")",
@@ -290,6 +291,21 @@ def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[s
         for match in pattern.finditer(lead):
             if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
                 return True
+    if allowed_tools:
+        escaped_names = "|".join(
+            re.escape(name) for name in sorted(allowed_tools, key=len, reverse=True) if name
+        )
+        if escaped_names:
+            declared_re = re.compile(
+                rf"\b(?:I\s+(?:currently\s+|still\s+)?(?:(?:do\s+not|don['’]t)\s+have|have\s+no)\s+"
+                rf"(?:direct\s+)?(?:access\s+to\s+)?(?:a|an|the)\s+(?:{escaped_names})\s+tool"
+                rf"|I\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+"
+                rf"(?:call|invoke|use|run|execute|emit\s+a\s+call\s+for)\s+(?:the\s+|a\s+|an\s+)?(?:{escaped_names})(?:\s+tool)?)\b",
+                re.IGNORECASE,
+            )
+            for match in declared_re.finditer(lead):
+                if not _is_quoted_match(lead, match.start()):
+                    return True
     return False
 
 
