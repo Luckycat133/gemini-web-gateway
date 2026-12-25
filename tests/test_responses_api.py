@@ -202,7 +202,7 @@ def test_responses_function_call_roundtrip_and_nested_tools(monkeypatch) -> None
     assert "Dev rule" in call_kwargs["effective_system"]
     assert "shell" in call_kwargs["effective_system"]
     joined_msgs = "\n".join(m.text for m in call_kwargs["messages"])
-    assert "[tool_call:call_1] shell" in joined_msgs
+    assert "[tool_use:shell]" in joined_msgs
     assert "[tool_result:call_1] /workspace/repo" in joined_msgs
 
 
@@ -278,3 +278,116 @@ def test_root_path_aliases_for_chat_messages_and_models(monkeypatch) -> None:
     codex_root_res = client.get("/models?client_version=0.180.0")
     assert codex_root_res.status_code == 200
     assert "models" in codex_root_res.json()
+    assert all(m["apply_patch_tool_type"] == "function" for m in codex_root_res.json()["models"])
+
+
+def test_responses_tool_choice_none_required_and_forced_function(monkeypatch) -> None:
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", _fake_exec_factory(captured, [("text", "ok")]))
+    app = http_api.create_app()
+    client = TestClient(app)
+
+    tools = [
+        {"type": "function", "name": "alpha", "description": "A", "parameters": {"type": "object"}},
+        {"type": "function", "name": "beta", "description": "B", "parameters": {"type": "object"}},
+        {"type": "custom", "name": "apply_patch", "description": "Patch files"},
+    ]
+
+    # tool_choice="none" strips tools from effective_system and allowed_tools
+    res_none = client.post("/v1/responses", json={"model": "gemini-4-helium", "input": "hi", "tools": tools, "tool_choice": "none"})
+    assert res_none.status_code == 200
+    assert captured[-1]["allowed_tools"] == set()
+    assert "Output Protocol" not in captured[-1]["effective_system"]
+
+    # tool_choice="required" emits "at least one `<tool_call>`" requirement and keeps custom tools
+    res_req = client.post("/v1/responses", json={"model": "gemini-4-helium", "input": "hi", "tools": tools, "tool_choice": "required"})
+    assert res_req.status_code == 200
+    assert "apply_patch" in captured[-1]["allowed_tools"]
+    assert "Output at least one `<tool_call>`" in captured[-1]["effective_system"]
+
+    # Forced function emits `tool:<name>` requirement and filters allowed_tools
+    res_forced = client.post(
+        "/v1/responses",
+        json={"model": "gemini-4-helium", "input": "hi", "tools": tools, "tool_choice": {"type": "function", "name": "beta"}},
+    )
+    assert res_forced.status_code == 200
+    assert captured[-1]["allowed_tools"] == {"beta"}
+    assert "Output a `<tool_call>` block for `beta`" in captured[-1]["effective_system"]
+
+
+def test_responses_sticky_fingerprint_matches_parse_message_and_base64_image(monkeypatch) -> None:
+    import base64
+    from gemini_web_gateway.protocol import _parse_message
+    from gemini_web_gateway.routes_responses import _parse_responses_input
+
+    tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").decode("ascii")
+    body = {
+        "instructions": "Sys",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "See img"}, {"type": "input_image", "image_url": f"data:image/png;base64,{tiny_png}"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+            {"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": '{"cmd":"ls"}'},
+            {"type": "function_call_output", "call_id": "call_1", "output": {"exit_code": 0}},
+            {"type": "message", "role": "developer", "content": "Mid-turn reminder"},
+        ],
+    }
+    sys_text, msgs = _parse_responses_input(body)
+    # Leading instructions only — mid-conversation developer stays in turn list
+    assert sys_text == "Sys"
+    assert len(msgs) == 4
+    # Image decoded as binary attachment, NOT dumped as base64 text
+    assert len(msgs[0].attachments) == 1
+    assert "data:image/png" not in msgs[0].text
+    assert msgs[0].user_text == "See img"
+    # Assistant text + function_call coalesced and matches _parse_message fingerprint identically
+    expected_assistant = _parse_message(
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Checking."},
+                {"type": "tool_use", "name": "shell", "input": {"cmd": "ls"}},
+            ],
+        }
+    )
+    assert msgs[1].fingerprint == expected_assistant.fingerprint
+    # Mapping function_call_output serialized as JSON
+    assert '{"exit_code": 0}' in msgs[2].text
+    assert msgs[3].role == "system"
+
+
+def test_responses_streaming_item_ids_match_completed_and_interleaved_events(monkeypatch) -> None:
+    captured: list[dict[str, Any]] = []
+    scripted = [
+        ("thinking", "Step 1."),
+        ("text", "First part."),
+        ("tool_use", {"id": "", "name": "shell", "input": {"cmd": "pwd"}}),
+        ("text", "Second part."),
+    ]
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", _fake_exec_factory(captured, scripted))
+    app = http_api.create_app()
+    client = TestClient(app)
+
+    with client.stream("POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}) as resp:
+        assert resp.status_code == 200
+        events = _parse_sse_events(resp.read().decode("utf-8"))
+
+    names = [n for n, _ in events]
+    assert "response.reasoning_summary_part.added" in names
+    assert "response.reasoning_summary_part.done" in names
+
+    done_items = [p["item"] for n, p in events if n == "response.output_item.done"]
+    completed_items = events[-1][1]["response"]["output"]
+    # Exact 1:1 ID, call_id, and content parity between streamed items and response.completed
+    assert completed_items == done_items
+    msg_items = [i for i in completed_items if i["type"] == "message"]
+    assert len(msg_items) == 2
+    assert msg_items[0]["id"] != msg_items[1]["id"]
+    assert msg_items[0]["content"][0]["text"] == "First part."
+    assert msg_items[1]["content"][0]["text"] == "Second part."
+
+    # Empty stream should not fabricate an un-emitted message item
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", _fake_exec_factory(captured, []))
+    with client.stream("POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}) as resp2:
+        events2 = _parse_sse_events(resp2.read().decode("utf-8"))
+    assert events2[-1][1]["response"]["output"] == []
+

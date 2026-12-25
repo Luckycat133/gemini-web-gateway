@@ -463,7 +463,7 @@ def build_gateway_routes(
                 "default_reasoning_summary": "none",
                 "support_verbosity": False,
                 "default_verbosity": "medium",
-                "apply_patch_tool_type": "freeform",
+                "apply_patch_tool_type": "function",
                 "web_search_tool_type": "text",
                 "truncation_policy": {"mode": "tokens", "limit": 10000},
                 "supports_image_detail_original": True,
