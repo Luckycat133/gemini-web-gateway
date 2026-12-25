@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 import sys
 from typing import Any
@@ -36,11 +37,12 @@ _NATIVE_NOTEBOOK_URL_RE = re.compile(
 _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"(?:"
     r"\bonly\s+(?:(?:google:[A-Za-z0-9_*]+|notebooklm:[A-Za-z0-9_*]+|retriever:[A-Za-z0-9_*]+|default_api:[A-Za-z0-9_*]+)(?:\s*,\s*(?:and\s+)?|\s+and\s+)?){1,5}\s+(?:is|are)\s+(?:callable|available|exposed)\b"
-    r"|\bdefault_api:[A-Za-z0-9_*]+(?:(?:\s*/\s*|\s*,\s*|\s+(?:and|or)\s+)(?:default_api:[A-Za-z0-9_*]+|ToolSearch)){0,4}[^.!?\n]{0,40}\b(?:(?:is|are)\s+(?:not\s+available|unavailable|not\s+exposed|not\s+registered)|(?:returned|failed\s+with)\s+(?:INVALID_ARGUMENT|agent_error))\b"
+    r"|\bdefault_api:[A-Za-z0-9_*]+(?:(?:\s*/\s*|\s*,\s*|\s+(?:and|or)\s+)(?:default_api:[A-Za-z0-9_*]+|ToolSearch)){0,4}[^.!?\n]{0,40}\b(?:(?:is|are)\s+(?:not\s+available|unavailable|not\s+exposed|not\s+registered|not\s+callable|not\s+usable|disabled)|(?:returned|failed\s+with)\s+(?:INVALID_ARGUMENT|agent_error))\b"
     r"|\b(?:not\s+exposed|not\s+available|unavailable)\s+as\s+callable\s+(?:native\s+)?(?:tools?|declarations?)\b"
     r"|\b(?:(?:client\s+)?tool\s+dispatcher|dispatcher|runtime)\b[^.!?\n]{0,60}\brejected\b[^.!?\n]{0,80}\binvalid\s+declarations?\b"
     r"|\b(?:calling\s+[A-Za-z0-9_.:-]+|(?:the\s+)?(?:initial\s+)?(?:read|status|bash|edit|write|tool|function)(?:\s*/\s*(?:read|status|bash|edit|write|tool|function))*\s+calls?|ToolSearch|tool\s+declarations?)\b[^.!?\n]{0,45}\b(?:returned|failed\s+with)\b[^.!?\n]{0,30}\b(?:INVALID_ARGUMENT|agent_error)\b"
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
+    r"|\b(?:client[- ]?side\s+)?tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
     r"|\bclient[- ]side\s+tools?\s+(?:not|were\s+not|cannot\s+be)\s+executed\s+in\s+this\s+(?:runtime|environment|session|turn)\b"
     r"|\bno\s+client\s+\[tool_result\][^\n.!?)）]{0,40}\bwere\s+executed\b"
@@ -74,7 +76,7 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|(?:access|read|open|view|inspect|edit|modify|write|create|delete|update)"
     r"(?:(?:,\s*|\s+(?:or|and)\s+)(?:access|read|open|view|inspect|edit|modify|write|create|delete|update)){0,2}\s+"
     r"(?:your\s+|the\s+)?(?:local\s+(?:files?|codebase|repo(?:sitory)?|workspace|file[- ]?system)"
-    r"|files?\s+(?:directly|on\s+your\s+(?:local\s+)?(?:machine|computer|system|disk)|in\s+your\s+(?:local\s+)?(?:workspace|repo(?:sitory)?|file[- ]?system)))"
+    r"|files?\s+(?:directly|on\s+your\s+(?:local\s+)?(?:machine|computer|system|disk)|in\s+(?:your\s+(?:local\s+)?(?:workspace|repo(?:sitory)?|file[- ]?system)|/[^\s]+)))"
     r"|(?:run|execute)\s+(?:or\s+(?:run|execute)\s+)?(?:local\s+|shell\s+|bash\s+|terminal\s+)(?:commands?|scripts?|tools?)"
     r"|(?:execute|run|invoke|call|use)\s+(?:(?:Write|Edit|Bash|Read|Grep|Glob|MultiEdit|NotebookEdit)(?:\s*[,/]\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+)?){1,6}\s+(?:directly|in\s+this\s+(?:turn|session|environment|runtime)|from\s+this\s+(?:environment|session|runtime)|on\s+)"
     r"|(?:locally\s+)?(?:mutate|modify|edit|write)\s+(?:files?|/[^\s]+)\s+(?:in\s+this\s+(?:turn|session|environment)|from\s+this\s+(?:environment|session|runtime))"
@@ -88,6 +90,7 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|\b(?:shell|command|code)\s+execution\s+(?:is|remains)\s+(?:client[- ]?side|external|handled\s+(?:by|on)\s+(?:the\s+)?client)\b"
     r"|\bonce\s+you\s+(?:run|execute|apply)\s+(?:the\s+)?client[- ]?side\s+(?:edits?|changes?|commands?)\b"
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
+    r"|\b(?:client[- ]?side\s+)?tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
     r"|\b(?:tool|calling\s+[A-Za-z0-9_.-]+)\s+returned\s+(?:an?\s+error\s*:?\s*)?(?:INVALID_ARGUMENT\s*:\s*)?function\s+does\s+not\s+exist\b"
     r"|\bno\s+direct\s+(?:(?:gui|shell|bash|terminal|file[- ]?system|filesystem|file|command|execution)(?:\s*[/,]\s*|\s+(?:or|and)\s+)?){1,4}\s*tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:is|are)\s+available\b"
@@ -96,6 +99,7 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|git|terminal|gui|execution|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?(?:\s*\([^)\n]{1,60}\))?"
     r"(?:\s+(?:is|are))?(?:\s+(?:available|enabled|provided|connected))?"
     r"|\b(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|terminal|execution)(?:\s*/\s*(?:file[- ]?system|filesystem|shell|bash|terminal|execution))?\s+tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:are|is)\s+(?:not\s+available|unavailable|disabled|missing)\b"
+    r"|\blocal\s+tool\s+execution(?:\s*\([^)\n]{1,60}\))?\s+(?:is|was)\s+(?:not\s+available|unavailable|disabled)\b"
     r"|\b(?:this|my)\s+(?:current\s+)?(?:environment|session|interface)\s+(?:does\s+not|doesn['’]t)\s+"
     r"(?:have|provide|support|include)\s+(?:access\s+to\s+)?(?:your\s+|the\s+)?(?:local\s+)?(?:file[- ]?system|files?|tools?|shell|bash|terminal)\b"
     r")",
@@ -274,6 +278,20 @@ def _has_unquoted_native_notebook_url(text: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=64)
+def _compile_declared_tool_amnesia_re(names: tuple[str, ...]) -> re.Pattern[str] | None:
+    if not names:
+        return None
+    escaped_names = "|".join(re.escape(name) for name in names)
+    return re.compile(
+        rf"\b(?:I\s+(?:currently\s+|still\s+)?(?:(?:do\s+not|don['’]t)\s+have|have\s+no)\s+"
+        rf"(?:direct\s+)?(?:access\s+to\s+)?(?:a|an|the)\s+(?:{escaped_names})\s+tool"
+        rf"|I\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+"
+        rf"(?:call|invoke|use|run|execute|emit\s+a\s+call\s+for)\s+(?:the\s+|a\s+|an\s+)?(?:{escaped_names})(?:\s+tool)?)\b",
+        re.IGNORECASE,
+    )
+
+
 def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[str] | None = None) -> bool:
     """Detect EN/ZH refusals where the model forgets client-side tools are available."""
     if not text or not text.strip():
@@ -290,6 +308,13 @@ def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[s
         for match in pattern.finditer(lead):
             if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
                 return True
+    if allowed_tools and ("i " in lead.lower() or "i'" in lead.lower() or "i’" in lead.lower()):
+        cache_key = tuple(sorted((n for n in allowed_tools if n), key=lambda s: (-len(s), s)))
+        declared_re = _compile_declared_tool_amnesia_re(cache_key)
+        if declared_re is not None:
+            for match in declared_re.finditer(lead):
+                if not _is_quoted_match(lead, match.start()):
+                    return True
     return False
 
 
@@ -298,6 +323,7 @@ def _should_hold_provisional_buffer(
     *,
     has_tools: bool = False,
     allowed_tools: set[str] | frozenset[str] | None = None,
+    require_tool_call: bool = False,
 ) -> bool:
     """Return True while streamed text should remain buffered before flushing downstream."""
     if not text:
@@ -308,6 +334,8 @@ def _should_hold_provisional_buffer(
         return True
     if not has_tools and not allowed_tools:
         return False
+    if require_tool_call and len(text) <= 4096:
+        return True
     scan_text = _strip_amnesia_scan_copy(text)
     if len(scan_text) <= _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS:
         return True
@@ -350,11 +378,14 @@ def _is_transient_generation_failure(text: str) -> bool:
             return True
         if _TRANSIENT_FAILURE_REPEAT_RE.match(candidate):
             return True
+        # Also catch 1+ complete error phrases followed by a truncated repeat prefix
+        # (e.g. "...something else instead?I'm having a hard").
         prefix_match = _TRANSIENT_FAILURE_PREFIX_RE.match(candidate)
         if prefix_match is not None:
             tail = candidate[prefix_match.end():].strip().lower()
             if not tail or any(p.lower().startswith(tail) for p in _TRANSIENT_FAILURE_PHRASES):
                 return True
+    # Also catch a <tool_call> block (unclosed or unparsed malformed JSON) aborted with trailing Google error phrase(s).
     lower = normalized.lower()
     if "<tool_call" in lower and _TRANSIENT_FAILURE_SUFFIX_RE.search(normalized):
         return True
@@ -362,7 +393,12 @@ def _is_transient_generation_failure(text: str) -> bool:
 
 
 def _strip_transient_generation_failure_suffix(text: str) -> tuple[str, str | None]:
-    """Strip trailing/standalone upstream transient generation failure phrases from text."""
+    """Strip trailing/standalone upstream transient generation failure phrases from text.
+
+    Returns (cleaned_text, matched_error_phrase_or_None). Handles 1..N repeated error
+    phrases as well as an immediately preceding orphan `</tool_call>` tag when no
+    matching `<tool_call` precedes it in this text segment.
+    """
     if not text or not text.strip():
         return text, None
     if not _has_transient_failure_keyword(text):
@@ -376,6 +412,7 @@ def _strip_transient_generation_failure_suffix(text: str) -> tuple[str, str | No
         return text, None
     matched = _normalize_ws(match.group(0))
     prefix = text[: match.start()]
+    # If the error suffix immediately followed a stray orphan </tool_call> with no open tag, strip that too.
     if "<tool_call" not in prefix.lower() and "[tool_call" not in prefix.lower():
         prefix = _ORPHAN_CLOSE_TAG_SUFFIX_RE.sub("", prefix)
     return prefix.rstrip(), matched
@@ -409,5 +446,6 @@ def _is_truncated_unclosed_tool_call(text: str) -> bool:
         return False
     if "</tool_call>" in lower[open_idx:]:
         return False
+    # Only treat as truncated tool-call failure when the reply is dominated by the unclosed call.
     prefix = stripped[:open_idx].strip()
     return len(prefix) <= _PROVISIONAL_BUFFER_MAX_CHARS

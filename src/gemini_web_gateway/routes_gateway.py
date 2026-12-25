@@ -9,6 +9,7 @@ import hmac
 import math
 import os
 from pathlib import Path
+import sys
 from typing import Any
 
 from starlette.requests import Request
@@ -19,6 +20,7 @@ from gemini_auto_approver import __version__ as mac_app_approver_version
 from gemini_auto_approver import prefer_conversation_allow_enabled
 from gemini_web_core.client_wrapper import get_gemini_client, initialize_client
 from gemini_web_core.constants import DEPRECATED_MODEL_MIGRATIONS
+from gemini_web_core.services.model_policy import account_model_tier
 from gemini_web_core.services.process_session_transport import (
     process_session_enabled,
     process_session_models,
@@ -39,7 +41,6 @@ from .concurrency import _ConcurrencyLimiter
 from .protocol import (
     _MODEL_BASE_ALIASES,
     _SAFE_MEDIA_NAME,
-    _http_api_attr,
     build_live_advertised_models,
 )
 from .sticky_store import StickyChatStore
@@ -53,8 +54,6 @@ _HEALTH_DEGRADED_REASONS = frozenset({
     "request_slow",
     "auth_expired",
     "auth_missing",
-    "account_abuse_flagged",
-    "upstream_block_cooldown",
 })
 
 
@@ -73,6 +72,13 @@ def _auth_degraded_reason(auth_status: str | None, auth_reason: str | None) -> s
     ):
         return "auth_expired"
     return "auth_missing"
+
+
+def _http_api_attr(name: str, default: Any) -> Any:
+    mod = sys.modules.get("gemini_web_gateway.http_api")
+    if mod is not None and hasattr(mod, name):
+        return getattr(mod, name)
+    return default
 
 
 def _peek_initialized_client() -> Any | None:
@@ -138,7 +144,7 @@ def gateway_runtime_summary() -> dict[str, Any]:
         "process_session_models": sorted(process_session_models()) if process_session_enabled() else [],
         "process_session_max_prompt_bytes": _ps_max_prompt_bytes(),
         "auth_required": bool(_gateway_api_keys()),
-        "cors_origins": _cors_policy()[2],
+        "cors_origins": _cors_origins(),
     }
 
 
@@ -169,31 +175,19 @@ class _GatewayAuthMiddleware:
             if auth_header.lower().startswith("bearer "):
                 candidate = auth_header[7:].strip()
         if not candidate or not any(hmac.compare_digest(candidate, expected) for expected in keys):
-            resp = _json_error_response(
-                "Invalid or missing gateway API key",
+            resp = JSONResponse(
+                {
+                    "error": {
+                        "type": "authentication_error",
+                        "message": "Invalid or missing gateway API key",
+                    }
+                },
                 status_code=401,
-                error_type="authentication_error",
                 headers={"WWW-Authenticate": "Bearer"},
             )
             await resp(scope, receive, send)
             return
         await self.app(scope, receive, send)
-
-
-def _json_error_response(
-    message: str,
-    *,
-    status_code: int = 400,
-    error_type: str | None = None,
-    code: str | None = None,
-    headers: Mapping[str, str] | None = None,
-) -> JSONResponse:
-    if error_type is None:
-        return JSONResponse({"error": message}, status_code=status_code, headers=headers)
-    err_obj: dict[str, Any] = {"type": error_type, "message": message}
-    if code is not None:
-        err_obj["code"] = code
-    return JSONResponse({"error": err_obj}, status_code=status_code, headers=headers)
 
 
 def build_gateway_routes(
@@ -213,7 +207,7 @@ def build_gateway_routes(
 
         cm = getattr(client_wrapper, "_client_manager", None)
         client = getattr(cm, "_client", None)
-        if client is not None and hasattr(limiter, "note_client_abuse_status"):
+        if client is not None:
             limiter.note_client_abuse_status(getattr(client, "_abuse_status", None))
         auth_snap = cm.auth_status_snapshot() if cm is not None and hasattr(cm, "auth_status_snapshot") else {
             "auth_status": "uninitialized",
@@ -230,6 +224,10 @@ def build_gateway_routes(
             degraded_reasons.append(auth_degraded)
         web_approvals_fn = _http_api_attr("web_task_approvals_enabled", web_task_approvals_enabled)
         mac_approvals_on = mac_app_approvals_enabled()
+        tier = None
+        if client is not None:
+            with suppress(Exception):
+                tier = account_model_tier(client)
         return JSONResponse({
             "status": "degraded" if degraded_reasons else "ok",
             "degraded_reasons": degraded_reasons,
@@ -237,6 +235,7 @@ def build_gateway_routes(
             "oldest_queued_ms": signals["oldest_queued_ms"],
             "service": "gemini-web-api",
             "version": __version__,
+            "account_tier": tier,
             "client_initialized": bool(client is not None and getattr(client, "_running", False)),
             "auth_status": auth_snap["auth_status"],
             "auth_reason": auth_snap["auth_reason"],
@@ -290,39 +289,36 @@ def build_gateway_routes(
     async def gateway_get_config(request: Request) -> JSONResponse:
         return JSONResponse(_gateway_config_payload(request))
 
-    def _invalid_config_request(message: str) -> JSONResponse:
-        return _json_error_response(message, status_code=400, error_type="invalid_request_error")
-
-    config_lock = asyncio.Lock()
     async def gateway_patch_config(request: Request) -> JSONResponse:
-        from .routes_inference import _read_json_body_with_limit
-
-        read_json_body = _http_api_attr("_read_json_body_with_limit", _read_json_body_with_limit)
-        body, status_code, error_type, message = await read_json_body(
-            request,
-            max_bytes=256 * 1024,
-        )
-        if status_code is not None:
-            return _json_error_response(
-                message or "Invalid JSON payload",
-                status_code=status_code,
-                error_type=error_type or "invalid_request_error",
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}},
+                status_code=400,
             )
         if not isinstance(body, Mapping):
-            return _invalid_config_request("Expected JSON object")
+            return JSONResponse(
+                {"error": {"type": "invalid_request_error", "message": "Expected JSON object"}},
+                status_code=400,
+            )
         max_conc: int | None = None
         if "max_concurrency" in body:
             raw_mc = body["max_concurrency"]
             if type(raw_mc) is not int or not (1 <= raw_mc <= 16):
-                return _invalid_config_request("max_concurrency must be an integer between 1 and 16")
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "max_concurrency must be an integer between 1 and 16"}},
+                    status_code=400,
+                )
             max_conc = raw_mc
         update_mq = "max_queue" in body
         max_q: int | None = None
         if update_mq:
             raw_mq = body["max_queue"]
             if raw_mq is not None and (type(raw_mq) is not int or not (0 <= raw_mq <= 1000)):
-                return _invalid_config_request(
-                    "max_queue must be null (unbounded) or an integer between 0 and 1000"
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "max_queue must be null (unbounded) or an integer between 0 and 1000"}},
+                    status_code=400,
                 )
             max_q = raw_mq
         q_timeout: float | None = None
@@ -335,69 +331,50 @@ def build_gateway_routes(
                 or raw_qt < 0
                 or raw_qt > 3600
             ):
-                return _invalid_config_request(
-                    "queue_timeout_seconds must be a finite number between 0 and 3600"
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "queue_timeout_seconds must be a finite number between 0 and 3600"}},
+                    status_code=400,
                 )
             q_timeout = float(raw_qt)
         web_approvals: bool | None = None
         if "web_task_approvals_enabled" in body:
             raw_wa = body["web_task_approvals_enabled"]
             if type(raw_wa) is not bool:
-                return _invalid_config_request("web_task_approvals_enabled must be a boolean")
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "web_task_approvals_enabled must be a boolean"}},
+                    status_code=400,
+                )
             web_approvals = raw_wa
         prefer_conv: bool | None = None
         if "task_prefer_conversation_allow" in body:
             raw_pc = body["task_prefer_conversation_allow"]
             if type(raw_pc) is not bool:
-                return _invalid_config_request("task_prefer_conversation_allow must be a boolean")
+                return JSONResponse(
+                    {"error": {"type": "invalid_request_error", "message": "task_prefer_conversation_allow must be a boolean"}},
+                    status_code=400,
+                )
             prefer_conv = raw_pc
-        async with config_lock:
-            prev_conc = limiter.max_concurrent
-            prev_mq = limiter.max_queued
-            prev_qt = limiter.queue_timeout
-            prev_prefer_conv = prefer_conversation_allow_enabled()
-            prev_web_approvals = web_task_approvals_enabled()
-            prev_watcher = getattr(request.app.state, "approval_task", None)
-            try:
-                limiter.configure(
-                    max_concurrent=max_conc,
-                    max_queued=max_q,
-                    update_max_queued=update_mq,
-                    queue_timeout=q_timeout,
-                )
-                if prefer_conv is not None:
-                    set_task_prefer_conversation_allow(prefer_conv)
-                if web_approvals is not None:
-                    set_web_task_approvals_enabled(web_approvals)
-                    current_watcher = getattr(request.app.state, "approval_task", None)
-                    if web_approvals:
-                        if current_watcher is not None and not current_watcher.done():
-                            pass
-                        else:
-                            watch_fn = _http_api_attr("watch_web_task_approvals", watch_web_task_approvals)
-                            request.app.state.approval_task = asyncio.create_task(watch_fn())
-                    else:
-                        request.app.state.approval_task = None
-                        if current_watcher is not None and not current_watcher.done():
-                            current_watcher.cancel()
-                            with suppress(asyncio.CancelledError, Exception):
-                                await current_watcher
-            except Exception:
-                limiter.configure(
-                    max_concurrent=prev_conc,
-                    max_queued=prev_mq,
-                    update_max_queued=True,
-                    queue_timeout=prev_qt,
-                )
-                set_task_prefer_conversation_allow(prev_prefer_conv)
-                set_web_task_approvals_enabled(prev_web_approvals)
-                current_watcher = getattr(request.app.state, "approval_task", None)
-                if current_watcher is not None and current_watcher is not prev_watcher and not current_watcher.done():
+        limiter.configure(
+            max_concurrent=max_conc,
+            max_queued=max_q,
+            update_max_queued=update_mq,
+            queue_timeout=q_timeout,
+        )
+        if prefer_conv is not None:
+            set_task_prefer_conversation_allow(prefer_conv)
+        if web_approvals is not None:
+            set_web_task_approvals_enabled(web_approvals)
+            current_watcher = getattr(request.app.state, "approval_task", None)
+            if web_approvals:
+                if os.environ.get("GEMINI_API_SKIP_WARMUP") != "1" and (current_watcher is None or current_watcher.done()):
+                    watch_fn = _http_api_attr("watch_web_task_approvals", watch_web_task_approvals)
+                    request.app.state.approval_task = asyncio.create_task(watch_fn())
+            else:
+                request.app.state.approval_task = None
+                if current_watcher is not None and not current_watcher.done():
                     current_watcher.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         await current_watcher
-                request.app.state.approval_task = prev_watcher
-                raise
         return JSONResponse(_gateway_config_payload(request))
 
     async def gateway_stats(request: Request) -> JSONResponse:
@@ -429,21 +406,104 @@ def build_gateway_routes(
             limit = int(raw_limit)
         except ValueError:
             limit = 50
-        limit = max(1, min(limit, 500))
         model_filter = request.query_params.get("model")
         status_filter = request.query_params.get("status")
         items = telemetry.recent_requests(limit=limit, model=model_filter, status=status_filter)
         return JSONResponse({"count": len(items), "requests": items})
 
-    async def list_models(_request: Request) -> JSONResponse:
+    _CODEX_EFFORT_DESCRIPTIONS: dict[str, str] = {
+        "low": "Fast responses with lighter reasoning",
+        "medium": "Balances speed and reasoning depth for everyday tasks",
+        "high": "Greater reasoning depth for complex problems",
+    }
+    _CODEX_MODEL_PRIORITY: dict[str, int] = {
+        "gemini-4-neon": 1,
+        "gemini-4-helium": 2,
+        "gemini-4-carbon": 3,
+        "gemini-4-auto": 4,
+    }
+
+    def _build_codex_models_payload(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        ordered = sorted(
+            items,
+            key=lambda m: (_CODEX_MODEL_PRIORITY.get(str(m.get("id") or ""), 50), str(m.get("id") or "")),
+        )
+        codex_models: list[dict[str, Any]] = []
+        for idx, item in enumerate(ordered, start=1):
+            slug = str(item.get("id") or "").strip()
+            if not slug:
+                continue
+            display_name = str(item.get("name") or slug)
+            raw_efforts = item.get("effort_levels")
+            efforts = (
+                [str(e) for e in raw_efforts if isinstance(e, str) and e]
+                if isinstance(raw_efforts, list) and raw_efforts
+                else ["low", "medium", "high"]
+            )
+            default_effort = "medium" if "medium" in efforts else efforts[0]
+            ctx = int(item.get("context_length") or 1048576)
+            codex_models.append({
+                "slug": slug,
+                "display_name": display_name,
+                "description": f"{display_name} via local Gemini Web Studio gateway.",
+                "default_reasoning_level": default_effort,
+                "supported_reasoning_levels": [
+                    {
+                        "effort": e,
+                        "description": _CODEX_EFFORT_DESCRIPTIONS.get(e, f"{e} reasoning effort"),
+                    }
+                    for e in efforts
+                ],
+                "shell_type": "unified_exec",
+                "visibility": "list",
+                "supported_in_api": True,
+                "priority": _CODEX_MODEL_PRIORITY.get(slug, idx + 10),
+                "additional_speed_tiers": [],
+                "service_tiers": [],
+                "availability_nux": None,
+                "upgrade": None,
+                "base_instructions": "",
+                "include_skills_usage_instructions": False,
+                "include_plugin_usage_instructions": False,
+                "include_apps_usage_instructions": False,
+                "default_reasoning_summary": "none",
+                "support_verbosity": False,
+                "default_verbosity": "medium",
+                "apply_patch_tool_type": "function",
+                "web_search_tool_type": "text",
+                "truncation_policy": {"mode": "tokens", "limit": 10000},
+                "supports_image_detail_original": True,
+                "context_window": ctx,
+                "max_context_window": ctx,
+                "effective_context_window_percent": 95,
+                "experimental_supported_tools": [],
+                "input_modalities": ["text", "image"],
+                "supports_search_tool": False,
+                "supports_experimental_context": False,
+                "use_responses_lite": False,
+                "supports_reasoning_effort_updates": len(efforts) > 1,
+                "node_repl_auto_review_required": False,
+                "node_repl_disabled": False,
+            })
+        return codex_models
+
+    async def list_models(request: Request) -> JSONResponse:
         build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
         data = list(build_live_fn(_peek_initialized_client()))
+        if request.query_params.get("client_version"):
+            return JSONResponse({"models": _build_codex_models_payload(data)})
         return JSONResponse({"object": "list", "data": data})
 
     async def gateway_catalog(_request: Request) -> JSONResponse:
         build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
+        client = _peek_initialized_client()
+        tier = None
+        if client is not None:
+            with suppress(Exception):
+                tier = account_model_tier(client)
         return JSONResponse({
-            "web_models": build_live_fn(_peek_initialized_client()),
+            "account_tier": tier,
+            "web_models": build_live_fn(client),
             "deprecated_migrations": dict(DEPRECATED_MODEL_MIGRATIONS),
         })
 
@@ -461,11 +521,9 @@ def build_gateway_routes(
                 or (canonical_base and item_id == f"gemini-4-{canonical_base}")
             ):
                 return JSONResponse(dict(item))
-        return _json_error_response(
-            f"Model '{raw_id}' not found",
+        return JSONResponse(
+            {"error": {"type": "invalid_request_error", "message": f"Model '{raw_id}' not found", "code": "model_not_found"}},
             status_code=404,
-            error_type="invalid_request_error",
-            code="model_not_found",
         )
 
     async def quota(_request: Request) -> JSONResponse:
@@ -481,10 +539,10 @@ def build_gateway_routes(
     async def get_media(request: Request) -> Response:
         name = request.path_params.get("filename", "")
         if not _SAFE_MEDIA_NAME.fullmatch(name):
-            return _json_error_response("Invalid filename", status_code=400)
+            return JSONResponse({"error": "Invalid filename"}, status_code=400)
         target = (media_dir / name).resolve()
         if target.parent != media_dir.resolve() or not target.is_file():
-            return _json_error_response("Media not found", status_code=404)
+            return JSONResponse({"error": "Media not found"}, status_code=404)
         return FileResponse(target)
 
     return [
@@ -497,7 +555,9 @@ def build_gateway_routes(
         Route("/v1/gateway/requests", gateway_requests, methods=["GET"]),
         Route("/v1/gateway/catalog", gateway_catalog, methods=["GET"]),
         Route("/v1/models", list_models, methods=["GET"]),
+        Route("/models", list_models, methods=["GET"]),
         Route("/v1/models/{model_id:path}", get_model, methods=["GET"]),
+        Route("/models/{model_id:path}", get_model, methods=["GET"]),
         Route("/v1/quota", quota, methods=["GET"]),
         Route("/v1/media/{filename}", get_media, methods=["GET"]),
     ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping
 from contextlib import suppress
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -49,6 +50,10 @@ _DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL)
 
 
 _BILLING_HEADER_LINE_RE = re.compile(r"^x-anthropic-billing-header\s*:", re.IGNORECASE)
+_VOLATILE_STICKY_SYSTEM_LINE_RE = re.compile(
+    r"^(?:x-anthropic-billing-header\s*:|`?claude-mem`?(?:\s+(?:has\s+paused|observer\s+outage|reported\s+an?\s+observer\s+outage)|[^\n]*failed\s+\d+\s+times\s+in\s+a\s+row)|[^\n]*observer[^\n]*failed\s+\d+\s+times\s+in\s+a\s+row)",
+    re.IGNORECASE,
+)
 
 
 def _http_api_attr(name: str, default: Any) -> Any:
@@ -113,6 +118,9 @@ def _normalize_chat_metadata(chat_meta: Any) -> list[str]:
         return []
     if is_process_session_metadata(chat_meta):
         return [str(x) for x in chat_meta[:4] if isinstance(x, str)]
+    # StreamGenerate ChatSession metadata only needs [cid, rid, rcid]; stripping
+    # positional Nones from the 10-slot SDK array shifts the trailing "" into
+    # indices 3 -> 4 -> 5 across sticky turns and causes HTTP 400 on Turn 4.
     return [str(x) for x in chat_meta[:3] if isinstance(x, str)]
 
 
@@ -218,6 +226,44 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
 
 
+def _normalize_system_for_sticky(text: str) -> str:
+    """Strip volatile per-turn client headers/outage counters so sticky hashes stay stable."""
+    if not text:
+        return ""
+    lower = text.lower()
+    if "x-anthropic-billing-header" not in lower and "claude-mem" not in lower:
+        return text.strip()
+    kept = [line for line in text.splitlines() if not _VOLATILE_STICKY_SYSTEM_LINE_RE.match(line.strip())]
+    return "\n".join(kept).strip()
+
+
+def _extract_sticky_system_parts(effective_system: str) -> tuple[str, str, dict[str, str]]:
+    """Return (system_hash, base_system_hash, tool_signatures) for exact + additive-tool sticky matching."""
+    normalized = _normalize_system_for_sticky(effective_system)
+    full_hash = _sha256_text(normalized)
+    avail_marker = "\nAvailable tools:\n"
+    idx = normalized.find(avail_marker)
+    if idx < 0:
+        return full_hash, "", {}
+    base_part = normalized[:idx]
+    tools_part = normalized[idx + len(avail_marker):]
+    tool_sigs: dict[str, str] = {}
+    current_name: str | None = None
+    current_lines: list[str] = []
+    for line in tools_part.splitlines():
+        if line.startswith("* "):
+            if current_name is not None:
+                tool_sigs[current_name] = "\n".join(current_lines)
+            paren_idx = line.find("(", 2)
+            current_name = line[2:paren_idx].strip() if paren_idx > 2 else line[2:].strip()
+            current_lines = [line]
+        elif current_name is not None:
+            current_lines.append(line)
+    if current_name is not None:
+        tool_sigs[current_name] = "\n".join(current_lines)
+    if not tool_sigs:
+        return full_hash, "", {}
+    return full_hash, _sha256_text(base_part), tool_sigs
 def _strip_client_billing_headers(text: str) -> str:
     """Drop Anthropic client billing-header lines so per-request cch hashes never bust sticky cache."""
     if "x-anthropic-billing-header" not in text.lower():
@@ -354,7 +400,9 @@ def _format_param_type(prop_schema: Any, depth: int = 0) -> str:
     return str(ptype) if ptype else "any"
 
 
-def _format_tool_signature(tool: Mapping[str, Any]) -> str:
+@lru_cache(maxsize=256)
+def _format_tool_signature_from_json(tool_json: str) -> str:
+    tool = json.loads(tool_json)
     name = str(tool["name"])
     raw_params = tool.get("parameters")
     params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
@@ -382,6 +430,31 @@ def _format_tool_signature(tool: Mapping[str, Any]) -> str:
         param_lines.append(f"  - {pname}: {pdesc}")
     if param_lines:
         return "\n".join([header, *param_lines])
+    return header
+
+
+def _format_tool_signature(tool: Mapping[str, Any]) -> str:
+    try:
+        key = json.dumps(tool, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        key = ""
+    if key:
+        return _format_tool_signature_from_json(key)
+    name = str(tool["name"])
+    raw_params = tool.get("parameters")
+    params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
+    raw_props = params.get("properties")
+    props: Mapping[str, Any] = raw_props if isinstance(raw_props, Mapping) else {}
+    raw_req = params.get("required")
+    req = set(raw_req) if isinstance(raw_req, list) else set()
+    sig_parts = [
+        f"{pname}{'' if pname in req else '?'}: {_format_param_type(pschema)}"
+        for pname, pschema in props.items()
+    ]
+    raw_desc = str(tool.get("description") or "").strip()
+    desc = raw_desc[:297].rstrip() + "..." if len(raw_desc) > 300 else raw_desc
+    sig = f"{name}({', '.join(sig_parts)})"
+    header = f"* {sig} — {desc}" if desc else f"* {sig}"
     return header
 
 
@@ -444,9 +517,9 @@ def _format_tool_use_snippet(name: str, args_value: Any) -> str:
         except Exception:
             inp = args_value.strip() or "{}"
     elif isinstance(args_value, Mapping):
-        inp = json.dumps(dict(args_value), ensure_ascii=False, sort_keys=True) if args_value else "{}"
+        inp = json.dumps(dict(args_value), ensure_ascii=False, sort_keys=True)
     else:
-        inp = "{}"
+        inp = json.dumps({}, ensure_ascii=False, sort_keys=True)
     return f"[tool_use:{name}] {inp}"
 
 
@@ -609,6 +682,9 @@ def _prepare_conversation(body: Mapping[str, Any]) -> tuple[str, list[_PreparedM
             if not isinstance(msg, Mapping):
                 continue
             item = _parse_message(msg)
+            # Only leading system messages belong in the invariant system prompt;
+            # mid-conversation synthetic system reminders stay in turn order so
+            # sticky prefix hashes still match previous turns.
             if item.role == "system" and not prepared:
                 if item.text:
                     sys_parts.append(item.text)
@@ -736,4 +812,13 @@ def _openai_sse(payload: dict[str, Any] | str) -> bytes:
 
 
 def _estimate_tokens(text: str) -> int:
-    return max(1, (len(text) + 3) // 4) if text else 0
+    if not text:
+        return 0
+    ascii_chars = len(text.encode("ascii", "ignore"))
+    non_ascii_chars = len(text) - ascii_chars
+    return max(1, (ascii_chars + non_ascii_chars * 5 + 3) // 4)
+
+
+def _estimate_tool_call_tokens(name: str, args_json: str) -> int:
+    return _estimate_tokens(name) + _estimate_tokens(args_json)
+
