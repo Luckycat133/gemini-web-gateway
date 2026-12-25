@@ -32,6 +32,16 @@ uv pip install --python .venv/bin/python -e ../gemini-auto-approver -e ../gemini
 gemini-web-gateway --host 127.0.0.1 --port 18090
 ```
 
+### Multi-Device LAN Sharing
+
+Run the gateway on one host machine (which keeps your Gemini Web browser session and refreshes cookies) and connect other Macs, Windows PCs, Linux boxes, or mobile apps over your LAN:
+
+```bash
+GEMINI_GATEWAY_API_KEY="$(openssl rand -hex 16)" gemini-web-gateway --host 0.0.0.0 --port 18090
+```
+
+> Do not sign in and refresh cookies for the same Google account independently across multiple machines — share one host gateway with Bearer API key authentication instead.
+
 Connect **Claude Code**:
 
 ```bash

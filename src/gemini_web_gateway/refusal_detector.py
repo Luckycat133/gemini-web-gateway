@@ -42,6 +42,9 @@ _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"|\b(?:(?:client\s+)?tool\s+dispatcher|dispatcher|runtime)\b[^.!?\n]{0,60}\brejected\b[^.!?\n]{0,80}\binvalid\s+declarations?\b"
     r"|\b(?:calling\s+[A-Za-z0-9_.:-]+|(?:the\s+)?(?:initial\s+)?(?:read|status|bash|edit|write|tool|function)(?:\s*/\s*(?:read|status|bash|edit|write|tool|function))*\s+calls?|ToolSearch|tool\s+declarations?)\b[^.!?\n]{0,45}\b(?:returned|failed\s+with)\b[^.!?\n]{0,30}\b(?:INVALID_ARGUMENT|agent_error)\b"
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
+    r"|\b(?:client[- ]?side\s+)?tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
+    r"|\b(?:client[- ]?side\s+)?tool\s+executor\s+rejected\b[^.!?\n]{0,100}\b(?:non[- ]?existent|not\s+found|does\s+not\s+exist)\b"
+    r"|\bnot\s+exposed\s+in\s+(?:this|the|my)\s+(?:environment['’]s|session['’]s|runtime['’]s|current)?\s*(?:callable\s+)?tool\s+(?:schema|interface|list)\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
     r"|\bclient[- ]side\s+tools?\s+(?:not|were\s+not|cannot\s+be)\s+executed\s+in\s+this\s+(?:runtime|environment|session|turn)\b"
     r"|\bno\s+client\s+\[tool_result\][^\n.!?)）]{0,40}\bwere\s+executed\b"
@@ -75,7 +78,7 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|(?:access|read|open|view|inspect|edit|modify|write|create|delete|update)"
     r"(?:(?:,\s*|\s+(?:or|and)\s+)(?:access|read|open|view|inspect|edit|modify|write|create|delete|update)){0,2}\s+"
     r"(?:your\s+|the\s+)?(?:local\s+(?:files?|codebase|repo(?:sitory)?|workspace|file[- ]?system)"
-    r"|files?\s+(?:directly|on\s+your\s+(?:local\s+)?(?:machine|computer|system|disk)|in\s+your\s+(?:local\s+)?(?:workspace|repo(?:sitory)?|file[- ]?system)))"
+    r"|files?\s+(?:directly|on\s+your\s+(?:local\s+)?(?:machine|computer|system|disk)|in\s+(?:your\s+(?:local\s+)?(?:workspace|repo(?:sitory)?|file[- ]?system)|/[^\s]+)))"
     r"|(?:run|execute)\s+(?:or\s+(?:run|execute)\s+)?(?:local\s+|shell\s+|bash\s+|terminal\s+)(?:commands?|scripts?|tools?)"
     r"|(?:execute|run|invoke|call|use)\s+(?:(?:Write|Edit|Bash|Read|Grep|Glob|MultiEdit|NotebookEdit)(?:\s*[,/]\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+)?){1,6}\s+(?:directly|in\s+this\s+(?:turn|session|environment|runtime)|from\s+this\s+(?:environment|session|runtime)|on\s+)"
     r"|(?:locally\s+)?(?:mutate|modify|edit|write)\s+(?:files?|/[^\s]+)\s+(?:in\s+this\s+(?:turn|session|environment)|from\s+this\s+(?:environment|session|runtime))"
@@ -89,6 +92,9 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|\b(?:shell|command|code)\s+execution\s+(?:is|remains)\s+(?:client[- ]?side|external|handled\s+(?:by|on)\s+(?:the\s+)?client)\b"
     r"|\bonce\s+you\s+(?:run|execute|apply)\s+(?:the\s+)?client[- ]?side\s+(?:edits?|changes?|commands?)\b"
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
+    r"|\b(?:client[- ]?side\s+)?tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
+    r"|\b(?:client[- ]?side\s+)?tool\s+executor\s+rejected\b[^.!?\n]{0,100}\b(?:non[- ]?existent|not\s+found|does\s+not\s+exist)\b"
+    r"|\bnot\s+exposed\s+in\s+(?:this|the|my)\s+(?:environment['’]s|session['’]s|runtime['’]s|current)?\s*(?:callable\s+)?tool\s+(?:schema|interface|list)\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
     r"|\b(?:tool|calling\s+[A-Za-z0-9_.-]+)\s+returned\s+(?:an?\s+error\s*:?\s*)?(?:INVALID_ARGUMENT\s*:\s*)?function\s+does\s+not\s+exist\b"
     r"|\bno\s+direct\s+(?:(?:gui|shell|bash|terminal|file[- ]?system|filesystem|file|command|execution)(?:\s*[/,]\s*|\s+(?:or|and)\s+)?){1,4}\s*tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:is|are)\s+available\b"
@@ -321,6 +327,7 @@ def _should_hold_provisional_buffer(
     *,
     has_tools: bool = False,
     allowed_tools: set[str] | frozenset[str] | None = None,
+    require_tool_call: bool = False,
 ) -> bool:
     """Return True while streamed text should remain buffered before flushing downstream."""
     if not text:
@@ -331,6 +338,8 @@ def _should_hold_provisional_buffer(
         return True
     if not has_tools and not allowed_tools:
         return False
+    if require_tool_call and len(text) <= 4096:
+        return True
     scan_text = _strip_amnesia_scan_copy(text)
     if len(scan_text) <= _TOOL_AMNESIA_PROVISIONAL_SCAN_CHARS:
         return True

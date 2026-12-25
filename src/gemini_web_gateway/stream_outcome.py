@@ -72,6 +72,7 @@ def evaluate_completed_attempt_failure(
     backoff_schedule: tuple[float, ...],
     retry_budget_fn: Callable[[float], float],
     early_aborted_tool_amnesia: bool = False,
+    require_tool_call: bool = False,
 ) -> CompletedFailureDecision | None:
     """Classify completed refusal/failure replies into a retry directive or raise terminal error."""
     truncated_tool_failure = (
@@ -87,7 +88,8 @@ def evaluate_completed_attempt_failure(
         and not saved_images
         and not downstream_emitted
         and (
-            early_aborted_tool_amnesia
+            require_tool_call
+            or early_aborted_tool_amnesia
             or _is_tool_amnesia_refusal(candidate_visible, allowed_tools=allowed_tools)
         )
     )

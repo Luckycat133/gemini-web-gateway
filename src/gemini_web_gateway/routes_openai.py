@@ -109,6 +109,9 @@ def build_openai_routes(
                 temporary_chat=temporary_chat,
                 telemetry=telemetry,
                 is_disconnected=request.is_disconnected,
+                require_tool_call=bool(
+                    allowed_tools and choice_mode and (choice_mode == "any" or choice_mode.startswith("tool:"))
+                ),
             )
         except Exception as err:
             code, error_body, err_hdrs = chat_error(err, False)

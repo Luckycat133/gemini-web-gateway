@@ -20,6 +20,7 @@ from gemini_auto_approver import __version__ as mac_app_approver_version
 from gemini_auto_approver import prefer_conversation_allow_enabled
 from gemini_web_core.client_wrapper import get_gemini_client, initialize_client
 from gemini_web_core.constants import DEPRECATED_MODEL_MIGRATIONS
+from gemini_web_core.services.model_policy import account_model_tier
 from gemini_web_core.services.process_session_transport import (
     process_session_enabled,
     process_session_models,
@@ -223,6 +224,10 @@ def build_gateway_routes(
             degraded_reasons.append(auth_degraded)
         web_approvals_fn = _http_api_attr("web_task_approvals_enabled", web_task_approvals_enabled)
         mac_approvals_on = mac_app_approvals_enabled()
+        tier = None
+        if client is not None:
+            with suppress(Exception):
+                tier = account_model_tier(client)
         return JSONResponse({
             "status": "degraded" if degraded_reasons else "ok",
             "degraded_reasons": degraded_reasons,
@@ -230,6 +235,7 @@ def build_gateway_routes(
             "oldest_queued_ms": signals["oldest_queued_ms"],
             "service": "gemini-web-api",
             "version": __version__,
+            "account_tier": tier,
             "client_initialized": bool(client is not None and getattr(client, "_running", False)),
             "auth_status": auth_snap["auth_status"],
             "auth_reason": auth_snap["auth_reason"],
@@ -490,8 +496,14 @@ def build_gateway_routes(
 
     async def gateway_catalog(_request: Request) -> JSONResponse:
         build_live_fn = _http_api_attr("build_live_advertised_models", build_live_advertised_models)
+        client = _peek_initialized_client()
+        tier = None
+        if client is not None:
+            with suppress(Exception):
+                tier = account_model_tier(client)
         return JSONResponse({
-            "web_models": build_live_fn(_peek_initialized_client()),
+            "account_tier": tier,
+            "web_models": build_live_fn(client),
             "deprecated_migrations": dict(DEPRECATED_MODEL_MIGRATIONS),
         })
 

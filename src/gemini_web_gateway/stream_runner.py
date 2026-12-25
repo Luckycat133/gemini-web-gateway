@@ -123,6 +123,7 @@ async def _execute_gemini_stream(
     temporary_chat: bool | None = None,
     telemetry: GatewayTelemetry | None = None,
     is_disconnected: Callable[[], Awaitable[bool]] | None = None,
+    require_tool_call: bool = False,
 ) -> tuple[bool, str | None, int, AsyncIterator[tuple[str, Any]]]:
     """Resolve sticky session + reserve concurrency slot, then yield normalized stream events."""
     ps_enabled_fn = _resolve_hook("process_session_enabled", process_session_enabled)
@@ -377,6 +378,7 @@ async def _execute_gemini_stream(
                                     "".join(visible_text_parts),
                                     has_tools=bool(allowed_tools),
                                     allowed_tools=allowed_tools,
+                                    require_tool_call=require_tool_call and not tool_calls,
                                 ):
                                     emitted.extend(_flush_provisional())
                             else:
@@ -601,6 +603,7 @@ async def _execute_gemini_stream(
                                         ),
                                         retry_budget_fn=_resolve_hook("_total_retry_budget_seconds", _total_retry_budget_seconds),
                                         early_aborted_tool_amnesia=early_aborted_tool_amnesia,
+                                        require_tool_call=require_tool_call,
                                     )
                                     if failure_decision is not None:
                                         if failure_decision.retry_kind == "completed_failure":

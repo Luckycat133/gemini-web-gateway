@@ -416,4 +416,65 @@ def test_tool_amnesia_detects_declared_tool_and_local_tool_execution_refusals() 
     )
     assert _is_tool_amnesia_refusal(reply_local_exec, allowed_tools={"Edit", "Write", "Bash"}) is True
 
+    reply_schema_not_exposed = (
+        "I cannot directly inspect or edit the files in `/Users/jack/Documents/DevProjects/gemini-web-gateway` "
+        "here because the client-side tool declarations (`Read`, `Edit`, `Write`, `Bash`) are not exposed "
+        "in this environment's callable tool schema."
+    )
+    assert _is_tool_amnesia_refusal(reply_schema_not_exposed, allowed_tools={"Read", "Edit", "Write", "Bash"}) is True
+
+
+def test_forced_tool_choice_deterministically_retries_on_zero_tool_calls() -> None:
+    from types import SimpleNamespace
+    from gemini_web_gateway.concurrency import _ConcurrencyLimiter
+    from gemini_web_gateway.stream_outcome import evaluate_completed_attempt_failure
+
+    limiter = _ConcurrencyLimiter(max_concurrent=2)
+    decision = evaluate_completed_attempt_failure(
+        candidate_visible="Here is a plain text plan instead of calling any tool.",
+        allowed_tools={"shell"},
+        tool_calls=[],
+        saved_images=[],
+        downstream_emitted=False,
+        use_ps=True,
+        final_response=SimpleNamespace(is_final=True, images=[]),
+        limiter=limiter,
+        endpoint="/v1/responses",
+        model="neon",
+        upstream_timeout=60.0,
+        started=0.0,
+        slot_acquired_at=0.0,
+        completed_failure_retries=0,
+        canned_refusal_retries=0,
+        backoff_schedule=(1.0,),
+        retry_budget_fn=lambda _t: 60.0,
+        require_tool_call=True,
+    )
+    assert decision is not None
+    assert decision.retry_kind == "tool_amnesia"
+
+
+def test_build_live_advertised_models_filters_by_account_tier() -> None:
+    from types import SimpleNamespace
+    from gemini_webapi.constants import AccountStatus
+    from gemini_web_gateway.models_catalog import build_live_advertised_models
+
+    def _client(tier_id: int, label: str):
+        return SimpleNamespace(
+            account_status=AccountStatus.AVAILABLE,
+            usage_info={"tier": {"id": tier_id, "label": label}},
+            _running=False,
+        )
+
+    free_ids = [m["id"] for m in build_live_advertised_models(_client(1, "FREE"))]
+    assert free_ids == ["gemini-4-auto"]
+
+    pro_ids = [m["id"] for m in build_live_advertised_models(_client(2, "PRO"))]
+    assert "gemini-4-neon" in pro_ids
+    assert "gemini-4-carbon" not in pro_ids
+
+    ultra_ids = [m["id"] for m in build_live_advertised_models(_client(3, "ULTRA"))]
+    assert set(ultra_ids) >= {"gemini-4-auto", "gemini-4-helium", "gemini-4-neon", "gemini-4-carbon"}
+
+
 
