@@ -337,7 +337,7 @@ def _format_tool_args_str(raw_args: Any) -> str:
 
 
 def _format_custom_tool_input_str(raw_input: Any) -> str:
-    if isinstance(raw_input, Mapping) and "input" in raw_input:
+    if isinstance(raw_input, Mapping) and len(raw_input) == 1 and "input" in raw_input:
         inner = raw_input["input"]
         return inner if isinstance(inner, str) else json.dumps(inner, ensure_ascii=False)
     return _format_tool_args_str(raw_input)

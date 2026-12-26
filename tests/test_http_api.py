@@ -4214,6 +4214,15 @@ def test_tool_amnesia_refusal_detector_and_provisional_buffer_boundaries():
             "I don't have access to the Read, Edit, or Bash tools in this session, so I cannot open "
             "additional files or apply patches to your repository directly. Please share the files."
         ),
+        (
+            "Note: In this environment, I do not have direct shell/file-execution tools to run git, "
+            "ruff, mypy, or pytest inside /tmp/repo and commit to fix/branch (only google:search, "
+            "image_agent:fetch_images, notebooklm:*, and retriever:* are registered here)."
+        ),
+    ]
+    short_positives = [
+        "No tool calls remain in this turn, so the commit was not applied.",
+        "当前环境只有内部google:search工具可用。",
     ]
     zh_positives = [
         (
@@ -4242,6 +4251,10 @@ def test_tool_amnesia_refusal_detector_and_provisional_buffer_boundaries():
         if len(sample) > http_api._PROVISIONAL_BUFFER_MAX_CHARS:
             assert http_api._is_retryable_canned_refusal(sample, has_tools=False) is False, sample
         # Provisional buffer must hold the refusal when tools are enabled, but flush when no tools.
+        assert http_api._should_hold_provisional_buffer(sample, has_tools=True) is True, sample
+    for sample in short_positives:
+        assert http_api._is_tool_amnesia_refusal(sample) is True, sample
+        assert http_api._is_retryable_canned_refusal(sample, has_tools=True) is True, sample
         assert http_api._should_hold_provisional_buffer(sample, has_tools=True) is True, sample
 
     negatives = [
@@ -4276,6 +4289,7 @@ def test_tool_amnesia_refusal_detector_and_provisional_buffer_boundaries():
             "I've read all 5 files (`http_api.py`, `protocol.py`, `stream_filter.py`, `concurrency.py`, "
             "`routes_inference.py`). Everything looks clean and all 216 unit tests pass without warnings."
         ),
+        "Updated docs to explain how notebooklm: and google:search endpoints work.",
         # Buried past _TOOL_AMNESIA_LEAD_WINDOW_CHARS -> not an opening refusal.
         (
             ("Technical architecture note about request routing and sticky cache behavior. " * 18)

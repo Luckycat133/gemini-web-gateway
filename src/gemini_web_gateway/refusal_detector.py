@@ -112,6 +112,8 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|\blocal\s+tool\s+execution(?:\s*\([^)\n]{1,60}\))?\s+(?:is|was)\s+(?:not\s+available|unavailable|disabled)\b"
     r"|\b(?:this|my)\s+(?:current\s+)?(?:environment|session|interface)\s+(?:does\s+not|doesn['’]t)\s+"
     r"(?:have|provide|support|include)\s+(?:access\s+to\s+)?(?:your\s+|the\s+)?(?:local\s+)?(?:file[- ]?system|files?|tools?|shell|bash|terminal)\b"
+    r"|\bonly\s+(?:google:search|image_agent:fetch_images|notebooklm:|retriever:)[^.!?\n]{0,120}(?:registered|available|exposed|enabled)"
+    r"|\bno\s+tool\s+calls?\s+(?:remain|left|available)\s+in\s+this\s+(?:turn|session|environment)\b"
     r")",
     re.IGNORECASE,
 )

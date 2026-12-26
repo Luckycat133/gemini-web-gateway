@@ -622,6 +622,7 @@ def test_responses_custom_tool_call_and_namespace_expansion(monkeypatch) -> None
         _build_responses_output,
         _extract_custom_tool_names,
         _extract_responses_tools,
+        _format_custom_tool_input_str,
     )
 
     body = {
@@ -644,14 +645,25 @@ def test_responses_custom_tool_call_and_namespace_expansion(monkeypatch) -> None
                         "description": "Apply a unified patch",
                     },
                 ],
-            }
+            },
+            {
+                "type": "custom",
+                "name": "top_level_patch",
+                "description": "Top-level custom tool",
+            },
         ],
     }
 
     tools, _choice = _extract_responses_tools(body)
-    assert [t["name"] for t in tools] == ["exec_command", "apply_patch"]
+    assert [t["name"] for t in tools] == ["exec_command", "apply_patch", "top_level_patch"]
     custom_names = _extract_custom_tool_names(body)
-    assert custom_names == {"apply_patch"}
+    assert custom_names == {"apply_patch", "top_level_patch"}
+
+    assert _format_custom_tool_input_str({"input": "x"}) == "x"
+    assert json.loads(_format_custom_tool_input_str({"input": "x", "mode": "strict"})) == {
+        "input": "x",
+        "mode": "strict",
+    }
 
     non_stream_out = _build_responses_output(
         text="",
@@ -678,13 +690,20 @@ def test_responses_custom_tool_call_and_namespace_expansion(monkeypatch) -> None
     client = TestClient(http_api.create_app())
     sresp = client.post("/v1/responses", json={**body, "stream": True})
     assert sresp.status_code == 200
+    events = _parse_sse_events(sresp.text)
+    added_items = [
+        payload["item"]
+        for event_name, payload in events
+        if event_name == "response.output_item.added" and isinstance(payload, dict) and isinstance(payload.get("item"), dict)
+    ]
+    fn_added = next(item for item in added_items if item.get("type") == "function_call")
+    custom_added = next(item for item in added_items if item.get("type") == "custom_tool_call")
+    assert fn_added["status"] == "in_progress"
+    assert fn_added["arguments"] == ""
+    assert custom_added["status"] == "in_progress"
+    assert custom_added["input"] == ""
     assert "event: response.function_call_arguments.done" in sresp.text
     assert "event: response.custom_tool_call_input.delta" in sresp.text
     assert "event: response.custom_tool_call_input.done" in sresp.text
     assert '"type": "custom_tool_call"' in sresp.text
     assert "*** Begin Patch" in sresp.text
-
-
-
-
-
