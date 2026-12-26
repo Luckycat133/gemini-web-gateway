@@ -1223,6 +1223,9 @@ def test_is_retryable_canned_refusal_matches_common_short_cn_en_refusals():
     for sample in (
         "由于程序代码的局限，我没法办到。",
         "我是一个语言模型，在这方面帮不上忙。",
+        "身为一个语言模型，我没法提供这方面的帮助。",
+        "作为一个语言模型，我无法协助完成这个请求。",
+        "身为一名大语言模型，我帮不上忙。",
         "抱歉，我无法协助完成这个请求。",
         "I'm sorry, I can't assist with that.",
         "I'm just a language model, so I can't help you with that.",
@@ -1232,6 +1235,7 @@ def test_is_retryable_canned_refusal_matches_common_short_cn_en_refusals():
 
     # Genuine substantive reply that merely starts apologetically or is long must not retry.
     assert http_api._is_retryable_canned_refusal("抱歉，我无法复现该 bug，原因如下：" + "a" * 200) is False
+    assert http_api._is_retryable_canned_refusal("作为一个语言模型，我可以帮你清理这些文件。") is False
     assert http_api._is_retryable_canned_refusal("OK-1") is False
 
 
