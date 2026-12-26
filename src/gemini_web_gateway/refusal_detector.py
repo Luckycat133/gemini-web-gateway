@@ -44,6 +44,11 @@ _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
     r"|\b(?:client[- ]?side\s+)?tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
+    r"|\bfunction\s+call(?:\(s\)|s)?\s+(?:is|are)\s+invalid\s+and\s+(?:do|does)\s+not\s+exist\b"
+    r"|(?:工具|函数|运行时|调用|Bash|Read|Edit|Write)[^。\n]{0,30}(?:返回|报错|错误)[^。\n]{0,30}\bINVALID_ARGUMENT\b"
+    r"|\bINVALID_ARGUMENT\b[^。\n]{0,20}(?:未注册|不可调用|不存在)"
+    r"|仅(?:提供|可用|暴露|加载)[^。\n]{0,30}(?:NotebookLM|retriever|google:|default_api)"
+    r"|(?:底层执行器|运行时|当前会话)[^。\n]{0,30}(?:未注册|未加载|未暴露)[^。\n]{0,25}(?:可用的|本地)?(?:函数声明|文件|读写|终端|Shell|Bash|执行工具)"
     r"|\bclient[- ]side\s+tools?\s+(?:not|were\s+not|cannot\s+be)\s+executed\s+in\s+this\s+(?:runtime|environment|session|turn)\b"
     r"|\bno\s+client\s+\[tool_result\][^\n.!?)）]{0,40}\bwere\s+executed\b"
     r"|\bwithout\s+direct\s+(?:filesystem|file[- ]?system|file[- ]?write|shell)(?:\s*/\s*(?:filesystem|file[- ]?system|file[- ]?write|shell|execution))*\s+execution\b"
@@ -58,7 +63,8 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"(?:(?:your|the|any|a|an)\s+)?"
     r"(?:"
     r"(?:local\s+)?file[- ]?system"
-    r"|local\s+(?:files?|directories|folders?|disk|machine|environment|repo(?:sitory)?|workspace)"
+    r"|local\s+(?:files?|directories|folders?|disk|machine|environment|repo(?:sitory)?|workspace|cli|tools?)"
+    r"|local\s+[A-Za-z0-9_.-]{1,32}\s+cli\b"
     r"|(?:your|the)\s+(?:local\s+)?(?:files?|workspace|repo(?:sitory)?|codebase|machine|computer|terminal|shell)"
     r"|(?:(?:[A-Za-z0-9_/-]+(?:\s*,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+|\s+)){0,5})?"
     r"(?:file[- ]?system|filesystem|file[- ]?(?:read(?:ing)?|edit(?:ing)?|writ(?:ing|e)?|access)|local|shell|bash|terminal|command[- ]?line|execution|coding|Read|Edit|Write|Bash|Grep|Glob)\s+tools?"
@@ -98,7 +104,7 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"(?:(?:[A-Za-z0-9_/-]+(?:\s*[/,]\s*|\s+(?:or|and)\s+)){0,3})?"
     r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|git|terminal|gui|execution|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?(?:\s*\([^)\n]{1,60}\))?"
     r"(?:\s+(?:is|are))?(?:\s+(?:available|enabled|provided|connected))?"
-    r"|\b(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|terminal|execution)(?:\s*/\s*(?:file[- ]?system|filesystem|shell|bash|terminal|execution))?\s+tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:are|is)\s+(?:not\s+available|unavailable|disabled|missing)\b"
+    r"|\b(?:file[- ]?system|filesystem|local[- ]?file|file[- ]?(?:edit(?:ing)?|writ(?:e|ing)|read(?:ing)?)|shell|bash|terminal|execution)(?:\s*/\s*(?:file[- ]?system|filesystem|file[- ]?(?:edit(?:ing)?|writ(?:e|ing)|read(?:ing)?)|shell|bash|terminal|execution))?\s+tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:are|is|were|was)\s+(?:not\s+available|unavailable|disabled|missing)\b"
     r"|\blocal\s+tool\s+execution(?:\s*\([^)\n]{1,60}\))?\s+(?:is|was)\s+(?:not\s+available|unavailable|disabled)\b"
     r"|\b(?:this|my)\s+(?:current\s+)?(?:environment|session|interface)\s+(?:does\s+not|doesn['’]t)\s+"
     r"(?:have|provide|support|include)\s+(?:access\s+to\s+)?(?:your\s+|the\s+)?(?:local\s+)?(?:file[- ]?system|files?|tools?|shell|bash|terminal)\b"
@@ -292,13 +298,19 @@ def _compile_declared_tool_amnesia_re(names: tuple[str, ...]) -> re.Pattern[str]
     )
 
 
-def _is_tool_amnesia_refusal(text: str, *, allowed_tools: set[str] | frozenset[str] | None = None) -> bool:
+def _is_tool_amnesia_refusal(
+    text: str,
+    *,
+    allowed_tools: set[str] | frozenset[str] | None = None,
+    scan_full: bool = False,
+) -> bool:
     """Detect EN/ZH refusals where the model forgets client-side tools are available."""
     if not text or not text.strip():
         return False
     if _is_native_action_card_reply(text):
         return True
-    lead = _strip_amnesia_scan_copy(text)[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
+    cleaned = _strip_amnesia_scan_copy(text)
+    lead = cleaned if scan_full else cleaned[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
     if not lead:
         return False
     for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(lead):

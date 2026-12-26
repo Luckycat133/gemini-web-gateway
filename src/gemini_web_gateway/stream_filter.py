@@ -436,6 +436,13 @@ class _StreamTagFilter:
                     self._buf = self._buf[max(1, consumed):]
                     continue
 
+            if self._allowed_tools and not self._in_code_fence and lower.startswith("<stop_after_tool_use>"):
+                if self._last_was_stripped_tag:
+                    consumed = self._skip_surrounding_blank_lines(len("<stop_after_tool_use>"))
+                    self._pending_ws = ""
+                    self._buf = self._buf[max(1, consumed):]
+                    continue
+
             if self._allowed_tools and not self._in_code_fence and self._buf.startswith("{"):
                 consumed, parsed_events = self._consume_orphan_tool_call(final=final)
                 if consumed is None:
@@ -483,7 +490,7 @@ class _StreamTagFilter:
             [] if self._in_code_fence else ["<followup", "<elicitationsgroup", "<templatewidget", "<image"]
         )
         prefixes = (
-            [*ui_prefixes, "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]"]
+            [*ui_prefixes, "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]", "<stop_after_tool_use>"]
             if self._allowed_tools
             else ui_prefixes
         )
@@ -605,16 +612,16 @@ class _StreamTagFilter:
                 if final:
                     next_open = self._find_next_tool_call_open(lower_buf, open_end)
                     if next_open >= 0 and (first_close_idx < 0 or next_open < first_close_idx):
-                        parsed_before = self._parse_tool_call_json(self._buf[open_end:next_open])
-                        if parsed_before is not None:
-                            return next_open, [("tool_use", parsed_before)]
+                        parsed_before = self._parse_tool_calls(self._buf[open_end:next_open])
+                        if parsed_before:
+                            return next_open, [("tool_use", c) for c in parsed_before]
                         return next_open, [("text", self._buf[:next_open])]
                     if first_close_idx >= 0:
                         end_idx = first_close_idx + first_close_len
                         return end_idx, [("text", self._buf[:end_idx])]
-                    parsed_eof = self._parse_tool_call_json(self._buf[open_end:])
-                    if parsed_eof is not None:
-                        return len(self._buf), [("tool_use", parsed_eof)]
+                    parsed_eof = self._parse_tool_calls(self._buf[open_end:])
+                    if parsed_eof:
+                        return len(self._buf), [("tool_use", c) for c in parsed_eof]
                     raw = self._buf
                     return len(raw), [("text", raw)]
                 return None, []
@@ -622,16 +629,16 @@ class _StreamTagFilter:
                 first_close_idx = close_idx
                 first_close_len = close_len
             end_idx = close_idx + close_len
-            parsed = self._parse_tool_call_json(self._buf[open_end:close_idx])
-            if parsed is not None:
-                return self._skip_surrounding_blank_lines(end_idx), [("tool_use", parsed)]
+            parsed_calls = self._parse_tool_calls(self._buf[open_end:close_idx])
+            if parsed_calls:
+                return self._skip_surrounding_blank_lines(end_idx), [("tool_use", c) for c in parsed_calls]
             # If the model forgot </tool_call> on the first call and started another <tool_call>/[tool_call]
             # before this closing tag, try parsing up to the next open tag so neither call is lost.
             next_open = self._find_next_tool_call_open(lower_buf, open_end)
             if 0 <= next_open < close_idx:
-                parsed_before = self._parse_tool_call_json(self._buf[open_end:next_open])
-                if parsed_before is not None:
-                    return next_open, [("tool_use", parsed_before)]
+                parsed_before = self._parse_tool_calls(self._buf[open_end:next_open])
+                if parsed_before:
+                    return next_open, [("tool_use", c) for c in parsed_before]
             search_from = end_idx
 
     def _skip_surrounding_blank_lines(self, pos: int) -> int:
@@ -689,28 +696,7 @@ class _StreamTagFilter:
             return {k: cls._unwrap_self_links(v) for k, v in value.items()}
         return value
 
-    def _parse_tool_call_json(self, inner: str) -> dict[str, Any] | None:
-        candidate = inner.strip()
-        if candidate.startswith("```"):
-            first_nl = candidate.find("\n")
-            if first_nl >= 0:
-                candidate = candidate[first_nl + 1 :]
-            if candidate.rstrip().endswith("```"):
-                candidate = candidate.rstrip()[:-3].strip()
-        cleaned = self._CITE_MARKER_RE.sub("", candidate).strip()
-        payload = self._try_load_json_dict(cleaned)
-        if payload is None:
-            unlinked = self._unwrap_self_links(cleaned)
-            if unlinked != cleaned:
-                payload = self._try_load_json_dict(unlinked)
-                cleaned = unlinked
-        if payload is None:
-            first_brace = cleaned.find("{")
-            last_brace = cleaned.rfind("}")
-            if first_brace >= 0 and last_brace > first_brace:
-                payload = self._try_load_json_dict(cleaned[first_brace : last_brace + 1])
-        if payload is None:
-            return self._parse_tool_call_xml(cleaned)
+    def _build_tool_use_from_dict(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         name = str(payload.get("name") or "").strip()
         if name not in self._allowed_tools:
             return None
@@ -730,6 +716,108 @@ class _StreamTagFilter:
             "name": name,
             "input": self._unwrap_self_links(raw_args),
         }
+
+    def _clean_tool_call_inner(self, inner: str) -> str:
+        candidate = inner.strip()
+        if candidate.startswith("```"):
+            first_nl = candidate.find("\n")
+            if first_nl >= 0:
+                candidate = candidate[first_nl + 1 :]
+            if candidate.rstrip().endswith("```"):
+                candidate = candidate.rstrip()[:-3].strip()
+        return self._CITE_MARKER_RE.sub("", candidate).strip()
+
+    def _parse_tool_calls(self, inner: str) -> list[dict[str, Any]]:
+        """Parse 1..N tool calls from `<tool_call>...</tool_call>` (single object, JSON array, or NDJSON)."""
+        single = self._parse_tool_call_json(inner)
+        if single is not None:
+            return [single]
+
+        cleaned = self._clean_tool_call_inner(inner)
+        if not cleaned:
+            return []
+        candidates = [cleaned]
+        unlinked = self._unwrap_self_links(cleaned)
+        if unlinked != cleaned:
+            candidates.append(unlinked)
+        repaired_cleaned = self._repair_hex_escapes(cleaned)
+        if repaired_cleaned not in candidates:
+            candidates.append(repaired_cleaned)
+        if unlinked != cleaned:
+            repaired_unlinked = self._repair_hex_escapes(unlinked)
+            if repaired_unlinked not in candidates:
+                candidates.append(repaired_unlinked)
+
+        for text in candidates:
+            # 1. JSON array of tool calls: [{"name": ...}, {"name": ...}]
+            if text.startswith("["):
+                for strict in (True, False):
+                    try:
+                        loaded = json.loads(text, strict=strict)
+                    except Exception:
+                        continue
+                    if isinstance(loaded, list):
+                        built = [
+                            item
+                            for entry in loaded
+                            if isinstance(entry, dict)
+                            and (item := self._build_tool_use_from_dict(entry)) is not None
+                        ]
+                        if built:
+                            return built
+
+            # 2. Multi-object NDJSON / concatenated objects inside one <tool_call>...</tool_call>
+            first_brace = text.find("{")
+            if first_brace < 0:
+                continue
+            for strict in (True, False):
+                decoder = json.JSONDecoder(strict=strict)
+                pos = first_brace
+                n = len(text)
+                calls: list[dict[str, Any]] = []
+                parsed_all = True
+                while pos < n:
+                    while pos < n and text[pos] in " \t\r\n,;":
+                        pos += 1
+                    if pos >= n:
+                        break
+                    if text[pos] != "{":
+                        parsed_all = False
+                        break
+                    try:
+                        obj, next_pos = decoder.raw_decode(text, pos)
+                    except json.JSONDecodeError:
+                        parsed_all = False
+                        break
+                    if not isinstance(obj, dict):
+                        parsed_all = False
+                        break
+                    built = self._build_tool_use_from_dict(obj)
+                    if built is None:
+                        parsed_all = False
+                        break
+                    calls.append(built)
+                    pos = next_pos
+                if calls and parsed_all:
+                    return calls
+        return []
+
+    def _parse_tool_call_json(self, inner: str) -> dict[str, Any] | None:
+        cleaned = self._clean_tool_call_inner(inner)
+        payload = self._try_load_json_dict(cleaned)
+        if payload is None:
+            unlinked = self._unwrap_self_links(cleaned)
+            if unlinked != cleaned:
+                payload = self._try_load_json_dict(unlinked)
+                cleaned = unlinked
+        if payload is None:
+            first_brace = cleaned.find("{")
+            last_brace = cleaned.rfind("}")
+            if first_brace >= 0 and last_brace > first_brace:
+                payload = self._try_load_json_dict(cleaned[first_brace : last_brace + 1])
+        if payload is None:
+            return self._parse_tool_call_xml(cleaned)
+        return self._build_tool_use_from_dict(payload)
 
     def _parse_tool_call_xml(self, candidate: str) -> dict[str, Any] | None:
         """Accept fallback <function=Name><parameter=k>v</parameter></function> tool calls."""

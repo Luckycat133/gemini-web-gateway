@@ -463,12 +463,12 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         return ""
     lines = [
         "Output Protocol (Client-Side Tool Execution):",
-        "My local client parses raw `<tool_call>` JSON blocks from your reply, runs them locally, and returns `[tool_result:...]` next turn. Format (no markdown code fences):",
+        "Write `<tool_call>` JSON blocks as PLAIN TEXT in your reply (no fences, one JSON object per block); my local client executes them and returns `[tool_result:...]` next turn:",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": { ... }}',
         "</tool_call>",
-        "- Emit `<tool_call>` block(s) directly and stop for `[tool_result:...]` (multiple blocks run in parallel; never invent `[tool_result:...]`).",
-        "- Use only listed tool names via `<tool_call>`; do not call built-in Gemini tools/extensions (e.g. `default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`).",
+        "- Emit plain-text `<tool_call>` block(s) and stop for `[tool_result:...]` (never invent `[tool_result:...]`).",
+        "- Never call native function APIs or built-in Gemini tools/extensions (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`; client tools are not in the server registry).",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: Output at least one `<tool_call>` block from the list below in this reply.")
@@ -486,8 +486,8 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f'(Client parser active for tools: {names}. Emit raw `<tool_call>{{"name":"<tool_name>","arguments":{{...}}}}</tool_call>` '
-        "blocks directly (no fences) and stop for `[tool_result:...]`; "
+        f'(Client parser active for tools: {names}. Write plain-text `<tool_call>{{"name":"<tool_name>","arguments":{{...}}}}</tool_call>` '
+        "(one object/block, no fences) and stop for `[tool_result:...]`; "
         "do not call built-in Gemini tools/extensions.)"
     )
 

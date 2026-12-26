@@ -47,8 +47,8 @@ def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
     return (
         "\n\n[Protocol Reminder: Do NOT invoke native/built-in function declarations "
         "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`). "
-        "Emit client tools directly as raw `<tool_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</tool_call>` "
-        f"blocks. Available client tools: {names}.]"
+        "Write PLAIN TEXT `<tool_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</tool_call>` "
+        f"(1 JSON/block). Available client tools: {names}.]"
     )
 
 

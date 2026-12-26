@@ -658,10 +658,23 @@ async def _execute_gemini_stream(
                                                 if use_ps
                                                 else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
                                             )
-                                            if _has_unquoted_native_notebook_url(candidate_visible) or _is_native_action_card_reply(candidate_visible):
+                                            late_tool_amnesia = (
+                                                bool(allowed_tools)
+                                                and not tool_calls
+                                                and _is_tool_amnesia_refusal(
+                                                    candidate_visible,
+                                                    allowed_tools=allowed_tools,
+                                                    scan_full=True,
+                                                )
+                                            )
+                                            if (
+                                                _has_unquoted_native_notebook_url(candidate_visible)
+                                                or _is_native_action_card_reply(candidate_visible)
+                                                or late_tool_amnesia
+                                            ):
                                                 logger.warning(
-                                                    "Evicting sticky chat after native Gemini extension/NotebookLM leak endpoint=%s model=%s",
-                                                    endpoint, model,
+                                                    "Evicting sticky chat after native Gemini leak or late tool amnesia endpoint=%s model=%s late_amnesia=%s",
+                                                    endpoint, model, late_tool_amnesia,
                                                 )
                                                 await _discard_attempt_chat(active_chat, final_response)
                                                 if prev_cid:
