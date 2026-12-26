@@ -163,7 +163,7 @@ async def _collect_events_with_disconnect(
     collected: list[tuple[str, Any]] = []
 
     async def _consume() -> None:
-        async with aclosing(events) as stream:
+        async with aclosing(events) as stream:  # type: ignore[type-var]
             async for item in stream:
                 collected.append(item)
 
@@ -707,7 +707,7 @@ class _ConcurrencyLimiter:
                     model_sem.acquire(),
                     deadline=deadline,
                     is_disconnected=is_disconnected,
-                    on_cancel_result=lambda _res, sem=model_sem: sem.release(),
+                    on_cancel_result=(lambda _res: model_sem.release() if model_sem is not None else None) if model_sem is not None else None,
                 )
                 model_sem_acquired = True
             slot_id = await _await_or_disconnect(

@@ -777,7 +777,7 @@ class _StreamTagFilter:
                 decoder = json.JSONDecoder(strict=strict)
                 pos = first_brace
                 n = len(text)
-                calls: list[dict[str, Any]] = []
+                calls: list[Any] = []
                 parsed_all = True
                 while pos < n:
                     while pos < n and text[pos] in " \t\r\n,;":
@@ -795,7 +795,7 @@ class _StreamTagFilter:
                     if not isinstance(obj, dict):
                         parsed_all = False
                         break
-                    built = self._build_tool_use_from_dict(obj)
+                    built = self._build_tool_use_from_dict(obj)  # type: ignore[assignment,no-redef]
                     if built is None:
                         parsed_all = False
                         break
@@ -962,7 +962,7 @@ async def _iter_with_keepalive(
 
     async def _producer() -> None:
         try:
-            async with aclosing(events) as stream:
+            async with aclosing(events) as stream:  # type: ignore[type-var]
                 async for item in stream:
                     await queue.put(("event", item))
             await queue.put(("eof", None))

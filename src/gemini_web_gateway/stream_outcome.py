@@ -355,8 +355,9 @@ def log_request_outcome(
         )
         return
     if error is not None:
+        err_exc = error if isinstance(error, Exception) else Exception(str(error))
         status_code, err_type, _msg, _hdrs = _api_error_response_parts(
-            error, anthropic=(endpoint == "/v1/messages")
+            err_exc, anthropic=(endpoint == "/v1/messages")
         )
         err_name = err_type or type(error).__name__
         logger.warning(
@@ -471,8 +472,9 @@ def record_stream_telemetry(
             retry_reason=last_retry_reason,
         )
     elif error is not None:
+        err_exc = error if isinstance(error, Exception) else Exception(str(error))
         status_code, err_type, _msg, _hdrs = _api_error_response_parts(
-            error, anthropic=(endpoint == "/v1/messages")
+            err_exc, anthropic=(endpoint == "/v1/messages")
         )
         record = request_record_cls(
             id=ticket_id,
