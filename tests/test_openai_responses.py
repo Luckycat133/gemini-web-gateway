@@ -69,6 +69,10 @@ def test_build_codex_model_catalog_orders_neon_first() -> None:
     assert models[2]["supported_reasoning_levels"] == [{"effort": "low", "description": "Fast responses with lighter reasoning"}]
     assert models[0]["visibility"] == "list"
     assert models[0]["supported_in_api"] is True
+    assert models[0]["include_skills_usage_instructions"] is True
+    assert models[0]["include_plugin_usage_instructions"] is True
+    assert models[0]["include_apps_usage_instructions"] is True
+    assert models[0]["multi_agent_version"] == "v2"
 
 
 def test_responses_endpoint_non_stream_and_stream_and_codex_models(monkeypatch: pytest.MonkeyPatch) -> None:
