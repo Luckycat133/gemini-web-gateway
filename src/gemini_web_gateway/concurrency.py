@@ -558,8 +558,10 @@ class _ConcurrencyLimiter:
             self._rejected += 1
             raise _GatewayOverloadedError()
         tmod = _time_mod()
-        self._queued += 1
         ticket_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+        if ticket_id in self._entries:
+            raise ValueError(f"Duplicate reservation ticket_id: {ticket_id}")
+        self._queued += 1
         self._entries[ticket_id] = QueueEntry(
             id=ticket_id,
             endpoint=endpoint,

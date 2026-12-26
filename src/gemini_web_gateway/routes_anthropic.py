@@ -27,6 +27,7 @@ from .concurrency import (
 from .protocol import (
     _anthropic_sse,
     _estimate_tokens,
+    _estimate_tool_call_tokens,
     _extract_tools,
     _format_tools_instructions,
     _prepare_conversation,
@@ -205,6 +206,8 @@ def build_anthropic_routes(
                     out_text = ""
                     tool_count = 0
                     tool_arg_chars = 0
+                    thinking_tokens = 0
+                    tool_tokens = 0
                     keepalive_fn = http_api_attr("_iter_with_keepalive", _iter_with_keepalive)
                     async for kind, payload in keepalive_fn(events):
                         if kind == "keepalive":
@@ -217,6 +220,7 @@ def build_anthropic_routes(
                                     "index": block_idx,
                                     "content_block": {"type": "thinking", "thinking": ""},
                                 })
+                            thinking_tokens += _estimate_tokens(str(payload))
                             yield _anthropic_sse("content_block_delta", {
                                 "type": "content_block_delta",
                                 "index": block_idx,
@@ -265,6 +269,7 @@ def build_anthropic_routes(
                             tool_count += 1
                             args_json = json.dumps(payload["input"], ensure_ascii=False)
                             tool_arg_chars += len(args_json)
+                            tool_tokens += _estimate_tool_call_tokens(str(payload.get("name") or ""), args_json)
                             yield _anthropic_sse("content_block_start", {
                                 "type": "content_block_start",
                                 "index": tool_idx,
@@ -301,7 +306,7 @@ def build_anthropic_routes(
                     if text_open:
                         yield _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": text_idx})
                     stop_reason = "tool_use" if tool_count > 0 else "end_turn"
-                    total_out_tokens = _estimate_tokens(out_text) + max(0, (tool_arg_chars + 3) // 4)
+                    total_out_tokens = thinking_tokens + _estimate_tokens(out_text) + tool_tokens
                     yield _anthropic_sse("message_delta", {
                         "type": "message_delta",
                         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
@@ -366,12 +371,15 @@ def build_anthropic_routes(
         raw_done_tools = done_info.get("tool_calls")
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
         raw_done_blocks = done_info.get("blocks")
-        done_tool_jsons: list[str] = []
+        done_tool_calls: list[tuple[str, str]] = []
         if isinstance(raw_done_blocks, list) and raw_done_blocks:
             content_blocks.extend(raw_done_blocks)
             for block in raw_done_blocks:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    done_tool_jsons.append(json.dumps(block.get("input", {}), ensure_ascii=False))
+                    done_tool_calls.append((
+                        str(block.get("name") or ""),
+                        json.dumps(block.get("input", {}), ensure_ascii=False),
+                    ))
         else:
             if final_text or not done_tools:
                 content_blocks.append({"type": "text", "text": final_text})
@@ -382,10 +390,16 @@ def build_anthropic_routes(
                     "name": call["name"],
                     "input": call["input"],
                 })
-                done_tool_jsons.append(json.dumps(call["input"], ensure_ascii=False))
+                done_tool_calls.append((
+                    str(call.get("name") or ""),
+                    json.dumps(call["input"], ensure_ascii=False),
+                ))
         stop_reason = "tool_use" if done_tools else "end_turn"
-        out_tokens = _estimate_tokens(final_text) + sum(
-            _estimate_tokens(args_json) for args_json in done_tool_jsons
+        thinking_text = "".join(thinking_buf)
+        out_tokens = (
+            _estimate_tokens(thinking_text)
+            + _estimate_tokens(final_text)
+            + sum(_estimate_tool_call_tokens(name, args_json) for name, args_json in done_tool_calls)
         )
         return JSONResponse(
             {
@@ -403,5 +417,7 @@ def build_anthropic_routes(
 
     return [
         Route("/v1/messages/count_tokens", count_tokens, methods=["POST"]),
+        Route("/messages/count_tokens", count_tokens, methods=["POST"]),
         Route("/v1/messages", anthropic_messages, methods=["POST"]),
+        Route("/messages", anthropic_messages, methods=["POST"]),
     ]

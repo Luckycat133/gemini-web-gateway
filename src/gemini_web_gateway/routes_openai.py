@@ -26,6 +26,7 @@ from .concurrency import (
 )
 from .protocol import (
     _estimate_tokens,
+    _estimate_tool_call_tokens,
     _extract_tools,
     _format_tools_instructions,
     _openai_sse,
@@ -155,12 +156,14 @@ def build_openai_routes(
                     })
                     tool_idx = 0
                     out_text = ""
-                    tool_arg_chars = 0
+                    reasoning_text = ""
+                    tool_calls_est: list[tuple[str, str]] = []
                     keepalive_fn = http_api_attr("_iter_with_keepalive", _iter_with_keepalive)
                     async for kind, payload in keepalive_fn(events):
                         if kind == "keepalive":
                             yield b": keepalive\n\n"
                         elif kind == "thinking":
+                            reasoning_text += str(payload)
                             yield _openai_sse({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -179,7 +182,7 @@ def build_openai_routes(
                             })
                         elif kind == "tool_use":
                             args_str = json.dumps(payload["input"], ensure_ascii=False)
-                            tool_arg_chars += len(args_str)
+                            tool_calls_est.append((str(payload.get("name") or ""), args_str))
                             yield _openai_sse({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -208,7 +211,12 @@ def build_openai_routes(
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                     })
                     if include_usage:
-                        comp_tokens = _estimate_tokens(out_text) + max(0, (tool_arg_chars + 3) // 4)
+                        reasoning_tokens = _estimate_tokens(reasoning_text)
+                        comp_tokens = (
+                            reasoning_tokens
+                            + _estimate_tokens(out_text)
+                            + sum(_estimate_tool_call_tokens(name, args_str) for name, args_str in tool_calls_est)
+                        )
                         yield _openai_sse({
                             "id": req_id,
                             "object": "chat.completion.chunk",
@@ -220,6 +228,7 @@ def build_openai_routes(
                                 "completion_tokens": comp_tokens,
                                 "total_tokens": prompt_tokens + comp_tokens,
                                 "prompt_tokens_details": {"cached_tokens": cached_prompt_tokens},
+                                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
                             },
                         })
                     yield _openai_sse("[DONE]")
@@ -234,12 +243,15 @@ def build_openai_routes(
             return StreamingResponse(oai_sse(), media_type="text/event-stream", headers=headers)
 
         done_info: dict[str, Any] = {}
+        thinking_buf: list[str] = []
         collect_fn = http_api_attr("_collect_events_with_disconnect", _collect_events_with_disconnect)
         try:
             for kind, payload in await collect_fn(
                 events, is_disconnected=request.is_disconnected
             ):
-                if kind == "done" and isinstance(payload, dict):
+                if kind == "thinking":
+                    thinking_buf.append(str(payload))
+                elif kind == "done" and isinstance(payload, dict):
                     done_info = payload
         except asyncio.CancelledError:
             return JSONResponse(
@@ -279,6 +291,9 @@ def build_openai_routes(
         raw_done_tools = done_info.get("tool_calls")
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
         message: dict[str, Any] = {"role": "assistant", "content": final_text if (final_text or not done_tools) else None}
+        raw_thinking = done_info.get("thinking")
+        thinking_text = str(raw_thinking) if raw_thinking else "".join(thinking_buf)
+        reasoning_tokens = _estimate_tokens(thinking_text)
         if done_tools:
             serialized_tools: list[tuple[dict[str, Any], str]] = [
                 (call, json.dumps(call.get("input", {}), ensure_ascii=False)) for call in done_tools
@@ -291,11 +306,16 @@ def build_openai_routes(
                 }
                 for call, args_json in serialized_tools
             ]
-            comp_tokens = _estimate_tokens(final_text) + sum(
-                _estimate_tokens(args_json) for _call, args_json in serialized_tools
+            comp_tokens = (
+                reasoning_tokens
+                + _estimate_tokens(final_text)
+                + sum(
+                    _estimate_tool_call_tokens(str(call.get("name") or ""), args_json)
+                    for call, args_json in serialized_tools
+                )
             )
         else:
-            comp_tokens = _estimate_tokens(final_text)
+            comp_tokens = reasoning_tokens + _estimate_tokens(final_text)
         finish_reason = "tool_calls" if done_tools else "stop"
         return JSONResponse(
             {
@@ -309,9 +329,13 @@ def build_openai_routes(
                     "completion_tokens": comp_tokens,
                     "total_tokens": prompt_tokens + comp_tokens,
                     "prompt_tokens_details": {"cached_tokens": cached_prompt_tokens},
+                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
                 },
             },
             headers=headers,
         )
 
-    return [Route("/v1/chat/completions", openai_chat_completions, methods=["POST"])]
+    return [
+        Route("/v1/chat/completions", openai_chat_completions, methods=["POST"]),
+        Route("/chat/completions", openai_chat_completions, methods=["POST"]),
+    ]
