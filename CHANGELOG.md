@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.40 (2026-12-26)
+
+- **Account-Scoped `/v1/quota` TTL Cache, Single-Flight Coalescing & Cooldown Shield (`routes_gateway.py`):**
+  - Cache successful `/v1/quota` responses per active account (default `60s`, configurable via `GEMINI_API_QUOTA_CACHE_SECONDS`, bypassable via `?refresh=1` when not rate-limited) and coalesce concurrent polls through a single-flight lock so Studio's 15s polling reduces upstream `GET_USAGE_INFO` traffic by 75%.
+  - Skip upstream quota probes completely while `ClientManager.is_rate_limited()` or `limiter.abuse_pause_remaining() > 0` (returning same-account stale cached quota or `503` with `rate_limited: true`), pass `wait_on_cooldown=False` when supported, and fall back to same-account cached quota on upstream rate-limit errors.
+
 ## 0.1.39 (2026-12-26)
 
 - **Multi-Object `<tool_call>` Recovery (`stream_filter.py`):**
