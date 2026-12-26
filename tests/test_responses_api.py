@@ -559,5 +559,62 @@ def test_stream_filter_recovers_fenced_json_and_native_dsl_for_allowed_tools_onl
     assert tool_events3[0]["input"] == {"command": "pwd"}
 
 
+def test_stream_filter_parses_multi_object_ndjson_and_array_inside_single_tool_call_and_strips_stop_tag() -> None:
+    from gemini_web_gateway.stream_filter import _StreamTagFilter
+
+    # 1. NDJSON multiple tool objects inside one <tool_call>...</tool_call> followed by <STOP_AFTER_TOOL_USE>
+    ndjson_payload = (
+        "<tool_call>\n"
+        '{"name": "Edit", "arguments": {"file_path": "a.py", "old_string": "x", "new_string": "y"}}\n'
+        '{"name": "Edit", "arguments": {"file_path": "b.py", "old_string": "1", "new_string": "2"}}\n'
+        "</tool_call><STOP_AFTER_TOOL_USE>"
+    )
+    f1 = _StreamTagFilter(allowed_tools={"Edit", "Read"})
+    events1 = f1.feed(ndjson_payload) + f1.finalize()
+    tool_events1 = [p for k, p in events1 if k == "tool_use"]
+    assert [t["input"]["file_path"] for t in tool_events1] == ["a.py", "b.py"]
+    assert not any(k == "text" for k, _ in events1)
+
+    # 2. JSON array of tool calls inside one <tool_call>...</tool_call>
+    arr_payload = (
+        "<tool_call>\n"
+        '[{"name": "Read", "arguments": {"file_path": "a.py"}}, {"name": "Read", "arguments": {"file_path": "b.py"}}]\n'
+        "</tool_call>"
+    )
+    f2 = _StreamTagFilter(allowed_tools={"Read"})
+    events2 = f2.feed(arr_payload) + f2.finalize()
+    tool_events2 = [p for k, p in events2 if k == "tool_use"]
+    assert [t["input"]["file_path"] for t in tool_events2] == ["a.py", "b.py"]
+
+    # 3. Unknown tool name inside multi-object block is rejected cleanly
+    f3 = _StreamTagFilter(allowed_tools={"Read"})
+    events3 = f3.feed('<tool_call>\n{"name": "Read", "arguments": {}}\n{"name": "NotAllowed", "arguments": {}}\n</tool_call>') + f3.finalize()
+    assert not any(k == "tool_use" for k, _ in events3)
+
+
+def test_tool_amnesia_detects_native_invalid_argument_zh_leaks_and_late_scan_full() -> None:
+    from gemini_web_gateway.refusal_detector import _is_tool_amnesia_refusal
+
+    allowed = {"Bash", "Read", "Edit", "Write"}
+    assert _is_tool_amnesia_refusal(
+        "本轮未能执行任何操作：The following function call(s) are invalid and do not exist: Bash, Read. (INVALID_ARGUMENT)",
+        allowed_tools=allowed,
+    )
+    assert _is_tool_amnesia_refusal(
+        "当前工具运行时仅返回 Bash / Read 的 INVALID_ARGUMENT 错误（未注册或不可调用）。",
+        allowed_tools=allowed,
+    )
+    assert _is_tool_amnesia_refusal(
+        "当前会话仅提供 NotebookLM 管理工具与 retriever 工具，未加载本地文件系统读写或终端执行工具。",
+        allowed_tools=allowed,
+    )
+    late_reply = ("Summary of findings. " * 70) + "\nIn this environment, file-editing tools (Edit/Write/Bash) were not available to apply the patch directly."
+    assert not _is_tool_amnesia_refusal(late_reply, allowed_tools=allowed, scan_full=False)
+    assert _is_tool_amnesia_refusal(late_reply, allowed_tools=allowed, scan_full=True)
+    # Normal prose with no refusal stays False
+    assert not _is_tool_amnesia_refusal("All 281 unit tests passed cleanly in 40 seconds.", allowed_tools=allowed, scan_full=True)
+
+
+
 
 

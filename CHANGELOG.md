@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.39 (2026-12-26)
+
+- **Multi-Object `<tool_call>` Recovery (`stream_filter.py`):**
+  - Parse multi-object NDJSON (`{...}\n{...}`) and JSON arrays (`[{...}, {...}]`) emitted inside a single `<tool_call>...</tool_call>` block (fixing dropped parallel `Edit`/`Read` calls) and strip leaked trailing `<STOP_AFTER_TOOL_USE>` tags right after parsed tool calls.
+- **Plain-Text vs Native Function-Call Clarity (`tool_protocol.py`, `stream_outcome.py`):**
+  - Clarified within compact prompt budgets that `<tool_call>` blocks must be written as plain text (one JSON object per block) and never invoked via Gemini's server-side native function-calling registry (which returns `INVALID_ARGUMENT`).
+- **Native-Runtime Refusal Detection & Late Sticky Eviction (`refusal_detector.py`, `stream_runner.py`):**
+  - Detect verbatim Google server `function call(s) are invalid and do not exist`, Chinese `INVALID_ARGUMENT` / `NotebookLM` + `retriever` runtime leaks, and past-tense file-editing tool unavailability; evict poisoned sticky chats when late tool amnesia appears after provisional stream flush.
+
 ## 0.1.38 (2026-12-26)
 
 - **Real-Time TTFT Telemetry (`telemetry.py`, `stream_runner.py`, `stream_outcome.py`):**
