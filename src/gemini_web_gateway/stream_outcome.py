@@ -156,7 +156,8 @@ def evaluate_completed_attempt_failure(
             retry_reason=retry_reason,
             retry_delay=retry_delay,
         )
-    if (can_retry_ps or can_retry_tool_amnesia) and is_canned_refusal and canned_refusal_retries < 2:
+    max_refusal_retries = 2 if is_tool_amnesia else 3
+    if (can_retry_ps or can_retry_tool_amnesia) and is_canned_refusal and canned_refusal_retries < max_refusal_retries:
         next_attempt = canned_refusal_retries + 1
         refusal_kind = "tool_amnesia" if is_tool_amnesia else "canned_refusal"
         if refusal_kind == "canned_refusal" and hasattr(limiter, "note_canned_refusal"):
@@ -168,9 +169,10 @@ def evaluate_completed_attempt_failure(
                 else (1.5 if next_attempt == 1 else 2.5)
             )
         logger.warning(
-            "Retrying %s fresh attempt=%d/2 backoff=%.1fs endpoint=%s model=%s reason=%r",
+            "Retrying %s fresh attempt=%d/%d backoff=%.1fs endpoint=%s model=%s reason=%r",
             refusal_kind,
             next_attempt,
+            max_refusal_retries,
             retry_delay,
             endpoint,
             model,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass
+import asyncio
 import logging
 import os
 from typing import Any
@@ -265,17 +266,23 @@ async def handle_attempt_exception(
             type(error).__name__ == "ProcessSessionEmptyOutputError"
             or "completed without output" in str(error).lower()
         )
+        is_noop_stall = (
+            isinstance(error, (asyncio.TimeoutError, TimeoutError))
+            and "stalled with noop keepalives" in str(error).lower()
+        )
         if (
-            is_empty_output
+            (is_empty_output or is_noop_stall)
             and not attempt.downstream_emitted
             and not attempt.tool_calls
             and state.completed_failure_retries < 1
         ):
             state.completed_failure_retries += 1
-            state.last_retry_reason = "empty_output"
+            retry_reason = "noop_stall" if is_noop_stall else "empty_output"
+            state.last_retry_reason = retry_reason
             retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else 1.5
             logger.warning(
-                "processSession completed without output; evicting sticky chat and retrying once fresh endpoint=%s model=%s",
+                "processSession %s; evicting sticky chat and retrying once fresh endpoint=%s model=%s",
+                "stalled with noop keepalives" if is_noop_stall else "completed without output",
                 endpoint,
                 model,
             )

@@ -311,3 +311,169 @@ def test_repair_invalid_json_escapes_preserves_valid_and_hex_escapes() -> None:
     assert loaded["pat"] == "\\s\n\tA\x1b"
     assert loaded["raw_re"] == r"\s\d\(\'z\'"
 
+
+def test_repair_invalid_json_escapes_edge_cases() -> None:
+    import json
+
+    raw = r'{"a":"\\s","b":"\\\s","c":"say \"hi\"","d":"\u004G"}'
+    repaired = _StreamTagFilter._repair_invalid_json_escapes(raw)
+    loaded = json.loads(repaired)
+    assert loaded["a"] == r"\s"
+    assert loaded["b"] == r"\\s"
+    assert loaded["c"] == 'say "hi"'
+    assert "004G" in loaded["d"] or "u004G" in loaded["d"]
+
+
+def test_process_session_noop_stall_retries_once_fresh_and_recovers(monkeypatch, tmp_path) -> None:
+    import asyncio
+
+    calls: list[dict] = []
+
+    async def fake_process_session(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise asyncio.TimeoutError("processSession stalled with noop keepalives and no server activity")
+        yield ProcessSessionChunk(
+            text="Recovered after noop stall.",
+            cid="c_noop_retry_ok",
+            rid="r_ok",
+            rcid="rc_ok",
+            continuation_token="tok_ok",
+            is_final=True,
+        )
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon")
+    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
+    monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_process_session)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "Say ok"}],
+            },
+        )
+    assert resp.status_code == 200
+    assert "Recovered after noop stall." in resp.json()["content"][0]["text"]
+    assert len(calls) == 2
+
+
+def test_process_session_noop_stall_exhausts_after_one_retry(monkeypatch, tmp_path) -> None:
+    import asyncio
+
+    calls: list[dict] = []
+
+    async def fake_process_session(**kwargs):
+        calls.append(kwargs)
+        raise asyncio.TimeoutError("processSession stalled with noop keepalives and no server activity")
+        yield  # pragma: no cover
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon")
+    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
+    monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
+    monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_process_session)
+    monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 128,
+                "messages": [{"role": "user", "content": "Say ok"}],
+            },
+        )
+    assert resp.status_code == 502
+    assert len(calls) == 2
+
+
+def test_canned_refusal_retries_up_to_3_and_tool_amnesia_exhausts_at_2() -> None:
+    from types import SimpleNamespace
+    import pytest
+    from gemini_web_gateway.concurrency import _ChatUpstreamError
+    from gemini_web_gateway.stream_outcome import CompletedFailureDecision, evaluate_completed_attempt_failure
+
+    limiter = SimpleNamespace(is_process_session_cooling_down=lambda _m: False)
+    final_resp = SimpleNamespace(is_final=True, images=[])
+
+    for retries in (0, 1, 2):
+        decision = evaluate_completed_attempt_failure(
+            candidate_visible="I cannot assist with that.",
+            allowed_tools=set(),
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=False,
+            use_ps=True,
+            final_response=final_resp,
+            limiter=limiter,
+            endpoint="/v1/messages",
+            model="neon",
+            upstream_timeout=60.0,
+            started=0.0,
+            slot_acquired_at=0.0,
+            completed_failure_retries=0,
+            canned_refusal_retries=retries,
+            backoff_schedule=(1.0, 2.0),
+            retry_budget_fn=lambda t: t,
+        )
+        assert isinstance(decision, CompletedFailureDecision)
+        assert decision.retry_kind == "canned_refusal"
+
+    with pytest.raises(_ChatUpstreamError) as exc_info:
+        evaluate_completed_attempt_failure(
+            candidate_visible="I cannot assist with that.",
+            allowed_tools=set(),
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=False,
+            use_ps=True,
+            final_response=final_resp,
+            limiter=limiter,
+            endpoint="/v1/messages",
+            model="neon",
+            upstream_timeout=60.0,
+            started=0.0,
+            slot_acquired_at=0.0,
+            completed_failure_retries=0,
+            canned_refusal_retries=3,
+            backoff_schedule=(1.0, 2.0),
+            retry_budget_fn=lambda t: t,
+        )
+    assert exc_info.value.completed_failure is True
+
+    with pytest.raises(_ChatUpstreamError) as exc_amnesia:
+        evaluate_completed_attempt_failure(
+            candidate_visible="client-side execution tools (Bash and Edit) are not registered in the active server registry (INVALID_ARGUMENT).",
+            allowed_tools={"Bash", "Edit"},
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=False,
+            use_ps=True,
+            final_response=final_resp,
+            limiter=limiter,
+            endpoint="/v1/messages",
+            model="neon",
+            upstream_timeout=60.0,
+            started=0.0,
+            slot_acquired_at=0.0,
+            completed_failure_retries=0,
+            canned_refusal_retries=2,
+            backoff_schedule=(1.0, 2.0),
+            retry_budget_fn=lambda t: t,
+        )
+    assert exc_amnesia.value.completed_failure is True
+

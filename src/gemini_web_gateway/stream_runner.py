@@ -562,7 +562,7 @@ async def _execute_gemini_stream(
                                                     and allowed_tools
                                                     and not tool_calls
                                                     and not downstream_emitted
-                                                    and canned_refusal_retries < 2
+                                                    and canned_refusal_retries < 3
                                                     and not tag_filter.has_pending_tool_call()
                                                 ):
                                                     raw_lower = text_acc.text.lower()
@@ -751,17 +751,22 @@ async def _execute_gemini_stream(
                                             type(error).__name__ == "ProcessSessionEmptyOutputError"
                                             or "completed without output" in str(error).lower()
                                         )
+                                        is_noop_stall = (
+                                            isinstance(error, (asyncio.TimeoutError, TimeoutError))
+                                            and "stalled with noop keepalives" in str(error).lower()
+                                        )
                                         if (
-                                            is_empty_output
+                                            (is_empty_output or is_noop_stall)
                                             and not downstream_emitted
                                             and not tool_calls
                                             and completed_failure_retries < 1
                                         ):
                                             completed_failure_retries += 1
-                                            last_retry_reason = "empty_output"
+                                            last_retry_reason = "noop_stall" if is_noop_stall else "empty_output"
                                             retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else 1.5
                                             logger.warning(
-                                                "processSession completed without output; evicting sticky chat and retrying once fresh endpoint=%s model=%s",
+                                                "processSession %s; evicting sticky chat and retrying once fresh endpoint=%s model=%s",
+                                                "stalled with noop keepalives" if is_noop_stall else "completed without output",
                                                 endpoint,
                                                 model,
                                             )

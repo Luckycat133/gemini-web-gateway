@@ -1375,7 +1375,7 @@ def test_canned_refusal_process_session_retries_twice_and_no_cooldown_on_exhaust
             "messages": [{"role": "user", "content": "Hello"}],
         })
         assert r_fail.status_code == 502
-        assert attempts == 3
+        assert attempts == 4
         assert limiter.is_process_session_cooling_down("carbon") is False
 
 
