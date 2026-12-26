@@ -32,6 +32,7 @@ from .routes_images import (
     build_image_routes,
 )
 from .routes_openai import build_openai_routes
+from .routes_openai_responses import build_openai_responses_routes
 from .sticky_store import StickyChatStore
 from .telemetry import GatewayTelemetry
 
@@ -172,6 +173,22 @@ def build_inference_routes(
     )
     routes.extend(
         build_openai_routes(
+            store=store,
+            limiter=limiter,
+            telemetry=telemetry,
+            media_dir=media_dir,
+            execute_gemini_stream=execute_gemini_stream,
+            http_api_attr=_http_api_attr,
+            header_truthy=_header_truthy,
+            resolve_temporary_chat=_resolve_temporary_chat,
+            chat_error=_chat_error,
+            base_headers=_base_headers,
+            read_json_object=_read_json_object,
+            time_mod_fn=_time_mod,
+        )
+    )
+    routes.extend(
+        build_openai_responses_routes(
             store=store,
             limiter=limiter,
             telemetry=telemetry,
