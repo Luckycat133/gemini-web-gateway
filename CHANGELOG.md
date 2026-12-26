@@ -6,6 +6,8 @@
   - Added `_TOOL_AMNESIA_NATIVE_LEAK_RE` patterns for unregistered client-side tools, inability to execute client-side tools, simulated/replayed/mocked history calls, and unavailable client-side `<ToolName>/<ToolName>` tool lists.
   - Added Chinese `_CANNED_REFUSAL_RE` variants (`身为一个...`, `我的设计用途只是...`, `作为...我无法/不能/没法`).
   - Scanned `_TOOL_AMNESIA_NATIVE_LEAK_RE` across full `cleaned` text so trailing disclaimers beyond the lead window are still caught while keeping `_TOOL_AMNESIA_EN_RE` and `_TOOL_AMNESIA_ZH_RE` bounded to `lead` unless `scan_full=True`.
+- **Sticky Chat Ownership & Control Plane Hardening (`sticky_store.py`, `routes_gateway.py`):**
+  - Documented post-merge ownership-gated `release_cids` cleanup (`16ef225`), live `task_prefer_conversation_allow` approval snapshots (`5b93837`), and `request_scope` / `record()` lock-guarded cleanup safety.
 
 ## 0.1.40 (2026-12-26)
 
@@ -37,7 +39,6 @@
   - Split `routes_responses.py` into focused `responses_protocol.py` + `responses_stream.py` modules, added protocol-level `require_tool_call` retry when `tool_choice` is required/named, and exposed subscription `account_tier` on `/health` with tier-filtered `/v1/models`.
 
 ## 0.1.36 (2026-12-25)
->>>>>>> refs/remotes/origin/main
 
 - Count `tool_amnesia` retries toward the refusal retry budget (`929bf39`), reset per-attempt `observed_cids` and retain sticky chat on uncertain tool errors (`0c3681a`), deduplicate helpers/fix circular imports (`4918002`), deduplicate model family canonicalization (`9b94d56`), and clean stream execution helpers (`d043a23`).
 

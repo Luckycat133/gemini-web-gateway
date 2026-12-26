@@ -626,11 +626,11 @@ class StickyChatStore:
             if acquired:
                 lock.release()
             async with self._guard:
-                _, users = self._request_locks[key]
-                if users == 1:
-                    self._request_locks.pop(key)
-                else:
-                    self._request_locks[key] = (lock, users - 1)
+                popped = self._request_locks.pop(key, None)
+                if popped is not None:
+                    popped_lock, users = popped
+                    if users > 1:
+                        self._request_locks[key] = (popped_lock, users - 1)
 
     async def record(
         self,
@@ -686,7 +686,11 @@ class StickyChatStore:
                 oldest = self._pop_entry_locked(oldest_key)
                 if oldest is not None and oldest.chat_id:
                     self._remove_key_tracking_locked(oldest_key, oldest.chat_id, evict_cids)
-        if cid and not self._cid_protected(cid):
+        async with self._guard:
+            cid_protected = bool(cid and self._cid_protected(cid))
+            cid_still_active = bool(cid and cid in self._cid_counts)
+            filtered_evict_cids = [c for c in evict_cids if c != cid and c not in self._cid_counts]
+        if cid and not cid_protected:
             schedule_fn = _http_api_attr("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
             with suppress(Exception):
                 schedule_fn(
@@ -696,9 +700,9 @@ class StickyChatStore:
                     source="http_api:sticky",
                     reschedule_pending=True,
                 )
-        evict_cids = [c for c in evict_cids if c != cid and c not in self._cid_counts]
-        await self._dispatch_cleanup(evict_cids)
-        return cid
+        if filtered_evict_cids:
+            await self._dispatch_cleanup(filtered_evict_cids)
+        return cid if cid_still_active or cid_protected else cid
 
     async def evict_chat(self, cid: str | None) -> None:
         if not cid:

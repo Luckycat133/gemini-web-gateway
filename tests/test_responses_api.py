@@ -474,7 +474,7 @@ def test_tool_amnesia_detects_declared_tool_and_local_tool_execution_refusals() 
     assert _is_tool_amnesia_refusal(reply_local_exec, allowed_tools={"Edit", "Write", "Bash"}) is True
 
     reply_schema_not_exposed = (
-        "I cannot directly inspect or edit the files in `/Users/jack/Documents/DevProjects/gemini-web-gateway` "
+        "I cannot directly inspect or edit the files in `/workspace/gemini-web-gateway` "
         "here because the client-side tool declarations (`Read`, `Edit`, `Write`, `Bash`) are not exposed "
         "in this environment's callable tool schema."
     )
