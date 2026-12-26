@@ -214,6 +214,40 @@ def _parse_responses_input(body: Mapping[str, Any]) -> tuple[str, list[_Prepared
     return "\n\n".join(system_parts), messages
 
 
+def _iter_expanded_responses_tools(raw_tools: Any) -> list[Mapping[str, Any]]:
+    """Flatten top-level and namespace-grouped tool declarations."""
+    expanded: list[Mapping[str, Any]] = []
+    if not isinstance(raw_tools, list):
+        return expanded
+    for entry in raw_tools:
+        if not isinstance(entry, Mapping):
+            continue
+        entry_type = str(entry.get("type") or "").strip().lower()
+        if entry_type == "namespace":
+            expanded.extend(_iter_expanded_responses_tools(entry.get("tools")))
+            continue
+        expanded.append(entry)
+    return expanded
+
+
+def _extract_custom_tool_names(body: Mapping[str, Any]) -> set[str]:
+    """Return names of declared type=custom tools (including inside namespace groups)."""
+    names: set[str] = set()
+    for entry in _iter_expanded_responses_tools(body.get("tools")):
+        entry_type = str(entry.get("type") or "").strip().lower()
+        if entry_type != "custom":
+            continue
+        nested = entry.get("function")
+        name = (
+            str(nested.get("name") or "").strip()
+            if isinstance(nested, Mapping)
+            else str(entry.get("name") or "").strip()
+        )
+        if name:
+            names.add(name)
+    return names
+
+
 def _extract_responses_tools(body: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
     raw_choice = body.get("tool_choice")
     choice_mode: str | None = None
@@ -242,45 +276,41 @@ def _extract_responses_tools(body: Mapping[str, Any]) -> tuple[list[dict[str, An
                 forced_name = target_name
                 choice_mode = f"tool:{target_name}"
 
-    raw_tools = body.get("tools")
     tools: list[dict[str, Any]] = []
-    if isinstance(raw_tools, list):
-        for entry in raw_tools:
-            if not isinstance(entry, Mapping):
-                continue
-            entry_type = str(entry.get("type") or "").strip().lower()
-            if entry_type not in {"function", "custom"}:
-                continue
-            nested = entry.get("function")
-            if isinstance(nested, Mapping):
-                name = str(nested.get("name") or "").strip()
-                desc = str(nested.get("description") or "").strip()
-                raw_params = nested.get("parameters")
-            else:
-                name = str(entry.get("name") or "").strip()
-                desc = str(entry.get("description") or "").strip()
-                raw_params = entry.get("parameters")
-            if not name:
-                continue
-            if forced_name and name != forced_name:
-                continue
-            if not isinstance(raw_params, Mapping):
-                raw_params = (
-                    {
-                        "type": "object",
-                        "properties": {"input": {"type": "string"}},
-                        "required": ["input"],
-                    }
-                    if entry_type == "custom"
-                    else {}
-                )
-            tools.append(
+    for entry in _iter_expanded_responses_tools(body.get("tools")):
+        entry_type = str(entry.get("type") or "").strip().lower()
+        if entry_type not in {"function", "custom"}:
+            continue
+        nested = entry.get("function")
+        if isinstance(nested, Mapping):
+            name = str(nested.get("name") or "").strip()
+            desc = str(nested.get("description") or "").strip()
+            raw_params = nested.get("parameters")
+        else:
+            name = str(entry.get("name") or "").strip()
+            desc = str(entry.get("description") or "").strip()
+            raw_params = entry.get("parameters")
+        if not name:
+            continue
+        if forced_name and name != forced_name:
+            continue
+        if not isinstance(raw_params, Mapping):
+            raw_params = (
                 {
-                    "name": name,
-                    "description": desc[:400],
-                    "parameters": _compact_schema(dict(raw_params)),
+                    "type": "object",
+                    "properties": {"input": {"type": "string"}},
+                    "required": ["input"],
                 }
+                if entry_type == "custom"
+                else {}
             )
+        tools.append(
+            {
+                "name": name,
+                "description": desc[:400],
+                "parameters": _compact_schema(dict(raw_params)),
+            }
+        )
     return tools, choice_mode
 
 
@@ -306,11 +336,58 @@ def _format_tool_args_str(raw_args: Any) -> str:
     return json.dumps(raw_args if raw_args is not None else {}, ensure_ascii=False)
 
 
+def _format_custom_tool_input_str(raw_input: Any) -> str:
+    if isinstance(raw_input, Mapping) and "input" in raw_input:
+        inner = raw_input["input"]
+        return inner if isinstance(inner, str) else json.dumps(inner, ensure_ascii=False)
+    return _format_tool_args_str(raw_input)
+
+
+def _build_responses_tool_output_item(
+    *,
+    item_id: str,
+    call_id: str,
+    name: str,
+    raw_input: Any,
+    custom_tool_names: set[str] | None = None,
+    status: str = "completed",
+) -> tuple[dict[str, Any], str, bool]:
+    is_custom = bool(custom_tool_names and name in custom_tool_names)
+    if is_custom:
+        input_str = _format_custom_tool_input_str(raw_input)
+        return (
+            {
+                "id": item_id,
+                "type": "custom_tool_call",
+                "status": status,
+                "call_id": call_id,
+                "name": name,
+                "input": input_str,
+            },
+            input_str,
+            True,
+        )
+    args_str = _format_tool_args_str(raw_input)
+    return (
+        {
+            "id": item_id,
+            "type": "function_call",
+            "status": status,
+            "call_id": call_id,
+            "name": name,
+            "arguments": args_str,
+        },
+        args_str,
+        False,
+    )
+
+
 def _build_responses_output(
     *,
     text: str,
     thinking: str,
     tool_calls: list[dict[str, Any]],
+    custom_tool_names: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     if thinking:
@@ -332,16 +409,13 @@ def _build_responses_output(
             }
         )
     for call in tool_calls:
-        args_str = _format_tool_args_str(call.get("input", {}))
         call_id = _normalize_call_id(call.get("id"))
-        output.append(
-            {
-                "id": f"fc_{uuid.uuid4().hex[:20]}",
-                "type": "function_call",
-                "status": "completed",
-                "call_id": call_id,
-                "name": str(call.get("name") or ""),
-                "arguments": args_str,
-            }
+        item, _payload_str, _is_custom = _build_responses_tool_output_item(
+            item_id=f"fc_{uuid.uuid4().hex[:20]}",
+            call_id=call_id,
+            name=str(call.get("name") or ""),
+            raw_input=call.get("input", {}),
+            custom_tool_names=custom_tool_names,
         )
+        output.append(item)
     return output

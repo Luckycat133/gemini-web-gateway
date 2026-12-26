@@ -9,7 +9,7 @@ from typing import Any
 import uuid
 
 from .protocol import _estimate_tokens, _estimate_tool_call_tokens
-from .responses_protocol import _format_tool_args_str, _normalize_call_id
+from .responses_protocol import _build_responses_tool_output_item, _normalize_call_id
 from .stream_filter import _iter_with_keepalive
 
 
@@ -29,6 +29,7 @@ async def stream_responses_sse(
     http_api_attr: Callable[[str, Any], Any],
     chat_error: Callable[[Exception, bool], tuple[int, dict[str, Any], dict[str, str]]],
     record_error_telemetry: Callable[[Exception], None],
+    custom_tool_names: set[str] | None = None,
 ) -> AsyncIterator[bytes]:
     """Stream Gemini gateway events as OpenAI Responses API SSE events with 1:1 item ID parity."""
     seq = 0
@@ -295,54 +296,74 @@ async def stream_responses_sse(
                     yield chunk
 
                 call_name = str(payload.get("name") or "")
-                args_str = _format_tool_args_str(payload.get("input", {}))
-                tool_out_tokens += _estimate_tool_call_tokens(call_name, args_str)
                 call_id = _normalize_call_id(payload.get("id"))
                 fc_item_id = f"fc_{uuid.uuid4().hex[:20]}"
-                fc_item = {
-                    "id": fc_item_id,
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": call_id,
-                    "name": call_name,
-                    "arguments": args_str,
-                }
+                fc_item, args_str, is_custom = _build_responses_tool_output_item(
+                    item_id=fc_item_id,
+                    call_id=call_id,
+                    name=call_name,
+                    raw_input=payload.get("input", {}),
+                    custom_tool_names=custom_tool_names,
+                    status="completed",
+                )
+                tool_out_tokens += _estimate_tool_call_tokens(call_name, args_str)
+                in_progress_item = dict(fc_item)
+                in_progress_item["status"] = "in_progress"
+                if is_custom:
+                    in_progress_item["input"] = ""
+                else:
+                    in_progress_item["arguments"] = ""
                 yield _responses_sse(
                     "response.output_item.added",
                     {
                         "type": "response.output_item.added",
                         "sequence_number": _next_seq(),
                         "output_index": output_index,
-                        "item": {
-                            "id": fc_item_id,
-                            "type": "function_call",
-                            "status": "in_progress",
-                            "call_id": call_id,
-                            "name": call_name,
-                            "arguments": "",
+                        "item": in_progress_item,
+                    },
+                )
+                if is_custom:
+                    yield _responses_sse(
+                        "response.custom_tool_call_input.delta",
+                        {
+                            "type": "response.custom_tool_call_input.delta",
+                            "sequence_number": _next_seq(),
+                            "item_id": fc_item_id,
+                            "output_index": output_index,
+                            "delta": args_str,
                         },
-                    },
-                )
-                yield _responses_sse(
-                    "response.function_call_arguments.delta",
-                    {
-                        "type": "response.function_call_arguments.delta",
-                        "sequence_number": _next_seq(),
-                        "item_id": fc_item_id,
-                        "output_index": output_index,
-                        "delta": args_str,
-                    },
-                )
-                yield _responses_sse(
-                    "response.function_call_arguments.done",
-                    {
-                        "type": "response.function_call_arguments.done",
-                        "sequence_number": _next_seq(),
-                        "item_id": fc_item_id,
-                        "output_index": output_index,
-                        "arguments": args_str,
-                    },
-                )
+                    )
+                    yield _responses_sse(
+                        "response.custom_tool_call_input.done",
+                        {
+                            "type": "response.custom_tool_call_input.done",
+                            "sequence_number": _next_seq(),
+                            "item_id": fc_item_id,
+                            "output_index": output_index,
+                            "input": args_str,
+                        },
+                    )
+                else:
+                    yield _responses_sse(
+                        "response.function_call_arguments.delta",
+                        {
+                            "type": "response.function_call_arguments.delta",
+                            "sequence_number": _next_seq(),
+                            "item_id": fc_item_id,
+                            "output_index": output_index,
+                            "delta": args_str,
+                        },
+                    )
+                    yield _responses_sse(
+                        "response.function_call_arguments.done",
+                        {
+                            "type": "response.function_call_arguments.done",
+                            "sequence_number": _next_seq(),
+                            "item_id": fc_item_id,
+                            "output_index": output_index,
+                            "arguments": args_str,
+                        },
+                    )
                 yield _responses_sse(
                     "response.output_item.done",
                     {
