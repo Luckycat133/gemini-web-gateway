@@ -615,6 +615,76 @@ def test_tool_amnesia_detects_native_invalid_argument_zh_leaks_and_late_scan_ful
     assert not _is_tool_amnesia_refusal("All 281 unit tests passed cleanly in 40 seconds.", allowed_tools=allowed, scan_full=True)
 
 
+def test_responses_custom_tool_call_and_namespace_expansion(monkeypatch) -> None:
+    from starlette.testclient import TestClient
+    from gemini_web_gateway import http_api
+    from gemini_web_gateway.responses_protocol import (
+        _build_responses_output,
+        _extract_custom_tool_names,
+        _extract_responses_tools,
+    )
+
+    body = {
+        "model": "gemini-4-neon",
+        "input": "patch a file",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "workspace",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "exec_command",
+                        "description": "Run shell command",
+                        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                    },
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply a unified patch",
+                    },
+                ],
+            }
+        ],
+    }
+
+    tools, _choice = _extract_responses_tools(body)
+    assert [t["name"] for t in tools] == ["exec_command", "apply_patch"]
+    custom_names = _extract_custom_tool_names(body)
+    assert custom_names == {"apply_patch"}
+
+    non_stream_out = _build_responses_output(
+        text="",
+        thinking="",
+        tool_calls=[
+            {"id": "call_1", "name": "exec_command", "input": {"cmd": "ls"}},
+            {"id": "call_2", "name": "apply_patch", "input": {"input": "*** Begin Patch"}},
+        ],
+        custom_tool_names=custom_names,
+    )
+    assert non_stream_out[0]["type"] == "function_call"
+    assert non_stream_out[1]["type"] == "custom_tool_call"
+    assert non_stream_out[1]["input"] == "*** Begin Patch"
+
+    async def fake_execute_stream(**kwargs):
+        async def gen():
+            yield ("tool_use", {"id": "call_1", "name": "exec_command", "input": {"cmd": "ls"}})
+            yield ("tool_use", {"id": "call_2", "name": "apply_patch", "input": {"input": "*** Begin Patch"}})
+            yield ("done", {"text": "", "tool_calls": [], "thinking": "", "chat_id": "chat_test"})
+        return (False, "chat_test", 0, gen())
+
+    monkeypatch.setattr(http_api, "_execute_gemini_stream", fake_execute_stream)
+    monkeypatch.delenv("GEMINI_GATEWAY_API_KEY", raising=False)
+    client = TestClient(http_api.create_app())
+    sresp = client.post("/v1/responses", json={**body, "stream": True})
+    assert sresp.status_code == 200
+    assert "event: response.function_call_arguments.done" in sresp.text
+    assert "event: response.custom_tool_call_input.delta" in sresp.text
+    assert "event: response.custom_tool_call_input.done" in sresp.text
+    assert '"type": "custom_tool_call"' in sresp.text
+    assert "*** Begin Patch" in sresp.text
+
+
 
 
 

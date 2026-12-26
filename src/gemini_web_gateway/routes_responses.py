@@ -30,8 +30,10 @@ from .protocol import (
 )
 from .responses_protocol import (
     _build_responses_output,
+    _extract_custom_tool_names,
     _extract_reasoning_effort,
     _extract_responses_tools,
+    _format_custom_tool_input_str,
     _format_tool_args_str,
     _parse_responses_input,
 )
@@ -174,6 +176,7 @@ def build_responses_routes(
         cached_input_tokens = min(cached_tokens, prompt_tokens) if sticky_hit else 0
 
         if body.get("stream"):
+            custom_tool_names = _extract_custom_tool_names(body)
             return StreamingResponse(
                 stream_responses_sse(
                     events=events,
@@ -185,6 +188,7 @@ def build_responses_routes(
                     http_api_attr=http_api_attr,
                     chat_error=chat_error,
                     record_error_telemetry=_record_error_telemetry,
+                    custom_tool_names=custom_tool_names,
                 ),
                 media_type="text/event-stream",
                 headers=headers,
@@ -218,10 +222,12 @@ def build_responses_routes(
         thinking_text = str(done_info.get("thinking") or "") or "".join(thinking_buf)
         raw_done_tools = done_info.get("tool_calls")
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
+        custom_tool_names = _extract_custom_tool_names(body)
         output = _build_responses_output(
             text=final_text,
             thinking=thinking_text,
             tool_calls=done_tools,
+            custom_tool_names=custom_tool_names,
         )
         reasoning_tokens = _estimate_tokens(thinking_text)
         output_tokens = (
@@ -230,7 +236,9 @@ def build_responses_routes(
             + sum(
                 _estimate_tool_call_tokens(
                     str(call.get("name") or ""),
-                    _format_tool_args_str(call.get("input", {})),
+                    _format_custom_tool_input_str(call.get("input", {}))
+                    if str(call.get("name") or "") in custom_tool_names
+                    else _format_tool_args_str(call.get("input", {})),
                 )
                 for call in done_tools
             )
