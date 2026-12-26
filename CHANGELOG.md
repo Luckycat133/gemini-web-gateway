@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.42 (2026-12-26)
+
+- **Early-Abort `tool_amnesia` Guard Parity (`stream_execution.py`, `stream_runner.py`):** Kept the early-abort `tool_amnesia` retry guard capped at `< 2` (`(exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2` in `stream_execution.py` and `canned_refusal_retries < 2` in `stream_runner.py`) so attempt 3 with `tool_amnesia_retry_count == 2` is not prematurely aborted.
+- **Tighter `恐怕我...` Refusal Regex (`refusal_detector.py`):** Scoped `恐怕我...` refusal matching to explicit help/task refusals so hedged factual statements such as `"恐怕我无法确认这一点。"` are not misclassified as canned refusals.
+
 ## 0.1.41 (2026-12-26)
 
 - **Expanded Tool-Amnesia & Canned Refusal Detection (`refusal_detector.py`):**

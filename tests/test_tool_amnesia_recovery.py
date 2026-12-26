@@ -424,6 +424,7 @@ def test_new_tool_amnesia_leak_phrases_and_trailing_disclaimer() -> None:
     from gemini_web_gateway.stream_filter import _is_retryable_canned_refusal
 
     assert _is_retryable_canned_refusal("恐怕我帮不上忙，我只是一个语言模型，不能理解或回复你的这个问题。") is True
+    assert _is_retryable_canned_refusal("恐怕我无法确认这一点。") is False
 
 
 def test_new_tool_amnesia_negatives_quoted_backticks_fenced_and_prose() -> None:

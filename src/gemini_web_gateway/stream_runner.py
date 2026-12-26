@@ -562,7 +562,7 @@ async def _execute_gemini_stream(
                                                     and allowed_tools
                                                     and not tool_calls
                                                     and not downstream_emitted
-                                                    and canned_refusal_retries < 3
+                                                    and canned_refusal_retries < 2
                                                     and not tag_filter.has_pending_tool_call()
                                                 ):
                                                     raw_lower = text_acc.text.lower()

@@ -466,7 +466,7 @@ def test_refusal_retry_budget_combines_canned_and_tool_amnesia() -> None:
     from gemini_web_gateway import stream_execution
 
     src = inspect.getsource(stream_execution.run_locked_stream_execution)
-    assert "(exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 3" in src
+    assert "(exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2" in src
     assert "canned_refusal_retries=exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count," in src
 
 

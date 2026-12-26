@@ -399,7 +399,7 @@ async def run_locked_stream_execution(
                                                 and allowed_tools
                                                 and not tool_calls
                                                 and not attempt_state.downstream_emitted
-                                                and (exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 3
+                                                and (exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2
                                                 and not tag_filter.has_pending_tool_call()
                                             ):
                                                 raw_lower = text_acc.text.lower()
