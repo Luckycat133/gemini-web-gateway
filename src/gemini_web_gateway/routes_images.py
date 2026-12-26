@@ -180,12 +180,13 @@ async def _parse_image_edit_request(
                     return None, None, "Uploaded image file must not be empty."
                 if len(payload) > _MAX_EDIT_IMAGE_BYTES:
                     return None, None, f"Image exceeds maximum allowed size ({_MAX_EDIT_IMAGE_BYTES // (1024 * 1024)} MiB)."
-                ext = _sniff_image_ext(payload, filename or "")
+                payload_bytes = payload if isinstance(payload, bytes) else bytes(str(payload), "utf-8")
+                ext = _sniff_image_ext(payload_bytes, filename or "")
                 if ext is None:
                     return None, None, "Unsupported image file (expected PNG, JPEG, WebP, or GIF)."
-                images.append((f"input_{len(images)}{ext}", payload))
+                images.append((f"input_{len(images)}{ext}", payload_bytes))
             elif filename is None:
-                fields[field_name] = payload.decode("utf-8", errors="replace")
+                fields[field_name] = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else str(payload)
         if not images:
             return None, None, "At least one 'image' file is required."
         return fields, images, None
@@ -316,7 +317,7 @@ def _enter_image_scope(
     try:
         params = inspect.signature(scope_factory).parameters
     except (TypeError, ValueError):
-        params = {}
+        params = {}  # type: ignore[assignment]
     has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
     kwargs: dict[str, Any] = {}
     for name, value in (
@@ -360,7 +361,7 @@ def build_image_routes(
         raw_prompt = str(body.get("prompt") or "").strip()
         if not raw_prompt:
             return _openai_error_response("prompt must not be empty")
-        aspect_ratio, resolution, output_format, opt_err = _parse_image_generation_options(body)
+        aspect_ratio, resolution, output_format, opt_err = _parse_image_generation_options(dict(body))
         if opt_err is not None:
             return _openai_error_response(opt_err)
         prompt = (
