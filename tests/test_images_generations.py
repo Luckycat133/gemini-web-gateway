@@ -190,3 +190,10 @@ def test_images_edits_supports_multipart_and_json_base64(monkeypatch, tmp_path: 
             json={"prompt": "animate", "image": b64, "output_format": "gif", "resolution": "2K"},
         )
         assert resp_bad.status_code == 400
+
+        # 5. Empty prompt rejected with HTTP 400
+        resp_empty_prompt = tc.post(
+            "/v1/images/edits",
+            json={"prompt": "   ", "image": b64},
+        )
+        assert resp_empty_prompt.status_code == 400

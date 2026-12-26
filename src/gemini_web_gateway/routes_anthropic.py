@@ -38,6 +38,20 @@ from .stream_filter import _iter_with_keepalive
 from .telemetry import GatewayTelemetry, RequestRecord
 
 
+def _anthropic_error_response(
+    message: str,
+    *,
+    error_type: str = "invalid_request_error",
+    status_code: int = 400,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        {"type": "error", "error": {"type": error_type, "message": message}},
+        status_code=status_code,
+        headers=headers,
+    )
+
+
 def build_anthropic_routes(
     *,
     store: StickyChatStore,
@@ -58,11 +72,11 @@ def build_anthropic_routes(
     async def count_tokens(request: Request) -> JSONResponse:
         body_map, err_resp = await read_json_object(request, True)
         if err_resp is not None or body_map is None:
-            return err_resp or JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "Expected JSON object"}}, status_code=400)
+            return err_resp or _anthropic_error_response("Expected JSON object")
         try:
             sys_text, msgs = _prepare_conversation(body_map)
         except ValueError as exc:
-            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}, status_code=400)
+            return _anthropic_error_response(str(exc))
         tools, choice_mode = _extract_tools(body_map)
         effective_system = "\n\n".join(p for p in (sys_text, _format_tools_instructions(tools, choice_mode)) if p)
         total = _estimate_tokens(effective_system) + sum(_estimate_tokens(m.text) for m in msgs)
@@ -71,16 +85,13 @@ def build_anthropic_routes(
     async def anthropic_messages(request: Request) -> Response:
         body, err_resp = await read_json_object(request, True)
         if err_resp is not None or body is None:
-            return err_resp or JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": "Expected JSON object"}}, status_code=400)
+            return err_resp or _anthropic_error_response("Expected JSON object")
         try:
             system_text, messages = _prepare_conversation(body)
         except ValueError as exc:
-            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}}, status_code=400)
+            return _anthropic_error_response(str(exc))
         if not messages:
-            return JSONResponse(
-                {"type": "error", "error": {"type": "invalid_request_error", "message": "messages must not be empty"}},
-                status_code=400,
-            )
+            return _anthropic_error_response("messages must not be empty")
         tools, choice_mode = _extract_tools(body)
         tools_prompt = _format_tools_instructions(tools, choice_mode)
         effective_system = "\n\n".join(p for p in (system_text, tools_prompt) if p)
@@ -124,9 +135,6 @@ def build_anthropic_routes(
                 temporary_chat=temporary_chat,
                 telemetry=telemetry,
                 is_disconnected=request.is_disconnected,
-                require_tool_call=bool(
-                    allowed_tools and choice_mode and (choice_mode == "any" or choice_mode.startswith("tool:"))
-                ),
             )
         except Exception as err:
             code, error_body, err_hdrs = chat_error(err, True)
@@ -196,15 +204,15 @@ def build_anthropic_routes(
                     text_open = False
                     text_idx = 0
                     out_text = ""
-                    thinking_parts: list[str] = []
                     tool_count = 0
-                    tool_out_tokens = 0
+                    tool_arg_chars = 0
+                    thinking_tokens = 0
+                    tool_tokens = 0
                     keepalive_fn = http_api_attr("_iter_with_keepalive", _iter_with_keepalive)
                     async for kind, payload in keepalive_fn(events):
                         if kind == "keepalive":
                             yield _anthropic_sse("ping", {"type": "ping"})
                         elif kind == "thinking":
-                            thinking_parts.append(str(payload))
                             if not thinking_open:
                                 thinking_open = True
                                 yield _anthropic_sse("content_block_start", {
@@ -212,6 +220,7 @@ def build_anthropic_routes(
                                     "index": block_idx,
                                     "content_block": {"type": "thinking", "thinking": ""},
                                 })
+                            thinking_tokens += _estimate_tokens(str(payload))
                             yield _anthropic_sse("content_block_delta", {
                                 "type": "content_block_delta",
                                 "index": block_idx,
@@ -259,7 +268,8 @@ def build_anthropic_routes(
                             block_idx += 1
                             tool_count += 1
                             args_json = json.dumps(payload["input"], ensure_ascii=False)
-                            tool_out_tokens += _estimate_tool_call_tokens(str(payload["name"]), args_json)
+                            tool_arg_chars += len(args_json)
+                            tool_tokens += _estimate_tool_call_tokens(str(payload.get("name") or ""), args_json)
                             yield _anthropic_sse("content_block_start", {
                                 "type": "content_block_start",
                                 "index": tool_idx,
@@ -296,11 +306,7 @@ def build_anthropic_routes(
                     if text_open:
                         yield _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": text_idx})
                     stop_reason = "tool_use" if tool_count > 0 else "end_turn"
-                    total_out_tokens = (
-                        _estimate_tokens("".join(thinking_parts))
-                        + _estimate_tokens(out_text)
-                        + tool_out_tokens
-                    )
+                    total_out_tokens = thinking_tokens + _estimate_tokens(out_text) + tool_tokens
                     yield _anthropic_sse("message_delta", {
                         "type": "message_delta",
                         "delta": {"stop_reason": stop_reason, "stop_sequence": None},
@@ -328,10 +334,7 @@ def build_anthropic_routes(
                 elif kind == "done" and isinstance(payload, dict):
                     done_info = payload
         except asyncio.CancelledError:
-            return JSONResponse(
-                {"type": "error", "error": {"type": "client_cancelled", "message": "Client disconnected before completion."}},
-                status_code=499,
-            )
+            return _anthropic_error_response("Client disconnected before completion.", error_type="client_cancelled", status_code=499)
         except Exception as err:
             code, error_body, err_hdrs = chat_error(err, True)
             if not getattr(events, "telemetry_recorded", False):
@@ -368,8 +371,15 @@ def build_anthropic_routes(
         raw_done_tools = done_info.get("tool_calls")
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
         raw_done_blocks = done_info.get("blocks")
+        done_tool_calls: list[tuple[str, str]] = []
         if isinstance(raw_done_blocks, list) and raw_done_blocks:
             content_blocks.extend(raw_done_blocks)
+            for block in raw_done_blocks:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    done_tool_calls.append((
+                        str(block.get("name") or ""),
+                        json.dumps(block.get("input", {}), ensure_ascii=False),
+                    ))
         else:
             if final_text or not done_tools:
                 content_blocks.append({"type": "text", "text": final_text})
@@ -380,17 +390,16 @@ def build_anthropic_routes(
                     "name": call["name"],
                     "input": call["input"],
                 })
+                done_tool_calls.append((
+                    str(call.get("name") or ""),
+                    json.dumps(call["input"], ensure_ascii=False),
+                ))
         stop_reason = "tool_use" if done_tools else "end_turn"
-        thinking_text = str(done_info.get("thinking") or "") or "".join(thinking_buf)
+        thinking_text = "".join(thinking_buf)
         out_tokens = (
             _estimate_tokens(thinking_text)
             + _estimate_tokens(final_text)
-            + sum(
-                _estimate_tool_call_tokens(
-                    str(call["name"]), json.dumps(call["input"], ensure_ascii=False)
-                )
-                for call in done_tools
-            )
+            + sum(_estimate_tool_call_tokens(name, args_json) for name, args_json in done_tool_calls)
         )
         return JSONResponse(
             {

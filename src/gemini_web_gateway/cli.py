@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 import fcntl
+import ipaddress
 import json
 import logging
 import os
@@ -50,7 +51,11 @@ def _resolve_log_max_bytes(override: int | None = None) -> int:
 
 
 def _discover_redirected_log_path() -> Path | None:
-    """Return the regular file path behind stderr/stdout when redirected (e.g. launchd)."""
+    """Return the regular file path behind stderr/stdout when redirected (e.g. launchd).
+
+    Checks GEMINI_API_LOG_PATH first, then inspects redirected stdio descriptors,
+    and finally falls back to ~/.local/state/crouter/logs/gemini-web-api.log.
+    """
     explicit = os.environ.get("GEMINI_API_LOG_PATH", "").strip()
     if explicit:
         return Path(explicit).expanduser()
@@ -117,7 +122,7 @@ def rotate_gateway_log_if_needed(
                 stream.flush()
                 fd = stream.fileno()
                 fd_st = os.fstat(fd)
-                if fd_st.st_dev == st.st_dev and fd_st.st_ino == st.st_ino:
+                if stat.S_ISREG(fd_st.st_mode) and fd_st.st_dev == st.st_dev and fd_st.st_ino == st.st_ino:
                     os.ftruncate(fd, 0)
                     os.lseek(fd, 0, os.SEEK_SET)
             except (OSError, ValueError, AttributeError):
@@ -151,6 +156,28 @@ def load_mcp_env_defaults(config_path: Path | None = None) -> None:
                     os.environ[k] = v
 
 
+def _is_loopback_bind_host(host: str) -> bool:
+    normalized = host.strip().lower()
+    if not normalized:
+        return False
+    if normalized == "localhost":
+        return True
+    if normalized.startswith("[") and normalized.endswith("]"):
+        normalized = normalized[1:-1]
+    if "%" in normalized:
+        normalized = normalized.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_port(value: int) -> int:
+    if not (1 <= value <= 65535):
+        raise argparse.ArgumentTypeError(f"Port must be in 1..65535, got {value}")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gemini-web-gateway",
@@ -165,11 +192,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional Bearer / x-api-key secret for gateway auth (or set GEMINI_GATEWAY_API_KEY).",
     )
+    parser.add_argument(
+        "--allow-unauthenticated-remote",
+        action="store_true",
+        default=False,
+        help="Allow binding to a non-loopback host without GEMINI_GATEWAY_API_KEY.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    _validate_port(args.port)
     rotate_gateway_log_if_needed()
     load_mcp_env_defaults()
     # Always run a fresh bootstrap + abuse_status check on long-lived gateway startup.
@@ -178,6 +212,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         os.environ["GEMINI_GATEWAY_API_KEY"] = args.api_key
     init_startup_infrastructure()
     summary = gateway_runtime_summary()
+    allow_remote_unauth = args.allow_unauthenticated_remote or (
+        os.environ.get("GEMINI_GATEWAY_ALLOW_UNAUTHENTICATED_REMOTE", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    )
+    if not _is_loopback_bind_host(args.host) and not summary["auth_required"] and not allow_remote_unauth:
+        raise SystemExit(
+            f"Refusing to bind to non-loopback host {args.host!r} without gateway authentication. "
+            "Set GEMINI_GATEWAY_API_KEY (or --api-key), or pass --allow-unauthenticated-remote / "
+            "GEMINI_GATEWAY_ALLOW_UNAUTHENTICATED_REMOTE=1 to opt in."
+        )
     display_host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
     base_url = f"http://{display_host}:{args.port}"
     ps_models = ", ".join(summary["process_session_models"]) or "stream_generate only"

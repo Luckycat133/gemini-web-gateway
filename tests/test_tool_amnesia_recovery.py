@@ -123,11 +123,9 @@ def test_read_only_subagent_and_fenced_code_negatives_never_false_positive(monke
     for sample in ro_samples:
         assert _is_tool_amnesia_refusal(sample, allowed_tools=read_only_tools) is False, sample
 
-    # Same shell refusal MUST still trigger when Bash IS in allowed_tools.
     assert _is_tool_amnesia_refusal(ro_samples[0], allowed_tools={"Bash", "Read"}) is True
     assert _is_tool_amnesia_refusal(ro_samples[3], allowed_tools={"Bash", "Read"}) is True
 
-    # Fenced code blocks, double quotes, and legitimate code reviews / API debugging replies must NOT trigger.
     doc_samples = [
         "Here is an example of the upstream bug we fixed:\n```text\ndefault_api:Bash returned INVALID_ARGUMENT\n```\nAll tests pass.",
         'Our prompt guard warns against "default_api:Read" and "agent_error" regressions in unit tests.',
@@ -138,7 +136,6 @@ def test_read_only_subagent_and_fenced_code_negatives_never_false_positive(monke
     for sample in doc_samples:
         assert _is_tool_amnesia_refusal(sample, allowed_tools={"Bash", "Read", "Edit", "Write"}) is False, sample
 
-    # End-to-end check: read-only subagent passes through on attempt 1 with HTTP 200.
     _setup_stub_client(monkeypatch, use_ps=True)
     attempts = 0
     ro_reply = (
@@ -197,7 +194,6 @@ def test_early_stream_abort_on_tool_amnesia_injects_corrective_anchor(monkeypatc
                     rcid="rc_1",
                     is_final=False,
                 )
-                # These trailing rambling chunks MUST NEVER be consumed once early abort fires.
                 chunks_yielded_attempt_1 += 1
                 yield ProcessSessionChunk(
                     text="...should never be reached " * 100,
@@ -241,7 +237,6 @@ def test_early_stream_abort_on_tool_amnesia_injects_corrective_anchor(monkeypatc
         assert closed_attempt_1 is True
         assert "default_api:ToolSearch" not in resp.text
         assert '"name": "Bash"' in resp.text or '"name":"Bash"' in resp.text
-        # Retry prompt must include the corrective protocol anchor.
         assert "[Protocol Reminder: Do NOT invoke native/built-in function declarations" in captured_prompts[1]
         assert "Available client tools: Bash, Read.]" in captured_prompts[1]
 
@@ -363,7 +358,7 @@ def test_spilled_large_prompt_keeps_tool_amnesia_retry_anchor_inline(monkeypatch
 
     monkeypatch.setattr(http_api, "_stream_process_session", fake_ps)
 
-    oversized_history = "Large repository context line for spill trigger.\n" * 450  # >22KB
+    oversized_history = "Large repository context line for spill trigger.\n" * 450
     with TestClient(http_api.create_app()) as tc:
         resp = tc.post(
             "/v1/messages",
@@ -383,9 +378,24 @@ def test_spilled_large_prompt_keeps_tool_amnesia_retry_anchor_inline(monkeypatch
         )
         assert resp.status_code == 200
         assert len(captured_calls) == 2
-        # Attempt 2 spilled fresh_prompt to an attached file AND kept the corrective anchor INLINE.
         assert len(captured_calls[1]["files"]) >= 1
         assert "[Protocol Reminder: Do NOT invoke native/built-in function declarations" in captured_calls[1]["prompt"]
         assert "Available client tools: Bash, Read.]" in captured_calls[1]["prompt"]
         assert captured_calls[1]["prompt"].count("[Protocol Reminder:") == 1
         assert [b["name"] for b in resp.json()["content"] if b["type"] == "tool_use"] == ["Read"]
+
+
+def test_split_chunk_xml_and_json_tool_calls_parse_cleanly() -> None:
+    """Split XML/JSON tool calls across single-character boundaries must parse cleanly."""
+    from gemini_web_gateway.stream_filter import _StreamTagFilter
+
+    payload = '<tool_call>{"name": "Bash", "arguments": {"command": "pwd"}}</tool_call>'
+    filt = _StreamTagFilter({"Bash"})
+    events = []
+    for ch in payload:
+        events.extend(filt.feed(ch))
+    events.extend(filt.finalize())
+    tool_events = [ev for kind, ev in events if kind == "tool_use"]
+    assert len(tool_events) == 1
+    assert tool_events[0]["name"] == "Bash"
+    assert tool_events[0]["input"] == {"command": "pwd"}

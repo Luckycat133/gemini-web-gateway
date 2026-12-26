@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'refactor/*']
   pull_request:
     branches: [main]
 
@@ -36,11 +36,15 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "gemini-auto-approver @ git+https://github.com/Luckycat133/gemini-auto-approver.git@main"
-          python -m pip install "gemini-web-core @ git+https://github.com/Luckycat133/gemini-web-core.git@main"
+          python -m pip install "gemini-auto-approver @ git+https://github.com/Luckycat133/gemini-auto-approver.git@v0.1.7"
+          python -m pip install "gemini-web-core @ git+https://github.com/Luckycat133/gemini-web-core.git@v0.1.22"
           python -m pip install -e ".[dev]"
       - name: Ruff check
         run: python -m ruff check src tests
+      - name: Type check
+        run: |
+          test -f src/gemini_web_gateway/py.typed
+          python -m mypy --ignore-missing-imports src
 
   test:
     name: Tests / Python ${{ matrix.python-version }}
@@ -61,8 +65,8 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "gemini-auto-approver @ git+https://github.com/Luckycat133/gemini-auto-approver.git@main"
-          python -m pip install "gemini-web-core @ git+https://github.com/Luckycat133/gemini-web-core.git@main"
+          python -m pip install "gemini-auto-approver @ git+https://github.com/Luckycat133/gemini-auto-approver.git@v0.1.7"
+          python -m pip install "gemini-web-core @ git+https://github.com/Luckycat133/gemini-web-core.git@v0.1.22"
           python -m pip install -e ".[dev]"
       - name: Run pytest
         run: python -m pytest -q

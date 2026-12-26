@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import nullcontext
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 import inspect
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 from typing import Any
 
@@ -19,12 +19,17 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from gemini_web_core.client_wrapper import initialize_client
-from gemini_web_core.utils import extract_remote_chat_id
 
 from .concurrency import _ConcurrencyLimiter, _api_error_response_parts
-from .protocol import _save_generated_images, _resolve_model_and_thinking
+from .protocol import _resolve_model_and_thinking
 from .routes_gateway import _temporary_chat_enabled
-from .sticky_store import _cleanup_chat_ids
+from .protocol import _http_api_attr
+
+
+def _read_json_body_with_limit_hook(request: Request, *, max_bytes: int) -> Any:
+    from .routes_inference import _read_json_body_with_limit
+
+    return _http_api_attr("_read_json_body_with_limit", _read_json_body_with_limit)(request, max_bytes=max_bytes)
 
 _IMAGE_SIZE_MAP: dict[str, tuple[str | None, str | None]] = {
     "1024x1024": ("1:1", "1K"),
@@ -59,13 +64,7 @@ _VALID_IMAGE_FORMATS = frozenset({"image", "gif"})
 _MAX_EDIT_IMAGES = 10
 _MAX_EDIT_IMAGE_BYTES = 25 * 1024 * 1024
 _MAX_EDIT_BODY_BYTES = 64 * 1024 * 1024
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
+_MAX_JSON_BODY_BYTES = 16 * 1024 * 1024
 
 
 def _sniff_image_ext(data: bytes, filename: str = "") -> str | None:
@@ -107,23 +106,66 @@ def _decode_image_b64(raw: str) -> tuple[bytes | None, str | None]:
     return data, None
 
 
+async def _read_multipart_body_with_limit(
+    request: Request,
+    *,
+    max_bytes: int,
+) -> tuple[bytes | None, str | None]:
+    content_length_header = request.headers.get("content-length")
+    if content_length_header:
+        try:
+            content_length = int(content_length_header.strip())
+        except ValueError:
+            content_length = None
+        if content_length is not None and content_length > max_bytes:
+            return None, f"Multipart request exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)."
+    chunks: list[bytes] = []
+    total_bytes = 0
+    stream = request.stream()
+    try:
+        async for chunk in stream:
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                return None, f"Multipart request exceeds maximum size ({max_bytes // (1024 * 1024)} MiB)."
+            chunks.append(chunk)
+    finally:
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
+    return b"".join(chunks), None
+
+
 async def _parse_image_edit_request(
     request: Request,
 ) -> tuple[dict[str, Any] | None, list[tuple[str, bytes]] | None, str | None]:
     content_type = (request.headers.get("content-type") or "").strip()
     ct_lower = content_type.lower()
     if ct_lower.startswith("multipart/form-data"):
-        raw_body = await request.body()
-        if len(raw_body) > _MAX_EDIT_BODY_BYTES:
-            return None, None, f"Multipart request exceeds maximum size ({_MAX_EDIT_BODY_BYTES // (1024 * 1024)} MiB)."
-        msg = BytesParser(policy=email_default_policy).parsebytes(
-            f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + raw_body
+        raw_body, size_err = await _read_multipart_body_with_limit(
+            request, max_bytes=_MAX_EDIT_BODY_BYTES
         )
+        if size_err is not None or raw_body is None:
+            return None, None, f"__413__:{size_err or 'Multipart request exceeds maximum size.'}"
+        try:
+            header_prefix = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+        except UnicodeEncodeError:
+            return None, None, "Invalid multipart Content-Type header."
+        msg = BytesParser(policy=email_default_policy).parsebytes(header_prefix + raw_body)
         if not msg.is_multipart():
             return None, None, "Malformed multipart/form-data request body."
         fields: dict[str, Any] = {}
         images: list[tuple[str, bytes]] = []
+        part_count = 0
+        max_parts = _MAX_EDIT_IMAGES * 4 + 16
         for part in msg.iter_parts():
+            part_count += 1
+            if part_count > max_parts:
+                return None, None, f"Multipart form exceeds maximum allowed parts ({max_parts})."
             field_name = part.get_param("name", header="content-disposition")
             if not isinstance(field_name, str) or not field_name:
                 continue
@@ -148,12 +190,14 @@ async def _parse_image_edit_request(
             return None, None, "At least one 'image' file is required."
         return fields, images, None
 
-    try:
-        body = await request.json()
-    except Exception:
-        return None, None, "Malformed request body (expected multipart/form-data or JSON object)."
-    if not isinstance(body, Mapping):
-        return None, None, "Expected JSON object."
+    max_json_bytes = _http_api_attr("_MAX_JSON_BODY_BYTES", _MAX_JSON_BODY_BYTES)
+
+    body, status_code, _err_type, err_msg = await _read_json_body_with_limit_hook(
+        request, max_bytes=max_json_bytes
+    )
+    if status_code is not None or body is None:
+        prefix = "__413__:" if status_code == 413 else ""
+        return None, None, f"{prefix}{err_msg or 'Malformed request body (expected multipart/form-data or JSON object).'}"
     raw_items: list[Any] = []
     if body.get("images") is not None:
         if not isinstance(body["images"], list) or not body["images"]:
@@ -224,6 +268,41 @@ def _parse_image_generation_options(
     return aspect_ratio, resolution, output_format, None
 
 
+async def _finalize_image_response(
+    response: Any,
+    client: Any,
+    media_dir: Path,
+    base_url: str,
+    *,
+    response_format: Any,
+    now_ts: int,
+) -> JSONResponse:
+    from gemini_web_core.utils import extract_remote_chat_id
+
+    from .protocol import _save_generated_images
+    from .sticky_store import _cleanup_chat_ids
+
+    save_images_fn = _http_api_attr("_save_generated_images", _save_generated_images)
+    saved = await save_images_fn(response, client, media_dir, base_url)
+    cid = extract_remote_chat_id(response)
+    if cid:
+        cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
+        await cleanup_fn([cid], retry_delay=1.5)
+    if not saved:
+        return JSONResponse(
+            {"error": {"message": getattr(response, "text", None) or "No image generated"}},
+            status_code=502,
+        )
+    items: list[dict[str, str]] = []
+    for entry in saved:
+        item: dict[str, str] = {"url": entry["url"]}
+        if response_format == "b64_json":
+            raw_bytes = await asyncio.to_thread(Path(entry["local_path"]).read_bytes)
+            item["b64_json"] = base64.b64encode(raw_bytes).decode("ascii")
+        items.append(item)
+    return JSONResponse({"created": now_ts, "data": items})
+
+
 def _enter_image_scope(
     client: Any,
     *,
@@ -250,6 +329,20 @@ def _enter_image_scope(
     return scope_factory(**kwargs)
 
 
+def _openai_error_response(
+    message: str,
+    *,
+    error_type: str = "invalid_request_error",
+    status_code: int = 400,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"message": message, "type": error_type}},
+        status_code=status_code,
+        headers=headers,
+    )
+
+
 def build_image_routes(
     *,
     limiter: _ConcurrencyLimiter,
@@ -257,21 +350,19 @@ def build_image_routes(
     upstream_timeout_fn: Callable[..., float],
     read_json_object: Callable[[Request, bool], Awaitable[tuple[Mapping[str, Any] | None, JSONResponse | None]]],
     time_mod_fn: Callable[[], Any],
-    execute_gemini_stream: Callable[..., Awaitable[tuple[bool, str | None, int, AsyncIterator[tuple[str, Any]]]]] | None = None,
 ) -> list[Route]:
     """Build OpenAI-compatible image generation and edit routes."""
-    _ = execute_gemini_stream
 
     async def openai_images_generations(request: Request) -> JSONResponse:
         body, err_resp = await read_json_object(request, False)
         if err_resp is not None or body is None:
-            return err_resp or JSONResponse({"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400)
+            return err_resp or _openai_error_response("Expected JSON object")
         raw_prompt = str(body.get("prompt") or "").strip()
         if not raw_prompt:
-            return JSONResponse({"error": {"message": "prompt must not be empty", "type": "invalid_request_error"}}, status_code=400)
+            return _openai_error_response("prompt must not be empty")
         aspect_ratio, resolution, output_format, opt_err = _parse_image_generation_options(body)
         if opt_err is not None:
-            return JSONResponse({"error": {"message": opt_err, "type": "invalid_request_error"}}, status_code=400)
+            return _openai_error_response(opt_err)
         prompt = (
             f"Generate a GIF: {raw_prompt}"
             if output_format == "gif"
@@ -303,26 +394,24 @@ def build_image_routes(
                     )
         except Exception as err:
             code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
-            return JSONResponse({"error": {"message": msg, "type": err_type}}, status_code=code, headers=err_hdrs)
-        save_images_fn = _http_api_attr("_save_generated_images", _save_generated_images)
-        saved = await save_images_fn(response, client, media_dir, base_url)
-        cid = extract_remote_chat_id(response)
-        if cid:
-            cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
-            await cleanup_fn([cid], retry_delay=1.5)
-        if not saved:
-            return JSONResponse({"error": {"message": getattr(response, "text", None) or "No image generated"}}, status_code=502)
-        items: list[dict[str, str]] = []
-        for entry in saved:
-            item: dict[str, str] = {"url": entry["url"]}
-            if body.get("response_format") == "b64_json":
-                item["b64_json"] = base64.b64encode(Path(entry["local_path"]).read_bytes()).decode("ascii")
-            items.append(item)
-        return JSONResponse({"created": int(time_mod_fn().time()), "data": items})
+            return _openai_error_response(msg, error_type=err_type, status_code=code, headers=err_hdrs)
+        return await _finalize_image_response(
+            response,
+            client,
+            media_dir,
+            base_url,
+            response_format=body.get("response_format"),
+            now_ts=int(time_mod_fn().time()),
+        )
 
     async def openai_images_edits(request: Request) -> JSONResponse:
         fields, images, parse_err = await _parse_image_edit_request(request)
         if parse_err is not None or fields is None or not images:
+            if parse_err and parse_err.startswith("__413__:"):
+                return JSONResponse(
+                    {"error": {"message": parse_err.removeprefix("__413__:"), "type": "request_too_large"}},
+                    status_code=413,
+                )
             return JSONResponse(
                 {"error": {"message": parse_err or "Invalid image edit request", "type": "invalid_request_error"}},
                 status_code=400,
@@ -335,7 +424,7 @@ def build_image_routes(
             )
         aspect_ratio, resolution, output_format, opt_err = _parse_image_generation_options(fields)
         if opt_err is not None:
-            return JSONResponse({"error": {"message": opt_err, "type": "invalid_request_error"}}, status_code=400)
+            return _openai_error_response(opt_err)
         if output_format == "gif":
             prefix = (
                 "Edit the first attached image using the other images as references to create an animated GIF: "
@@ -359,7 +448,7 @@ def build_image_routes(
                 temp_paths: list[str] = []
                 for filename, data in images:
                     target = Path(tmp_dir) / filename
-                    target.write_bytes(data)
+                    await asyncio.to_thread(target.write_bytes, data)
                     temp_paths.append(str(target))
                 client = await init_client_fn()
                 async with limiter.slot(model=model, serialized=True) as slot_id:
@@ -382,25 +471,15 @@ def build_image_routes(
                         )
         except Exception as err:
             code, err_type, msg, err_hdrs = _api_error_response_parts(err, anthropic=False)
-            return JSONResponse({"error": {"message": msg, "type": err_type}}, status_code=code, headers=err_hdrs)
-        save_images_fn = _http_api_attr("_save_generated_images", _save_generated_images)
-        saved = await save_images_fn(response, client, media_dir, base_url)
-        cid = extract_remote_chat_id(response)
-        if cid:
-            cleanup_fn = _http_api_attr("_cleanup_chat_ids", _cleanup_chat_ids)
-            await cleanup_fn([cid], retry_delay=1.5)
-        if not saved:
-            return JSONResponse(
-                {"error": {"message": getattr(response, "text", None) or "No image generated"}},
-                status_code=502,
-            )
-        items: list[dict[str, str]] = []
-        for entry in saved:
-            item: dict[str, str] = {"url": entry["url"]}
-            if fields.get("response_format") == "b64_json":
-                item["b64_json"] = base64.b64encode(Path(entry["local_path"]).read_bytes()).decode("ascii")
-            items.append(item)
-        return JSONResponse({"created": int(time_mod_fn().time()), "data": items})
+            return _openai_error_response(msg, error_type=err_type, status_code=code, headers=err_hdrs)
+        return await _finalize_image_response(
+            response,
+            client,
+            media_dir,
+            base_url,
+            response_format=fields.get("response_format"),
+            now_ts=int(time_mod_fn().time()),
+        )
 
     return [
         Route("/v1/images/generations", openai_images_generations, methods=["POST"]),

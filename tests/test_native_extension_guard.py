@@ -6,8 +6,8 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
-from starlette.testclient import TestClient
 from gemini_web_core.services.process_session_transport import ProcessSessionChunk
+from starlette.testclient import TestClient
 
 from gemini_web_gateway import http_api
 from gemini_web_gateway.protocol import _format_sticky_tool_reminder, _format_tools_instructions
@@ -19,7 +19,7 @@ from gemini_web_gateway.refusal_detector import (
     _is_truncated_unclosed_tool_call,
 )
 from gemini_web_gateway.stream_filter import _StreamTagFilter
-from gemini_web_gateway.stream_outcome import format_tool_amnesia_retry_anchor
+from gemini_web_gateway.stream_helpers import format_tool_amnesia_retry_anchor
 
 
 def _setup_stub_client(monkeypatch: Any) -> SimpleNamespace:

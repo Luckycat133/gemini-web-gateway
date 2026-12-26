@@ -292,7 +292,7 @@ def build_gateway_routes(
             "auth_reason": auth_snap["auth_reason"],
             "web_task_approvals_enabled": web_approvals_fn(),
             "task_approval_watcher_running": watcher_running,
-            "task_prefer_conversation_allow": prefer_conversation_allow_enabled(),
+            "task_prefer_conversation_allow": bool(web_approval_snap.get("prefer_conversation_allow", prefer_conversation_allow_enabled())),
             "web_task_approvals": web_approval_snap,
             "mac_app_approver_version": mac_app_approver_version,
             "mac_app_approvals_enabled": mac_approvals_on,
@@ -332,7 +332,7 @@ def build_gateway_routes(
             "process_session_max_prompt_bytes": summary["process_session_max_prompt_bytes"],
             "chat_only": summary["chat_only"],
             "web_task_approvals_enabled": web_approvals_fn(),
-            "task_prefer_conversation_allow": prefer_conversation_allow_enabled(),
+            "task_prefer_conversation_allow": bool(web_task_approval_status_snapshot().get("prefer_conversation_allow", prefer_conversation_allow_enabled())),
             "task_approval_watcher_running": watcher is not None and not watcher.done(),
             "mac_app_approvals_enabled": mac_app_approvals_enabled(),
         }

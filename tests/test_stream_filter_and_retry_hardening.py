@@ -160,3 +160,128 @@ def test_process_session_empty_output_does_not_loop_infinitely(monkeypatch, tmp_
         )
     assert resp.status_code == 502
     assert len(calls) == 2
+
+
+def test_is_loopback_bind_host_variants() -> None:
+    from gemini_web_gateway.cli import _is_loopback_bind_host
+
+    assert _is_loopback_bind_host("127.0.0.1")
+    assert _is_loopback_bind_host("127.0.1.5")
+    assert _is_loopback_bind_host("localhost")
+    assert _is_loopback_bind_host("LOCALHOST")
+    assert _is_loopback_bind_host("::1")
+    assert _is_loopback_bind_host("[::1]")
+    assert not _is_loopback_bind_host("0.0.0.0")
+    assert not _is_loopback_bind_host("::")
+    assert not _is_loopback_bind_host("192.168.1.50")
+    assert not _is_loopback_bind_host("")
+
+
+def test_cli_main_refuses_non_loopback_without_auth_and_allows_opt_in(monkeypatch, capsys) -> None:
+    import pytest
+
+    from gemini_web_gateway import cli
+
+    started: list[tuple[str, int]] = []
+    monkeypatch.delenv("GEMINI_GATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_GATEWAY_ALLOW_UNAUTHENTICATED_REMOTE", raising=False)
+    monkeypatch.setattr(cli, "rotate_gateway_log_if_needed", lambda: None)
+    monkeypatch.setattr(cli, "load_mcp_env_defaults", lambda: None)
+    monkeypatch.setattr(cli, "init_startup_infrastructure", lambda: None)
+    monkeypatch.setattr(
+        cli,
+        "gateway_runtime_summary",
+        lambda: {
+            "process_session_models": [],
+            "temporary_chat": False,
+            "auth_required": False,
+        },
+    )
+    monkeypatch.setattr(cli, "create_app", lambda: object())
+    monkeypatch.setattr(
+        cli.uvicorn,
+        "run",
+        lambda _app, host, port, log_level: started.append((host, port)),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--host", "0.0.0.0"])
+    assert "GEMINI_GATEWAY_API_KEY" in str(exc_info.value)
+    assert started == []
+
+    cli.main(["--host", "0.0.0.0", "--allow-unauthenticated-remote"])
+    assert started == [("0.0.0.0", 18090)]
+
+    monkeypatch.setenv("GEMINI_GATEWAY_ALLOW_UNAUTHENTICATED_REMOTE", "1")
+    cli.main(["--host", "192.168.1.10"])
+    assert started == [("0.0.0.0", 18090), ("192.168.1.10", 18090)]
+    _ = capsys.readouterr()
+
+
+def test_approval_task_patch_toggles_are_idempotent(monkeypatch, tmp_path) -> None:
+    import asyncio
+
+    created: list[asyncio.Task] = []
+    orig_create_task = asyncio.create_task
+
+    async def fake_watcher() -> None:
+        await asyncio.sleep(60)
+
+    async def fake_init() -> bool:
+        return True
+
+    def spy_create_task(coro, *args, **kwargs):
+        task = orig_create_task(coro, *args, **kwargs)
+        if getattr(coro, "__name__", "") == "fake_watcher":
+            created.append(task)
+        return task
+
+    monkeypatch.delenv("GEMINI_API_SKIP_WARMUP", raising=False)
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "initialize_client", fake_init)
+    monkeypatch.setattr(http_api, "watch_web_task_approvals", fake_watcher)
+    monkeypatch.setattr(asyncio, "create_task", spy_create_task)
+
+    with TestClient(http_api.create_app()) as tc:
+        # Lifespan warmup may start 1 initial watcher if enabled by default; normalize via False -> True -> True.
+        resp0 = tc.patch("/v1/gateway/config", json={"web_task_approvals_enabled": False})
+        assert resp0.status_code == 200
+        before = len(created)
+
+        resp1 = tc.patch("/v1/gateway/config", json={"web_task_approvals_enabled": True})
+        assert resp1.status_code == 200
+        resp2 = tc.patch("/v1/gateway/config", json={"web_task_approvals_enabled": True})
+        assert resp2.status_code == 200
+        assert len(created) == before + 1
+        first_task = created[-1]
+        assert not first_task.done()
+
+        resp_off = tc.patch("/v1/gateway/config", json={"web_task_approvals_enabled": False})
+        assert resp_off.status_code == 200
+        assert first_task.done()
+
+        resp3 = tc.patch("/v1/gateway/config", json={"web_task_approvals_enabled": True})
+        assert resp3.status_code == 200
+        assert len(created) == before + 2
+        for t in created:
+            if not t.done():
+                t.cancel()
+
+
+def test_json_endpoints_enforce_413_body_cap_and_reject_lone_surrogates(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
+    monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
+    monkeypatch.setattr(http_api, "_MAX_JSON_BODY_BYTES", 256)
+
+    oversized = '{"model":"gemini-4-neon","messages":[{"role":"user","content":"' + ("x" * 400) + '"}]}'
+    with TestClient(http_api.create_app()) as tc:
+        r_openai = tc.post("/v1/chat/completions", content=oversized, headers={"content-type": "application/json"})
+        assert r_openai.status_code == 413
+        r_anth = tc.post("/v1/messages", content=oversized, headers={"content-type": "application/json"})
+        assert r_anth.status_code == 413
+        r_img = tc.post("/v1/images/generations", content=oversized, headers={"content-type": "application/json"})
+        assert r_img.status_code == 413
+
+        bad_surrogate = b'{"model":"gemini-4-neon","messages":[{"role":"user","content":"bad \\uD800 text"}]}'
+        r_sur = tc.post("/v1/chat/completions", content=bad_surrogate, headers={"content-type": "application/json"})
+        assert r_sur.status_code == 400

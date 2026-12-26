@@ -92,6 +92,14 @@ def _copy_advertised_model(item: Mapping[str, Any]) -> dict[str, Any]:
     return copied
 
 
+def _canonicalize_model_family(family: str) -> str:
+    if family == "argon":
+        return "carbon"
+    if family == "hydrogen":
+        return "helium"
+    return family
+
+
 def _identify_known_web_family(item: Any) -> str | None:
     model_id = str(getattr(item, "model_id", "") or "").strip().lower()
     if model_id in _KNOWN_UPSTREAM_MODEL_FAMILIES:
@@ -119,11 +127,7 @@ def _identify_known_web_family(item: Any) -> str | None:
             return "auto"
         family = gemini_4_model_family(low)
         if family:
-            if family == "argon":
-                return "carbon"
-            if family == "hydrogen":
-                return "helium"
-            return family
+            return _canonicalize_model_family(family)
 
     for cand in candidates[:2]:
         low = cand.lower()
@@ -133,11 +137,7 @@ def _identify_known_web_family(item: Any) -> str | None:
             return "helium"
         for fam in ("helium", "hydrogen", "neon", "carbon", "argon"):
             if re.search(rf"\b{fam}\b", low):
-                if fam == "argon":
-                    return "carbon"
-                if fam == "hydrogen":
-                    return "helium"
-                return fam
+                return _canonicalize_model_family(fam)
     return None
 
 

@@ -71,7 +71,6 @@ from .concurrency import (
     _LimiterSnapshot as _LimiterSnapshot,
     _StreamGenerateRateLimitedError as _StreamGenerateRateLimitedError,
     _api_error_response_parts as _api_error_response_parts,
-    _api_error_status_and_message as _api_error_status_and_message,
     _await_or_disconnect as _await_or_disconnect,
     _collect_events_with_disconnect as _collect_events_with_disconnect,
     _is_retryable_upstream_error as _is_retryable_upstream_error,
@@ -137,6 +136,7 @@ from .routes_gateway import (
     gateway_runtime_summary as gateway_runtime_summary,
 )
 from .routes_inference import (
+    _MAX_JSON_BODY_BYTES as _MAX_JSON_BODY_BYTES,
     _header_truthy as _header_truthy,
     _resolve_temporary_chat as _resolve_temporary_chat,
     build_inference_routes,
@@ -222,19 +222,27 @@ def create_app() -> Starlette:
 
     async def _sweep_loop(interval: float) -> None:
         await asyncio.sleep(min(5.0, interval))
-        with suppress(Exception):
+        try:
             await _cleanup_if_due()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Initial cleanup sweep failed: %s", exc)
         while True:
             await asyncio.sleep(interval)
-            with suppress(Exception):
+            try:
                 await store.prune_expired()
-            with suppress(Exception):
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Sticky store prune failed: %s", exc)
+            try:
                 await _cleanup_if_due()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Cleanup sweep failed: %s", exc)
             if not os.environ.get("PYTEST_CURRENT_TEST"):
-                with suppress(Exception):
+                try:
                     from .cli import rotate_gateway_log_if_needed
 
-                    rotate_gateway_log_if_needed()
+                    await asyncio.to_thread(rotate_gateway_log_if_needed)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Gateway log rotation failed: %s", exc)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
@@ -259,10 +267,20 @@ def create_app() -> Starlette:
             for bg_task in {approval_task, current_approval, sweep_task, warmup_task}:
                 if bg_task is not None and not bg_task.done():
                     bg_task.cancel()
-                    with suppress(asyncio.CancelledError, Exception):
+                    try:
                         await bg_task
-            await limiter.close()
-            await store.close()
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Background task failed during shutdown: %s", exc)
+            try:
+                await asyncio.wait_for(limiter.close(), timeout=5.0)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Limiter close failed or timed out: %s", exc)
+            try:
+                await asyncio.wait_for(store.close(), timeout=10.0)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Sticky store close failed or timed out: %s", exc)
 
     middlewares: list[Middleware] = [Middleware(_GatewayAuthMiddleware)]
     allow_origins, allow_origin_regex, _ = _cors_policy()

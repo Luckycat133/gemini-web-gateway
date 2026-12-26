@@ -109,9 +109,6 @@ def build_openai_routes(
                 temporary_chat=temporary_chat,
                 telemetry=telemetry,
                 is_disconnected=request.is_disconnected,
-                require_tool_call=bool(
-                    allowed_tools and choice_mode and (choice_mode == "any" or choice_mode.startswith("tool:"))
-                ),
             )
         except Exception as err:
             code, error_body, err_hdrs = chat_error(err, False)
@@ -159,15 +156,14 @@ def build_openai_routes(
                     })
                     tool_idx = 0
                     out_text = ""
-                    thinking_parts: list[str] = []
-                    tool_out_tokens = 0
+                    reasoning_text = ""
+                    tool_calls_est: list[tuple[str, str]] = []
                     keepalive_fn = http_api_attr("_iter_with_keepalive", _iter_with_keepalive)
                     async for kind, payload in keepalive_fn(events):
                         if kind == "keepalive":
                             yield b": keepalive\n\n"
                         elif kind == "thinking":
-                            if include_usage:
-                                thinking_parts.append(str(payload))
+                            reasoning_text += str(payload)
                             yield _openai_sse({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -186,7 +182,7 @@ def build_openai_routes(
                             })
                         elif kind == "tool_use":
                             args_str = json.dumps(payload["input"], ensure_ascii=False)
-                            tool_out_tokens += _estimate_tool_call_tokens(str(payload["name"]), args_str)
+                            tool_calls_est.append((str(payload.get("name") or ""), args_str))
                             yield _openai_sse({
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -215,8 +211,12 @@ def build_openai_routes(
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
                     })
                     if include_usage:
-                        reasoning_tokens = _estimate_tokens("".join(thinking_parts))
-                        comp_tokens = reasoning_tokens + _estimate_tokens(out_text) + tool_out_tokens
+                        reasoning_tokens = _estimate_tokens(reasoning_text)
+                        comp_tokens = (
+                            reasoning_tokens
+                            + _estimate_tokens(out_text)
+                            + sum(_estimate_tool_call_tokens(name, args_str) for name, args_str in tool_calls_est)
+                        )
                         yield _openai_sse({
                             "id": req_id,
                             "object": "chat.completion.chunk",
@@ -243,12 +243,15 @@ def build_openai_routes(
             return StreamingResponse(oai_sse(), media_type="text/event-stream", headers=headers)
 
         done_info: dict[str, Any] = {}
+        thinking_buf: list[str] = []
         collect_fn = http_api_attr("_collect_events_with_disconnect", _collect_events_with_disconnect)
         try:
             for kind, payload in await collect_fn(
                 events, is_disconnected=request.is_disconnected
             ):
-                if kind == "done" and isinstance(payload, dict):
+                if kind == "thinking":
+                    thinking_buf.append(str(payload))
+                elif kind == "done" and isinstance(payload, dict):
                     done_info = payload
         except asyncio.CancelledError:
             return JSONResponse(
@@ -288,31 +291,32 @@ def build_openai_routes(
         raw_done_tools = done_info.get("tool_calls")
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
         message: dict[str, Any] = {"role": "assistant", "content": final_text if (final_text or not done_tools) else None}
+        raw_thinking = done_info.get("thinking")
+        thinking_text = str(raw_thinking) if raw_thinking else "".join(thinking_buf)
+        reasoning_tokens = _estimate_tokens(thinking_text)
         if done_tools:
+            serialized_tools: list[tuple[dict[str, Any], str]] = [
+                (call, json.dumps(call.get("input", {}), ensure_ascii=False)) for call in done_tools
+            ]
             message["tool_calls"] = [
                 {
                     "id": call["id"],
                     "type": "function",
-                    "function": {"name": call["name"], "arguments": json.dumps(call["input"], ensure_ascii=False)},
+                    "function": {"name": call["name"], "arguments": args_json},
                 }
-                for call in done_tools
+                for call, args_json in serialized_tools
             ]
-        if done_info.get("thinking"):
-            message["reasoning_content"] = done_info["thinking"]
-        if done_info.get("images"):
-            message["images"] = done_info["images"]
-        finish_reason = "tool_calls" if done_tools else "stop"
-        reasoning_tokens = _estimate_tokens(str(done_info.get("thinking") or ""))
-        comp_tokens = (
-            reasoning_tokens
-            + _estimate_tokens(final_text)
-            + sum(
-                _estimate_tool_call_tokens(
-                    str(call["name"]), json.dumps(call["input"], ensure_ascii=False)
+            comp_tokens = (
+                reasoning_tokens
+                + _estimate_tokens(final_text)
+                + sum(
+                    _estimate_tool_call_tokens(str(call.get("name") or ""), args_json)
+                    for call, args_json in serialized_tools
                 )
-                for call in done_tools
             )
-        )
+        else:
+            comp_tokens = reasoning_tokens + _estimate_tokens(final_text)
+        finish_reason = "tool_calls" if done_tools else "stop"
         return JSONResponse(
             {
                 "id": req_id,

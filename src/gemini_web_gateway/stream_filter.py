@@ -131,10 +131,13 @@ __all__ = [
     "_strip_transient_generation_failure_suffix",
 ]
 
+
 class _StreamTagFilter:
     """Incrementally strip <FollowUp .../> UI tags and parse <tool_call>...</tool_call> blocks."""
 
     _ORPHAN_JSON_MAX_BUFFER_CHARS = 262_144
+    _HEX_ESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\x([0-9a-fA-F]{2})")
+    _INT_TOKEN_RE = re.compile(r"-?(?:0|[1-9][0-9]*)")
     _ORPHAN_NAME_VALUE_RE = re.compile(r'\A\{\s*"name"\s*:\s*"([^"\\]+)"')
     _ORPHAN_NAME_PREFIX_RE = re.compile(
         r'\A\{\s*(?:"(?:n(?:a(?:m(?:e(?:"(?:\s*:\s*(?:"[^"\\]*)?)?)?)?)?)?)?)?\Z'
@@ -849,7 +852,7 @@ class _StreamTagFilter:
                     continue
                 except Exception:
                     pass
-            elif re.fullmatch(r"-?(?:0|[1-9][0-9]*)", stripped_val) and raw_val == stripped_val:
+            elif self._INT_TOKEN_RE.fullmatch(stripped_val) and raw_val == stripped_val:
                 try:
                     args[key] = int(stripped_val)
                     continue
@@ -862,11 +865,10 @@ class _StreamTagFilter:
             "input": args,
         }
 
-    @staticmethod
-    def _repair_hex_escapes(raw: str) -> str:
+    @classmethod
+    def _repair_hex_escapes(cls, raw: str) -> str:
         r"""Rewrite invalid JSON \xXX escapes (not double-escaped) to \u00XX."""
-        return re.sub(
-            r'(?<!\\)((?:\\\\)*)\\x([0-9a-fA-F]{2})',
+        return cls._HEX_ESCAPE_RE.sub(
             lambda m: f"{m.group(1)}\\u00{m.group(2)}",
             raw,
         )
@@ -935,8 +937,8 @@ async def _iter_with_keepalive(
     finally:
         if not task.done():
             task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await task
+        with suppress(asyncio.CancelledError, Exception, asyncio.TimeoutError):
+            await asyncio.wait_for(task, timeout=2.0)
 
 
 class _StreamLease:

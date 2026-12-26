@@ -9,8 +9,10 @@ import json
 import uuid
 import urllib.parse
 from email.utils import formatdate
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from starlette.testclient import TestClient
@@ -46,7 +48,9 @@ def test_text_attachment_upload_is_account_and_session_bound(monkeypatch, tmp_pa
             raise ConnectionError("upload transport failed")
         return reference
 
-    monkeypatch.setattr(ps, "_sdk_upload_file", upload)
+    from gemini_web_core.services import process_session_shell as ps_shell
+
+    monkeypatch.setattr(ps_shell, "_sdk_upload_file", upload)
 
     async def run():
         call = ps._upload_process_session_files(client, [str(path)], expected_account=owner, expected_session=session)
@@ -72,7 +76,9 @@ def test_text_attachment_refuses_unrelated_client_before_upload(monkeypatch, tmp
     async def upload(*args, **kwargs):
         uploaded.append(args)
 
-    monkeypatch.setattr(ps, "_sdk_upload_file", upload)
+    from gemini_web_core.services import process_session_shell as ps_shell
+
+    monkeypatch.setattr(ps_shell, "_sdk_upload_file", upload)
 
     async def run():
         with pytest.raises(ps.ProcessSessionAttachmentScopeChanged):
@@ -216,7 +222,9 @@ def test_attachment_transport_preserves_owner_and_native_dispatch(monkeypatch, t
 
     monkeypatch.setattr(client_manager, "get_extra_cookies", lambda: cookies)
     monkeypatch.setattr(ps, "_ensure_shell_config", shell)
-    monkeypatch.setattr(ps, "_sdk_upload_file", upload)
+    from gemini_web_core.services import process_session_shell as ps_shell
+
+    monkeypatch.setattr(ps_shell, "_sdk_upload_file", upload)
     monkeypatch.setattr(requests, "AsyncSession", Session)
     monkeypatch.setattr(ps, "parse_process_session_frame", lambda raw: ps.ProcessSessionFrame(
         text="Read partial" if raw == b"partial candidate" else "Read full attachment", cid="c_test",
@@ -392,7 +400,9 @@ def test_expired_sid_recovers_only_the_observed_original_request(monkeypatch, tm
 
     monkeypatch.setattr(client_manager, "get_extra_cookies", lambda: cookies)
     monkeypatch.setattr(ps, "_ensure_shell_config", shell)
-    monkeypatch.setattr(ps, "_sdk_upload_file", upload)
+    from gemini_web_core.services import process_session_shell as ps_shell
+
+    monkeypatch.setattr(ps_shell, "_sdk_upload_file", upload)
     monkeypatch.setattr(ps, "parse_process_session_frame", frame)
     monkeypatch.setattr(requests, "AsyncSession", Session)
     attachment = tmp_path / "message.txt"
@@ -861,3 +871,87 @@ def test_process_session_health_cooldowns_and_refusal_preserve_native_chat(monke
         assert r.json()["error"]["message"] == "I can't help with that."
         assert ps_attempts == 3
         assert sg_attempts == 0
+
+
+def test_mid_stream_disconnect_cancels_and_cleans_up(monkeypatch: Any, tmp_path: Path) -> None:
+    """Disconnecting mid-stream propagates cancellation and cleans up without zombie tasks."""
+    from gemini_web_gateway.stream_runner import _execute_gemini_stream
+    from gemini_web_gateway.sticky_store import StickyChatStore
+    from gemini_web_gateway.concurrency import _ConcurrencyLimiter
+    from gemini_web_gateway.protocol import _PreparedMessage
+
+    monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
+    stub = SimpleNamespace(_running=True, build_label="boq_test")
+    monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub))
+
+    closed = False
+
+    async def fake_ps(**_kwargs: Any):
+        nonlocal closed
+        try:
+            yield ps.ProcessSessionChunk(text="partial", cid="c_disc_1", rid="r_1", rcid="rc_1", is_final=False)
+            await asyncio.sleep(10)
+        finally:
+            closed = True
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_ps)
+
+    async def run() -> None:
+        store = StickyChatStore()
+        limiter = _ConcurrencyLimiter(max_concurrent=1, max_queued=1, queue_timeout=1.0)
+        _hit, _cid, _cached, lease = await _execute_gemini_stream(
+            store=store,
+            limiter=limiter,
+            endpoint="/v1/messages",
+            model="neon",
+            thinking_level="low",
+            effective_system="",
+            messages=[_PreparedMessage(role="user", fingerprint="u1", text="hi")],
+            allowed_tools=set(),
+            media_dir=tmp_path / "media",
+            base_url="http://127.0.0.1:18090",
+        )
+        try:
+            item = await lease.__anext__()
+            assert item[0] == "text"
+        finally:
+            await lease.aclose()
+
+    asyncio.run(run())
+    assert closed is True
+
+
+def test_release_cids_partial_ownership_and_cleanup_tracking() -> None:
+    from types import SimpleNamespace
+    from gemini_web_gateway.sticky_store import StickyChatStore
+
+    store = StickyChatStore()
+    cleaned: list[tuple[list[str], str | None]] = []
+
+    async def fake_cleanup(cids: list[str], *, retry_delay: float = 1.5, owner_account: str | None = None) -> None:
+        cleaned.append((list(cids), owner_account))
+
+    async def run() -> None:
+        lease = store.cleanup_lease()
+        lease.owner = "acct-a"
+        lease.pin("c_owned_1")
+        lease.pin("c_owned_2")
+        # Simulate another owner pinning c_shared as well.
+        store._cid_pins[("acct-b", "c_shared")] = (SimpleNamespace(), 1)
+        lease.cids.add("c_shared")
+
+        orig_cleanup = http_api._cleanup_chat_ids
+        http_api._cleanup_chat_ids = fake_cleanup
+        try:
+            await lease.release_cids(["c_owned_1", "c_foreign", "c_owned_1"], cleanup=True)
+        finally:
+            http_api._cleanup_chat_ids = orig_cleanup
+
+        assert "c_owned_1" not in lease.cids
+        assert "c_owned_2" in lease.cids
+        assert cleaned == [(["c_owned_1"], "acct-a")]
+        assert ("acct-a", "c_foreign") not in store._pending_cid_cleanup
+
+    asyncio.run(run())
+
+

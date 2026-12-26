@@ -30,56 +30,15 @@
   - Split `routes_responses.py` into focused `responses_protocol.py` + `responses_stream.py` modules, added protocol-level `require_tool_call` retry when `tool_choice` is required/named, and exposed subscription `account_tier` on `/health` with tier-filtered `/v1/models`.
 
 ## 0.1.36 (2026-12-25)
+>>>>>>> refs/remotes/origin/main
 
-- **Codex Desktop / CLI Model Picker Discovery (`routes_gateway.py`):**
-  - Return Codex's `{"models": [...]}` catalog schema (`slug`, `display_name`, `visibility: "list"`, `supported_reasoning_levels`, `context_window`, `priority`) when `client_version` is passed to `GET /v1/models` or `GET /models`, while preserving standard OpenAI `{"object": "list", "data": [...]}` for all other clients.
+- Count `tool_amnesia` retries toward the refusal retry budget (`929bf39`), reset per-attempt `observed_cids` and retain sticky chat on uncertain tool errors (`0c3681a`), deduplicate helpers/fix circular imports (`4918002`), deduplicate model family canonicalization (`9b94d56`), and clean stream execution helpers (`d043a23`).
 
-## 0.1.35 (2026-12-25)
-
-- **OpenAI Responses API & Root-Path Route Aliases (`routes_responses.py`, `routes_inference.py`, `routes_openai.py`, `routes_anthropic.py`, `routes_gateway.py`, `routes_images.py`, `cli.py`):**
-  - Add `POST /v1/responses` and `POST /responses` implementing OpenAI Responses API non-streaming JSON and streaming SSE (`response.created`, `response.in_progress`, reasoning summary, `response.output_text.*`, `response.function_call_arguments.*`, `response.completed`, `response.failed`) with `_iter_with_keepalive` and full `function_call` / `function_call_output` round-tripping.
-  - Add root-path route aliases for `/chat/completions`, `/messages`, `/messages/count_tokens`, `/models`, `/models/{model_id:path}`, `/images/generations`, and `/images/edits`.
-  - Update CLI startup banner to advertise `/v1/responses` and `/responses`.
-
-## 0.1.34 (2026-12-21)
-
-- **Account Abuse Circuit-Breaker & Traffic Smoothing (`concurrency.py`, `stream_runner.py`, `stream_outcome.py`, `routes_gateway.py`, `cli.py`):**
-  - Add a hard circuit-breaker (`_AccountAbusePausedError` -> HTTP 503 with `Retry-After` and `x-should-retry: false`) that immediately pauses gateway traffic for 30 minutes when Google reports a non-clean `_abuse_status` (or 5 minutes after 3 consecutive upstream `403`/`429`/temporary-block responses), surfacing `account_abuse_guard` and degraded reasons on `/health`.
-  - Add lightweight randomized launch jitter (150–650ms default, configurable via `GEMINI_API_REQUEST_JITTER_MS`) and adaptive soft-refusal (`canned_refusal`) jittered backoff + burst pacing without altering configured concurrency limits.
-  - Set `GEMINI_API_FRESH_INIT=1` on gateway startup so the long-running daemon always performs a fresh `abuse_status` check while short-lived CLI processes reuse `gemini-web-core`'s 10-minute bootstrap cache.
-
-## 0.1.33 (2026-12-21)
-
-- **Slim Down Gateway Tool Prompts (`tool_protocol.py`, `stream_outcome.py`):**
-  - Cut `_format_tools_instructions`, `_format_sticky_tool_reminder`, and `format_tool_amnesia_retry_anchor` prompt boilerplate by >55% (removing redundant per-turn prose while keeping the core `<tool_call>` protocol and relying on zero-token runtime guards for action-card retry, sticky eviction, and `<TemplateWidget>` filtering).
-
-## 0.1.32 (2026-12-21)
-
-- **Refine Anti-Extension Prompt Phrasing & Backticked `<tool_call>` Guard (`tool_protocol.py`, `stream_outcome.py`, `refusal_detector.py`):**
-  - Replace ALL-CAPS prohibition phrasing in tool prompts with neutral, cooperative instructions so Gemini's prompt-injection filter does not refuse `<tool_call>` emission while still preventing `retriever:expand_tools` / NotebookLM creation.
-  - Ignore inline backticked `` `<tool_call>` `` mentions in `_is_truncated_unclosed_tool_call` so refusal text discussing `<tool_call>` is not misclassified as a truncated tool call or given a `processSession` cooldown.
-
-## 0.1.31 (2026-12-21)
-
-- **Prevent Gemini Web Server-Side NotebookLM & Extension Leaks (`tool_protocol.py`, `refusal_detector.py`, `stream_filter.py`, `stream_outcome.py`, `stream_runner.py`):**
-  - Strengthen tool bridge, sticky reminder, and tool-amnesia retry prompts to unconditionally forbid `retriever:expand_tools`, `retriever:expand_skills`, Google NotebookLM mutations, Google Workspace apps, `<TemplateWidget>`, and confirmation action cards for any purpose (clarifying that client-side `NotebookEdit` targets local `.ipynb` files via `<tool_call>`, never Google NotebookLM).
-  - Detect unquoted Gemini native confirmation action-card replies (`googleusercontent.com/action_card_content/<uuid>`) as retryable native-tool drift (ignoring code fences and backticked literals) so the gateway retries fresh instead of returning broken confirmation cards or poisoning sticky sessions.
-  - Evict sticky server-side chats whenever a completed reply leaks an unquoted `gemini.google.com/notebook/<uuid>` or native action card URL, and strip `<TemplateWidget>...</TemplateWidget>` UI tags outside markdown code blocks in `_StreamTagFilter`.
-
-## 0.1.30 (2026-12-20)
-
-- **Accurate CJK & Thinking Token Estimation (`tool_protocol.py`, `routes_anthropic.py`, `routes_openai.py`, `stream_outcome.py`, `stream_runner.py`):**
-  - Weight non-ASCII/CJK characters at ~1.25 tokens/char while preserving ~4 chars/token for ASCII (`_estimate_tokens`), and include both tool names and CJK-weighted JSON arguments (`_estimate_tool_call_tokens`).
-  - Include thinking/reasoning tokens in Anthropic streaming & non-streaming `usage.output_tokens`, OpenAI streaming (`include_usage=True`) & non-streaming `usage.completion_tokens` (plus `completion_tokens_details.reasoning_tokens`), and internal gateway telemetry `output_tokens_est`.
-
-## 0.1.29 (2026-12-20)
-
-- **Sticky Prompt-Cache & Latency Optimizations (Zero Concurrency Changes):**
-  - **Additive-tool sticky matching (`sticky_store.py`, `stream_prompt_prep.py`, `stream_runner.py`):** Preserve sticky server-chat hits when clients add new tools mid-session (e.g. Claude Code `ToolSearch`), injecting only `Newly available tools for this session:` in the delta prompt while strictly missing if tools are removed or modified; track multi-branch base entries and raise per-chat checkpoints from `4` to `8`.
-  - **Volatile header normalization & tool signature caching (`tool_protocol.py`, `protocol.py`):** Strip volatile `x-anthropic-billing-header` and `claude-mem` observer-outage counter lines when computing sticky hashes, and memoize `_format_tool_signature_from_json` (`lru_cache(256)`).
-  - **Lazy `fresh_prompt` & non-blocking remote chat cleanup:** Skip building full multi-turn `fresh_prompt` strings on sticky hits unless `retry_fresh` fires, and dispatch remote chat cleanup via tracked background tasks (with bounded shutdown drain) instead of blocking the request hot path.
-- **Refusal Hardening & Modular Stream Split:**
-  - Harden `refusal_detector.py` against `claude-mem` outage echoes and `default_api:*` tool-amnesia phrases, and split `stream_helpers.py` / `stream_policy.py` into `stream_prompt_prep.py` and `stream_outcome.py`.
+- Harden streaming pipeline (`stream_filter.py`, `stream_helpers.py`, `stream_runner.py`, `tool_protocol.py`) with pre-compiled regexes, bounded buffers, and clean cancellation/cleanup handling.
+- Add CLI port (`1..65535`) validation and bounded/safe telemetry & log rotation hygiene.
+- Harden CI workflow triggers (`refactor/*`), concurrency cancellation, explicit read permissions, and blocking `mypy` type checking.
+- Deduplicate tool JSON serialization, align retry counters/config rollback, harden sticky-store eviction/reservations, and move cleanup off async `finally` blocks (`d0cb3a3`, `493c1b2`, `135483e`, `6039bc9`).
+- Note `gemini-web-core>=0.1.22,<0.2` baseline parity in `pyproject.toml` and pin `gemini-auto-approver` (`@v0.1.7`) / `gemini-web-core` (`@v0.1.22`) in `.github/workflows/ci.yml` with `0.1.28` release parity.
 
 ## 0.1.28 (2026-12-19)
 
