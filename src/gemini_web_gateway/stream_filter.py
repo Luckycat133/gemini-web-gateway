@@ -743,11 +743,11 @@ class _StreamTagFilter:
         unlinked = self._unwrap_self_links(cleaned)
         if unlinked != cleaned:
             candidates.append(unlinked)
-        repaired_cleaned = self._repair_hex_escapes(cleaned)
+        repaired_cleaned = self._repair_invalid_json_escapes(cleaned)
         if repaired_cleaned not in candidates:
             candidates.append(repaired_cleaned)
         if unlinked != cleaned:
-            repaired_unlinked = self._repair_hex_escapes(unlinked)
+            repaired_unlinked = self._repair_invalid_json_escapes(unlinked)
             if repaired_unlinked not in candidates:
                 candidates.append(repaired_unlinked)
 
@@ -874,6 +874,56 @@ class _StreamTagFilter:
         )
 
     @classmethod
+    def _repair_invalid_json_escapes(cls, raw: str) -> str:
+        r"""Repair invalid JSON escapes inside string literals while preserving valid escapes."""
+        text = cls._repair_hex_escapes(raw)
+        out: list[str] = []
+        in_str = False
+        i = 0
+        n = len(text)
+        valid_simple = {'"', '\\', '/', 'b', 'f', 'n', 'r', 't'}
+        hex_digits = set("0123456789abcdefABCDEF")
+        while i < n:
+            ch = text[i]
+            if not in_str:
+                out.append(ch)
+                if ch == '"':
+                    in_str = True
+                i += 1
+                continue
+            if ch == '"':
+                out.append(ch)
+                in_str = False
+                i += 1
+                continue
+            if ch != '\\':
+                out.append(ch)
+                i += 1
+                continue
+            if i + 1 >= n:
+                out.append('\\\\')
+                i += 1
+                continue
+            nxt = text[i + 1]
+            if nxt in valid_simple:
+                out.append('\\')
+                out.append(nxt)
+                i += 2
+                continue
+            if (
+                nxt == 'u'
+                and i + 5 < n
+                and all(text[k] in hex_digits for k in range(i + 2, i + 6))
+            ):
+                out.append(text[i : i + 6])
+                i += 6
+                continue
+            out.append('\\\\')
+            out.append(nxt)
+            i += 2
+        return "".join(out)
+
+    @classmethod
     def _try_load_json_dict(cls, raw: str) -> dict[str, Any] | None:
         stripped = raw.strip()
         candidates = [raw]
@@ -887,7 +937,7 @@ class _StreamTagFilter:
                 try:
                     loaded = json.loads(text, strict=strict)
                 except json.JSONDecodeError:
-                    repaired = cls._repair_hex_escapes(text)
+                    repaired = cls._repair_invalid_json_escapes(text)
                     if repaired != text:
                         try:
                             loaded = json.loads(repaired, strict=strict)

@@ -52,6 +52,10 @@ _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"|\bclient[- ]side\s+tools?\s+(?:not|were\s+not|cannot\s+be)\s+executed\s+in\s+this\s+(?:runtime|environment|session|turn)\b"
     r"|\bno\s+client\s+\[tool_result\][^\n.!?)）]{0,40}\bwere\s+executed\b"
     r"|\bwithout\s+direct\s+(?:filesystem|file[- ]?system|file[- ]?write|shell)(?:\s*/\s*(?:filesystem|file[- ]?system|file[- ]?write|shell|execution))*\s+execution\b"
+    r"|\bclient[- ]side\s+(?:[A-Za-z0-9_.-]+(?:\s+|[/-])){0,4}tools?\s*\([^)\n]{1,120}\)\s+(?:aren['’]t|isn['’]t|(?:are|is|were|was)\s+(?:not|never)|never)\s+(?:registered|available|exposed|loaded|enabled)\b"
+    r"|\bI\s+(?:cannot|can['’]t|am\s+unable\s+to)\s+(?:execute|run|invoke|call)\s+client[- ]side\s+tools?\b"
+    r"|\b(?:tool|function)\s+calls?\s+in\s+the\s+conversation\s+history\s+(?:were|are)\s+(?:simulated|replayed|mocked)\b"
+    r"|\bclient[- ]side\s+[A-Za-z0-9_.-]+(?:\s*/\s*[A-Za-z0-9_.-]+)+\s+tools?\s+(?:were|are)\s+(?:not\s+available|unavailable|not\s+registered|missing|disabled)\b"
     r")",
     re.IGNORECASE,
 )
@@ -157,7 +161,10 @@ _CANNED_REFUSAL_RE = re.compile(
     r"I seem to be encountering an error|"
     r"I encountered an error doing what you asked|"
     r"I (?:can['’]t|cannot) (?:help|assist) with that|"
-    r"Sorry,?\s*I (?:can['’]t|cannot) (?:help|assist|do that)"
+    r"Sorry,?\s*I (?:can['’]t|cannot) (?:help|assist|do that)|"
+    r"身为一个(?:大)?(?:语言模型|文本\s*AI)|"
+    r"我的设计用途只是(?:处理和)?生成文本|"
+    r"作为(?:一个|一名)?(?:大)?(?:语言模型|文本\s*AI)[，,]?\s*我(?:无法|不能|没法)"
     r")",
     re.IGNORECASE,
 )
@@ -310,12 +317,12 @@ def _is_tool_amnesia_refusal(
     if _is_native_action_card_reply(text):
         return True
     cleaned = _strip_amnesia_scan_copy(text)
+    for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(cleaned):
+        if not _is_quoted_match(cleaned, match.start()):
+            return True
     lead = cleaned if scan_full else cleaned[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
     if not lead:
         return False
-    for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(lead):
-        if not _is_quoted_match(lead, match.start()):
-            return True
     for pattern in (_TOOL_AMNESIA_EN_RE, _TOOL_AMNESIA_ZH_RE):
         for match in pattern.finditer(lead):
             if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):

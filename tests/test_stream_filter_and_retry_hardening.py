@@ -285,3 +285,29 @@ def test_json_endpoints_enforce_413_body_cap_and_reject_lone_surrogates(monkeypa
         bad_surrogate = b'{"model":"gemini-4-neon","messages":[{"role":"user","content":"bad \\uD800 text"}]}'
         r_sur = tc.post("/v1/chat/completions", content=bad_surrogate, headers={"content-type": "application/json"})
         assert r_sur.status_code == 400
+
+
+def test_stream_tag_filter_repairs_invalid_json_escapes_in_tool_calls() -> None:
+    flt = _StreamTagFilter({"Edit"})
+    raw = (
+        '<tool_call>'
+        '{"name":"Edit","arguments":{"file_path":"a.py","old_string":"\\s+\\d+\\(\\\'x\\\')","new_string":"\\s\\n\\t\\u0041\\x1b"}}'
+        '</tool_call>'
+    )
+    events = flt.feed(raw)
+    events.extend(flt.finalize())
+    tool_uses = [payload for kind, payload in events if kind == "tool_use"]
+    assert len(tool_uses) == 1
+    tool = tool_uses[0]
+    assert tool["name"] == "Edit"
+    assert tool["input"]["old_string"] == r"\s+\d+\(\'x\')"
+    assert tool["input"]["new_string"] == "\\s\n\tA\x1b"
+
+
+def test_repair_invalid_json_escapes_preserves_valid_and_hex_escapes() -> None:
+    raw = r'{"pat": "\\s\n\t\u0041\x1b", "raw_re": "\s\d\(\'z\'"}'
+    repaired = _StreamTagFilter._repair_invalid_json_escapes(raw)
+    loaded = __import__("json").loads(repaired)
+    assert loaded["pat"] == "\\s\n\tA\x1b"
+    assert loaded["raw_re"] == r"\s\d\(\'z\'"
+

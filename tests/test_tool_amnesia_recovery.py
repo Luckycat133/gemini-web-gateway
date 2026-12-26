@@ -399,3 +399,69 @@ def test_split_chunk_xml_and_json_tool_calls_parse_cleanly() -> None:
     assert len(tool_events) == 1
     assert tool_events[0]["name"] == "Bash"
     assert tool_events[0]["input"] == {"command": "pwd"}
+
+
+def test_new_tool_amnesia_leak_phrases_and_trailing_disclaimer() -> None:
+    """All 5 leak phrases and >1500-char trailing disclaimer must be detected."""
+    allowed = {"Bash", "Read", "Edit", "Write"}
+    phrases = [
+        "client-side filesystem/shell tools (Bash, Read, Edit, Write) aren't registered in this session's tool schema",
+        "client-side execution tools (Bash and Edit) are not registered in the active server registry (INVALID_ARGUMENT)",
+        "I cannot execute client-side tools in this turn.",
+        "The tool calls in the conversation history were simulated during replay.",
+        "client-side Read/Bash tools were not available in this runtime.",
+    ]
+    for phrase in phrases:
+        assert _is_tool_amnesia_refusal(phrase, allowed_tools=allowed) is True, phrase
+
+    long_trailing = (
+        "Detailed walkthrough and analysis. " * 60
+        + "\n\n*(Note: client-side Read/Bash tools were not available in this runtime.)*"
+    )
+    assert len(long_trailing) > 1500
+    assert _is_tool_amnesia_refusal(long_trailing, allowed_tools=allowed) is True
+
+
+def test_new_tool_amnesia_negatives_quoted_backticks_fenced_and_prose() -> None:
+    """Quoted phrases, backticks, fenced code blocks, and normal prose must not false-positive."""
+    allowed = {"Bash", "Read", "Edit", "Write"}
+    negatives = [
+        '"client-side execution tools (Bash and Edit) are not registered in the active server registry (INVALID_ARGUMENT)"',
+        "`I cannot execute client-side tools in this turn.`",
+        "```\nThe tool calls in the conversation history were simulated.\n```",
+        "Our client-side tools are registered in mcp_config.json",
+        "Our client-side tools (Bash, Read) are registered in mcp_config.json",
+    ]
+    for sample in negatives:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools=allowed) is False, sample
+
+
+def test_evaluate_completed_attempt_failure_raises_completed_failure_when_exhausted() -> None:
+    """evaluate_completed_attempt_failure raises _ChatUpstreamError(completed_failure=True) once exhausted."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from gemini_web_gateway.stream_outcome import _ChatUpstreamError, evaluate_completed_attempt_failure
+
+    with pytest.raises(_ChatUpstreamError) as exc_info:
+        evaluate_completed_attempt_failure(
+            candidate_visible="client-side execution tools (Bash and Edit) are not registered in the active server registry (INVALID_ARGUMENT).",
+            allowed_tools={"Bash", "Edit"},
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=False,
+            use_ps=True,
+            final_response=SimpleNamespace(is_final=True, images=[]),
+            limiter=SimpleNamespace(),
+            endpoint="/v1/messages",
+            model="neon",
+            upstream_timeout=60.0,
+            started=0.0,
+            slot_acquired_at=0.0,
+            completed_failure_retries=0,
+            canned_refusal_retries=2,
+            backoff_schedule=(1.0, 2.0),
+            retry_budget_fn=lambda t: t,
+        )
+    assert exc_info.value.completed_failure is True

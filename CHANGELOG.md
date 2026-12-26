@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.41 (2026-12-26)
+
+- **Expanded Tool-Amnesia & Canned Refusal Detection (`refusal_detector.py`):**
+  - Added `_TOOL_AMNESIA_NATIVE_LEAK_RE` patterns for unregistered client-side tools, inability to execute client-side tools, simulated/replayed/mocked history calls, and unavailable client-side `<ToolName>/<ToolName>` tool lists.
+  - Added Chinese `_CANNED_REFUSAL_RE` variants (`身为一个...`, `我的设计用途只是...`, `作为...我无法/不能/没法`).
+  - Scanned `_TOOL_AMNESIA_NATIVE_LEAK_RE` across full `cleaned` text so trailing disclaimers beyond the lead window are still caught while keeping `_TOOL_AMNESIA_EN_RE` and `_TOOL_AMNESIA_ZH_RE` bounded to `lead` unless `scan_full=True`.
+
 ## 0.1.40 (2026-12-26)
 
 - **Account-Scoped `/v1/quota` TTL Cache, Single-Flight Coalescing & Cooldown Shield (`routes_gateway.py`):**
