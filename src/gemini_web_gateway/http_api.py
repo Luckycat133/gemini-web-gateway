@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 import inspect
 import logging
 import os
@@ -209,9 +209,7 @@ async def _call_cleanup_due_remote_chats() -> object:
     if sig is not None:
         params = sig.parameters
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        accepts_kwargs = has_var_kw or (
-            "max_items" in params and "time_budget_seconds" in params
-        )
+        accepts_kwargs = has_var_kw or ("max_items" in params and "time_budget_seconds" in params)
     if accepts_kwargs:
         return await cleanup_due_remote_chats(max_items=20, time_budget_seconds=20.0)
     return await cleanup_due_remote_chats()
@@ -228,11 +226,27 @@ def create_app() -> Starlette:
     telemetry = GatewayTelemetry()
     media_dir = _media_dir()
 
+    cleanup_backoff_seconds = 60.0
+    cleanup_backoff_max_seconds = 300.0
+    cleanup_retry_not_before = 0.0
+    cleanup_consecutive_failures = 0
+
+    def _is_client_rate_limited() -> bool:
+        try:
+            client_manager = get_gemini_client()
+        except Exception:  # noqa: BLE001
+            return False
+        is_rl = getattr(client_manager, "is_rate_limited", None)
+        if callable(is_rl):
+            try:
+                return bool(is_rl())
+            except Exception:  # noqa: BLE001
+                return False
+        return bool(is_rl)
+
     async def _warmup_client() -> None:
         try:
             await initialize_client()
-            with suppress(Exception):
-                await cleanup_due_remote_chats()
             logger.info("Gemini Web client warmup complete.")
         except asyncio.CancelledError:
             raise
@@ -240,9 +254,42 @@ def create_app() -> Starlette:
             logger.warning("Gemini Web client warmup failed: %s", _format_exc(exc))
 
     async def _cleanup_if_due() -> None:
+        nonlocal cleanup_retry_not_before, cleanup_consecutive_failures
+        now = time.time()
+        if now < cleanup_retry_not_before:
+            return
+        snap = limiter.snapshot()
+        if snap["active"] > 0 or snap["queued"] > 0:
+            return
+        if _is_client_rate_limited():
+            return
         pending = list_pending_remote_chat_cleanup()
-        if any(item["delete_at"] <= time.time() for item in pending.values()):
-            await asyncio.wait_for(_call_cleanup_due_remote_chats(), timeout=45.0)
+        if any(item["delete_at"] <= now for item in pending.values()):
+            try:
+                await asyncio.wait_for(_call_cleanup_due_remote_chats(), timeout=45.0)
+            except Exception as exc:  # noqa: BLE001
+                err_text = _format_exc(exc).lower()
+                if (
+                    "rate_limit" in err_text.replace("-", "_")
+                    or "clientratelimited" in err_text
+                    or "temporarilyblocked" in err_text
+                    or "429" in err_text
+                ):
+                    cleanup_consecutive_failures += 1
+                    delay = min(
+                        cleanup_backoff_max_seconds,
+                        cleanup_backoff_seconds * (2 ** (cleanup_consecutive_failures - 1)),
+                    )
+                    cleanup_retry_not_before = time.time() + delay
+                    logger.debug(
+                        "Cleanup sweep deferred for %.0fs due to rate limit: %s",
+                        delay,
+                        _format_exc(exc),
+                    )
+                    return
+                raise
+            cleanup_consecutive_failures = 0
+            cleanup_retry_not_before = 0.0
 
     async def _sweep_loop(interval: float) -> None:
         await asyncio.sleep(min(5.0, interval))
