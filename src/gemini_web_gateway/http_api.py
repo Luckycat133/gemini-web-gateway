@@ -200,6 +200,23 @@ def _format_exc(exc: BaseException) -> str:
     return f"{name}: {detail}" if detail else name
 
 
+async def _call_cleanup_due_remote_chats() -> object:
+    try:
+        sig = inspect.signature(cleanup_due_remote_chats)
+    except (TypeError, ValueError):
+        sig = None
+    accepts_kwargs = False
+    if sig is not None:
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_kwargs = has_var_kw or (
+            "max_items" in params and "time_budget_seconds" in params
+        )
+    if accepts_kwargs:
+        return await cleanup_due_remote_chats(max_items=20, time_budget_seconds=20.0)
+    return await cleanup_due_remote_chats()
+
+
 def create_app() -> Starlette:
     """Create the ASGI application exposing Anthropic + OpenAI endpoints over Gemini Web."""
     store = StickyChatStore(idle_ttl_seconds=_sticky_idle_ttl())
@@ -221,25 +238,6 @@ def create_app() -> Starlette:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("Gemini Web client warmup failed: %s", _format_exc(exc))
-
-    async def _call_cleanup_due_remote_chats() -> object:
-        try:
-            sig = inspect.signature(cleanup_due_remote_chats)
-        except (TypeError, ValueError):
-            sig = None
-        accepts_kwargs = False
-        if sig is not None:
-            params = sig.parameters
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            accepts_kwargs = has_var_kw or (
-                "max_items" in params and "time_budget_seconds" in params
-            )
-        if accepts_kwargs:
-            try:
-                return await cleanup_due_remote_chats(max_items=20, time_budget_seconds=20.0)
-            except TypeError:
-                return await cleanup_due_remote_chats()
-        return await cleanup_due_remote_chats()
 
     async def _cleanup_if_due() -> None:
         pending = list_pending_remote_chat_cleanup()

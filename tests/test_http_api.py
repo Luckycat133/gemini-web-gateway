@@ -1507,6 +1507,7 @@ def test_concurrency_limiter_returns_cloud_overload_and_rate_limit_statuses(monk
         })
         assert r_rl.status_code == 429
         assert r_rl.headers["retry-after"] == "42"
+        assert r_rl.json()["error"]["type"] == "rate_limit_error"
 
 
 def test_format_exc_handles_empty_and_non_empty_messages():
@@ -1516,38 +1517,36 @@ def test_format_exc_handles_empty_and_non_empty_messages():
 
 
 def test_cleanup_if_due_passes_budget_and_falls_back_for_legacy_callable(monkeypatch):
-    import time as time_mod
-
-    now = time_mod.time()
-    monkeypatch.setattr(
-        http_api,
-        "list_pending_remote_chat_cleanup",
-        lambda: {"chat-1": {"delete_at": now - 1}},
-    )
-
-    recorded_calls: list[tuple[tuple, dict]] = []
+    recorded_calls: list[dict] = []
 
     async def cleanup_with_budget(*, max_items: int = 100, time_budget_seconds: float = 60.0):
-        recorded_calls.append(((), {"max_items": max_items, "time_budget_seconds": time_budget_seconds}))
+        recorded_calls.append({"max_items": max_items, "time_budget_seconds": time_budget_seconds})
 
     monkeypatch.setattr(http_api, "cleanup_due_remote_chats", cleanup_with_budget)
-    # Verify _cleanup_if_due's signature/budget contract via create_app lifespan sweep.
-    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
-    monkeypatch.setenv("GEMINI_API_SWEEP_INTERVAL", "0.02")
-    with TestClient(http_api.create_app()):
-        time_mod.sleep(0.08)
-    assert recorded_calls, "expected budgeted cleanup_due_remote_chats to be called"
-    assert recorded_calls[0] == ((), {"max_items": 20, "time_budget_seconds": 20.0})
+    asyncio.run(http_api._call_cleanup_due_remote_chats())
+    assert recorded_calls == [{"max_items": 20, "time_budget_seconds": 20.0}]
 
-    legacy_calls = []
+    legacy_calls = 0
 
     async def cleanup_zero_arg():
-        legacy_calls.append(True)
+        nonlocal legacy_calls
+        legacy_calls += 1
 
     monkeypatch.setattr(http_api, "cleanup_due_remote_chats", cleanup_zero_arg)
-    with TestClient(http_api.create_app()):
-        time_mod.sleep(0.08)
-    assert legacy_calls, "expected legacy zero-arg cleanup_due_remote_chats to be called"
+    asyncio.run(http_api._call_cleanup_due_remote_chats())
+    assert legacy_calls == 1
+
+    error_calls = 0
+
+    async def cleanup_budgeted_raises_type_error(*, max_items: int = 100, time_budget_seconds: float = 60.0):
+        nonlocal error_calls
+        error_calls += 1
+        raise TypeError("internal failure")
+
+    monkeypatch.setattr(http_api, "cleanup_due_remote_chats", cleanup_budgeted_raises_type_error)
+    with pytest.raises(TypeError, match="internal failure"):
+        asyncio.run(http_api._call_cleanup_due_remote_chats())
+    assert error_calls == 1
 
 
 def test_recovery_timeout_is_retried_and_concurrent_retry_does_not_reset_shared_client(monkeypatch, tmp_path):
