@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
+import inspect
 import logging
 from pathlib import Path
 from typing import Any
@@ -176,6 +177,12 @@ def build_upstream_stream(
             temporary=temporary_turn,
             timeout=attempt_timeout,
         )
+    if inspect.iscoroutine(upstream_iter):
+        async def _await_iter(coro=upstream_iter):
+            gen = await coro
+            async for item in gen:
+                yield item
+        upstream_iter = _await_iter()
     return chat, upstream_iter
 
 

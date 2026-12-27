@@ -317,6 +317,8 @@ def test_explicit_sdk_http_routes_disable_task_payload_slots(monkeypatch, tmp_pa
     monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=client))
     native = AsyncMock(side_effect=AssertionError("the selected SDK route must not dispatch native Chat"))
     monkeypatch.setattr(http_api, "_stream_process_session", native)
+    if sdk_route == "image":
+        monkeypatch.setattr(http_api, "supports_process_session_files", lambda _files: False)
     content = (
         "Hello"
         if sdk_route == "disabled"

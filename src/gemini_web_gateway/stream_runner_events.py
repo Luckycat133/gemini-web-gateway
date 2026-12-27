@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext, suppress
+import inspect
 import time
 from typing import Any
 
@@ -409,6 +410,14 @@ async def consume_upstream_stream(
         ps_suppress_failures = False
         early_aborted_tool_amnesia = False
         try:
+            def _reset_acc_and_filter() -> None:
+                nonlocal text_acc, tag_filter
+                text_acc = _FieldDeltaAccumulator("text_delta", "text")
+                tag_filter = _StreamTagFilter(allowed_tools)
+                reset_pre_emission_state_cb()
+
+            if inspect.isawaitable(upstream_iter):
+                upstream_iter = await upstream_iter
             async for chunk in upstream_iter:
                 state["final_response"] = chunk
                 thought_piece = thought_acc.consume(chunk)
@@ -435,12 +444,17 @@ async def consume_upstream_stream(
                         ps_last_text=ps_last_text,
                         raw_ps_text=raw_ps_text,
                         downstream_emitted=state["downstream_emitted"],
-                        reset_callback=reset_pre_emission_state_cb,
+                        reset_callback=_reset_acc_and_filter,
                     )
                 text_piece = text_acc.consume(chunk)
                 if text_piece:
+                    prev_tools = len(tool_calls)
                     for ev in handle_tag_events_cb(tag_filter.feed(text_piece), check_hold=True):
+                        if ev[0] == "tool_use":
+                            state["downstream_emitted"] = True
                         yield ev
+                    if len(tool_calls) > prev_tools:
+                        state["downstream_emitted"] = True
                 if (
                     state["provisional_mode"]
                     and allowed_tools

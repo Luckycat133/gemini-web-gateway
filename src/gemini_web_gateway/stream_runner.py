@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from contextlib import aclosing, nullcontext, suppress
+from contextlib import aclosing
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -17,19 +18,15 @@ from gemini_web_core.client_wrapper import (
     initialize_client,
     schedule_remote_chat_cleanup,
 )
-from gemini_web_core.constants import is_generation_failure_reply
 from gemini_web_core.domain.results import DomainErrorCode, classify_exception
 from gemini_web_core.infrastructure.account_identity import current_account_key
-from gemini_web_core.services.cleanup_scope import observe_cleanup_frames
 from gemini_web_core.services.process_session_transport import (
     ProcessSessionAttachmentScopeChanged,
-    ProcessSessionUncertainError,
     extract_process_session_continuation,
     process_session_enabled,
     process_session_models,
 )
 from gemini_web_core.services.resilience import try_auto_refresh_auth
-from gemini_web_core.utils import extract_remote_chat_id
 
 from .concurrency import (
     _SERIALIZED_PROCESS_SESSION_MODELS,
@@ -43,7 +40,6 @@ from .concurrency import (
 from .protocol import (
     _PreparedMessage,
     _estimate_tokens,
-    _extract_chat_cid,
     _extract_sticky_system_parts,
     _format_images_markdown,
     _inline_prompt_max_bytes,
@@ -59,24 +55,15 @@ from .stream_filter import (
     _has_unquoted_native_notebook_url,
     _is_native_action_card_reply,
     _is_tool_amnesia_refusal,
-    _is_transient_generation_failure,
-    _should_hold_provisional_buffer,
-    _strip_transient_generation_failure_suffix,
 )
 from .stream_helpers import (
-    build_done_payload,
     build_upstream_stream,
     collect_cleanup_targets,
     evaluate_completed_attempt_failure,
-    finalize_sticky_session,
-    flush_provisional_events,
     format_tool_amnesia_retry_anchor,
     prepare_attempt_prompt_and_attachments,
     prepare_sticky_prompt,
-    record_and_log_outcome,
     record_emitted_text,
-    record_emitted_tool,
-    update_ps_last_text,
 )
 from .stream_runner_helpers import (
     _CODE_1095_BACKOFF_SECONDS as _CODE_1095_BACKOFF_SECONDS,
@@ -94,6 +81,18 @@ from .stream_runner_helpers import (
     compute_inline_prompt_budget,
     handle_attempt_exception,
     materialize_attempt_inputs,
+)
+from .stream_runner_events import (
+    consume_upstream_stream,
+    compute_total_retry_count,
+    discard_attempt_chat_state,
+    emit_stream_outcome,
+    finalize_and_cleanup_stream,
+    flush_provisional_state,
+    handle_tag_events_batch,
+    observe_chat_identity,
+    reset_pre_emission_state,
+    retain_uncertain_outcome,
 )
 from .telemetry import GatewayTelemetry, RequestRecord
 
@@ -205,13 +204,13 @@ async def _execute_gemini_stream(
         last_retry_reason: str | None = None
 
         def _total_retry_count() -> int:
-            return (
-                canned_refusal_retries
-                + completed_failure_retries
-                + code_1095_retries
-                + (1 if continuation_retried else 0)
-                + (1 if stability_retried else 0)
-                + (1 if auth_refreshed else 0)
+            return compute_total_retry_count(
+                canned_refusal_retries=canned_refusal_retries,
+                completed_failure_retries=completed_failure_retries,
+                code_1095_retries=code_1095_retries,
+                continuation_retried=continuation_retried,
+                stability_retried=stability_retried,
+                auth_refreshed=auth_refreshed,
             )
 
         def _acct_key() -> Any:
@@ -228,41 +227,20 @@ async def _execute_gemini_stream(
         async def _retain_uncertain(error: BaseException) -> None:
             nonlocal generation_uncertain
             generation_uncertain = True
-            await store.retain_uncertain_request(
+            await retain_uncertain_outcome(
+                error=error,
+                store=store,
                 model=model,
                 thinking_level=thinking_level,
                 system_hash=system_hash,
                 fingerprints=fingerprints,
-                error=str(error) or "The original accepted Chat turn has no verified outcome.",
+                observed_cids=observed_cids,
+                cleanup_lease=cleanup_lease,
+                schedule_remote_chat_cleanup_fn=schedule_remote_chat_cleanup,
             )
-            error_cid = getattr(error, "process_session_cid", None)
-            if isinstance(error_cid, str) and error_cid.startswith("c_") and error_cid not in observed_cids:
-                observed_cids.append(error_cid)
-            schedule_fn = _resolve_hook("schedule_remote_chat_cleanup", schedule_remote_chat_cleanup)
-            for uncertain_cid in set(observed_cids) | cleanup_lease.cids:
-                try:
-                    cleanup_lease.retain(uncertain_cid)
-                except ProcessSessionUncertainError:
-                    pass
-                with suppress(Exception):
-                    schedule_fn(
-                        uncertain_cid,
-                        retain_chat=True,
-                        source="http_api:uncertain",
-                        _owner_account=cleanup_lease.owner,
-                    )
 
         def _on_observed_identity(obj: Any) -> None:
-            cand = extract_remote_chat_id(obj)
-            if not (isinstance(cand, str) and cand.startswith("c_")):
-                raw_cid = getattr(obj, "cid", None)
-                if isinstance(raw_cid, str) and raw_cid.startswith("c_"):
-                    cand = raw_cid
-                else:
-                    return
-            if cand not in observed_cids:
-                observed_cids.append(cand)
-            cleanup_lease.pin(cand)
+            observe_chat_identity(obj, observed_cids=observed_cids, cleanup_lease=cleanup_lease)
 
         def _mark_first_token() -> None:
             nonlocal first_token_mono
@@ -276,13 +254,7 @@ async def _execute_gemini_stream(
             error: BaseException | None = None,
             cancelled: bool = False,
         ) -> None:
-            ref_start = (
-                exec_start_mono
-                if exec_start_mono is not None
-                else (slot_acquired_at if slot_acquired_at is not None else started)
-            )
-            ttft_ms = max(0, int((first_token_mono - ref_start) * 1000)) if first_token_mono is not None else None
-            record_and_log_outcome(
+            emit_stream_outcome(
                 telemetry=telemetry,
                 telemetry_state=telemetry_state,
                 request_record_cls=RequestRecord,
@@ -299,13 +271,14 @@ async def _execute_gemini_stream(
                 cached_tokens=cached_tokens,
                 started=started,
                 slot_acquired_at=slot_acquired_at,
+                exec_start_mono=exec_start_mono,
+                first_token_mono=first_token_mono,
                 retry_count=_total_retry_count(),
                 last_retry_reason=last_retry_reason,
                 tool_amnesia_retries=tool_amnesia_retry_count,
                 canned_refusal_retries=canned_refusal_retry_count,
                 slow_wait_ms=_SLOW_WAIT_WARNING_MS,
                 slow_elapsed_ms=_SLOW_ELAPSED_WARNING_MS,
-                ttft_ms=ttft_ms,
                 full_visible=full_visible,
                 full_thinking=full_thinking,
                 error=error,
@@ -334,81 +307,57 @@ async def _execute_gemini_stream(
 
                 async def _discard_attempt_chat(chat_obj: Any, resp_obj: Any) -> None:
                     nonlocal prev_cid, existing_meta
-                    targets: list[str] = list(observed_cids)
-                    observed_cids.clear()
-                    fallback_cid = _extract_chat_cid(chat_obj, resp_obj)
-                    if fallback_cid and fallback_cid not in targets:
-                        targets.append(fallback_cid)
-                    if prev_cid:
-                        evict_target = prev_cid
-                        prev_cid = None
-                        existing_meta = None
-                        await store.evict_chat(evict_target)
-                        if evict_target not in targets:
-                            targets.append(evict_target)
-                    if targets:
-                        for target in targets:
-                            cleanup_lease.pin(target)
-                        await cleanup_lease.release_cids(targets, cleanup=True)
+                    prev_cid, existing_meta = await discard_attempt_chat_state(
+                        chat_obj=chat_obj,
+                        resp_obj=resp_obj,
+                        prev_cid=prev_cid,
+                        existing_meta=existing_meta,
+                        observed_cids=observed_cids,
+                        store=store,
+                        cleanup_lease=cleanup_lease,
+                    )
 
                 def _flush_provisional(*, drop_transient_error_text: bool = False) -> list[tuple[str, Any]]:
                     nonlocal provisional_mode, downstream_emitted
-                    provisional_mode = False
-                    flushed = flush_provisional_events(
-                        provisional_events,
-                        visible_text_parts,
-                        emitted_blocks,
+                    flushed, did_emit = flush_provisional_state(
+                        provisional_events=provisional_events,
+                        visible_text_parts=visible_text_parts,
+                        emitted_blocks=emitted_blocks,
                         drop_transient_error_text=drop_transient_error_text,
                     )
-                    if flushed:
+                    provisional_mode = False
+                    if did_emit:
                         downstream_emitted = True
                     return flushed
 
                 def _reset_pre_emission_state() -> None:
                     nonlocal text_acc, tag_filter, provisional_events
-                    text_acc = _FieldDeltaAccumulator("text_delta", "text")
-                    tag_filter = _StreamTagFilter(allowed_tools)
-                    visible_text_parts.clear()
-                    tool_calls.clear()
-                    emitted_blocks.clear()
-                    provisional_events = [ev for ev in provisional_events if ev[0] == "thinking"]
+                    text_acc, tag_filter, provisional_events = reset_pre_emission_state(
+                        allowed_tools=allowed_tools,
+                        visible_text_parts=visible_text_parts,
+                        tool_calls=tool_calls,
+                        emitted_blocks=emitted_blocks,
+                        provisional_events=provisional_events,
+                    )
 
                 def _handle_tag_events(events: list[tuple[str, Any]], *, check_hold: bool) -> list[tuple[str, Any]]:
-                    nonlocal downstream_emitted, post_emission_failure_reason
-                    emitted: list[tuple[str, Any]] = []
-                    for ev_kind, ev_payload in events:
-                        if ev_kind == "text":
-                            piece_str = str(ev_payload)
-                            if downstream_emitted:
-                                cleaned_piece, stripped_err = _strip_transient_generation_failure_suffix(piece_str)
-                                if stripped_err is not None:
-                                    post_emission_failure_reason = stripped_err[:120]
-                                    piece_str = cleaned_piece
-                                    if not piece_str:
-                                        continue
-                            visible_text_parts.append(piece_str)
-                            record_emitted_text(emitted_blocks, piece_str)
-                            _mark_first_token()
-                            if provisional_mode:
-                                provisional_events.append((ev_kind, piece_str))
-                                if check_hold and not _should_hold_provisional_buffer(
-                                    "".join(visible_text_parts),
-                                    has_tools=bool(allowed_tools),
-                                    allowed_tools=allowed_tools,
-                                    require_tool_call=require_tool_call and not tool_calls,
-                                ):
-                                    emitted.extend(_flush_provisional())
-                            else:
-                                downstream_emitted = True
-                                emitted.append((ev_kind, piece_str))
-                        elif ev_kind == "tool_use":
-                            if provisional_mode:
-                                emitted.extend(_flush_provisional(drop_transient_error_text=True))
-                            tool_calls.append(ev_payload)
-                            record_emitted_tool(emitted_blocks, ev_payload)
-                            _mark_first_token()
-                            downstream_emitted = True
-                            emitted.append((ev_kind, ev_payload))
+                    nonlocal downstream_emitted, provisional_mode, post_emission_failure_reason, first_token_mono
+                    emitted, downstream_emitted, provisional_mode, post_emission_failure_reason, first_token_mono = (
+                        handle_tag_events_batch(
+                            events=events,
+                            check_hold=check_hold,
+                            downstream_emitted=downstream_emitted,
+                            provisional_mode=provisional_mode,
+                            post_emission_failure_reason=post_emission_failure_reason,
+                            provisional_events=provisional_events,
+                            visible_text_parts=visible_text_parts,
+                            emitted_blocks=emitted_blocks,
+                            tool_calls=tool_calls,
+                            allowed_tools=allowed_tools,
+                            require_tool_call=require_tool_call,
+                            first_token_mono=first_token_mono,
+                        )
+                    )
                     return emitted
 
                 retry_requested = False
@@ -520,40 +469,43 @@ async def _execute_gemini_stream(
                                     extract_continuation_fn=extract_process_session_continuation,
                                     now=time.monotonic(),
                                 )
+                                if inspect.isawaitable(upstream_iter):
+                                    upstream_iter = await upstream_iter
                                 active_chat = chat
-                                stream_state: dict[str, Any] = {}
-                                async for ev_kind, ev_payload in consume_upstream_stream(
-                                    upstream_iter=upstream_iter,
-                                    client=client,
-                                    use_ps=use_ps,
-                                    thought_acc=thought_acc,
-                                    text_acc=text_acc,
-                                    tag_filter=tag_filter,
-                                    visible_text_parts=visible_text_parts,
-                                    tool_calls=tool_calls,
-                                    provisional_events=provisional_events,
-                                    provisional_mode=provisional_mode,
-                                    downstream_emitted=downstream_emitted,
-                                    post_emission_failure_reason=post_emission_failure_reason,
-                                    allowed_tools=allowed_tools,
-                                    canned_refusal_retries=canned_refusal_retries,
-                                    on_observed_identity=_on_observed_identity,
-                                    mark_first_token=_mark_first_token,
-                                    reset_pre_emission_state_cb=_reset_pre_emission_state,
-                                    handle_tag_events_cb=_handle_tag_events,
-                                    is_tool_amnesia_refusal_fn=_is_tool_amnesia_refusal,
-                                ):
-                                    if ev_kind == "__stream_state__":
-                                        stream_state = ev_payload
-                                    else:
-                                        if ev_kind == "thinking":
-                                            downstream_emitted = True
-                                        yield (ev_kind, ev_payload)
-                                final_response = stream_state.get("final_response")
-                                provisional_mode = bool(stream_state.get("provisional_mode", provisional_mode))
-                                downstream_emitted = bool(stream_state.get("downstream_emitted", downstream_emitted))
-                                post_emission_failure_reason = stream_state.get("post_emission_failure_reason")
-                                early_aborted_tool_amnesia = bool(stream_state.get("early_aborted_tool_amnesia", False))
+                                try:
+                                    stream_state: dict[str, Any] = {}
+                                    async for ev_kind, ev_payload in consume_upstream_stream(
+                                        upstream_iter=upstream_iter,
+                                        client=client,
+                                        use_ps=use_ps,
+                                        thought_acc=thought_acc,
+                                        text_acc=text_acc,
+                                        tag_filter=tag_filter,
+                                        visible_text_parts=visible_text_parts,
+                                        tool_calls=tool_calls,
+                                        provisional_events=provisional_events,
+                                        provisional_mode=provisional_mode,
+                                        downstream_emitted=downstream_emitted,
+                                        post_emission_failure_reason=post_emission_failure_reason,
+                                        allowed_tools=allowed_tools,
+                                        canned_refusal_retries=canned_refusal_retries,
+                                        on_observed_identity=_on_observed_identity,
+                                        mark_first_token=_mark_first_token,
+                                        reset_pre_emission_state_cb=_reset_pre_emission_state,
+                                        handle_tag_events_cb=_handle_tag_events,
+                                        is_tool_amnesia_refusal_fn=_is_tool_amnesia_refusal,
+                                    ):
+                                        if ev_kind == "__stream_state__":
+                                            stream_state = ev_payload
+                                        else:
+                                            if ev_kind in ("thinking", "tool_use"):
+                                                downstream_emitted = True
+                                            yield (ev_kind, ev_payload)
+                                    final_response = stream_state.get("final_response")
+                                    provisional_mode = bool(stream_state.get("provisional_mode", provisional_mode))
+                                    downstream_emitted = bool(stream_state.get("downstream_emitted", downstream_emitted))
+                                    post_emission_failure_reason = stream_state.get("post_emission_failure_reason")
+                                    early_aborted_tool_amnesia = bool(stream_state.get("early_aborted_tool_amnesia", False))
                                     if not early_aborted_tool_amnesia:
                                         for ev in _handle_tag_events(tag_filter.finalize(), check_hold=False):
                                             yield ev
@@ -769,13 +721,10 @@ async def _execute_gemini_stream(
                     existing_meta = None
                     prev_cid = None
 
-            full_visible = "".join(visible_text_parts).strip()
-            gen_fail_fn = _resolve_hook("is_generation_failure_reply", is_generation_failure_reply)
-            if not tool_calls and (gen_fail_fn(full_visible) or _is_transient_generation_failure(full_visible)):
-                if prev_cid:
-                    await store.evict_chat(prev_cid)
-                raise RuntimeError(full_visible)
-            cid, recorded = await finalize_sticky_session(
+            def _record_final_outcome(*, full_visible: str = "", full_thinking: str = "") -> None:
+                _record_outcome(full_visible=full_visible, full_thinking=full_thinking)
+
+            cid, recorded, done_payload = await finalize_and_cleanup_stream(
                 one_shot=one_shot,
                 endpoint=endpoint,
                 model=model,
@@ -785,7 +734,7 @@ async def _execute_gemini_stream(
                 observed_meta=observed_meta,
                 observed_cids=observed_cids,
                 final_response=final_response,
-                full_visible=full_visible,
+                visible_text_parts=visible_text_parts,
                 tool_calls=tool_calls,
                 emitted_blocks=emitted_blocks,
                 used_spilled_file=used_spilled_file,
@@ -794,20 +743,12 @@ async def _execute_gemini_stream(
                 cleanup_lease=cleanup_lease,
                 base_system_hash=base_system_hash,
                 tool_signatures=tool_signatures,
+                saved_images=saved_images,
+                thought_text=thought_acc.text,
+                record_outcome_fn=_record_final_outcome,
             )
+            yield ("done", done_payload)
 
-            _record_outcome(full_visible=full_visible, full_thinking=thought_acc.text)
-            yield (
-                "done",
-                build_done_payload(
-                    cid=cid,
-                    saved_images=saved_images,
-                    full_visible=full_visible,
-                    thinking_text=thought_acc.text,
-                    tool_calls=tool_calls,
-                    emitted_blocks=emitted_blocks,
-                ),
-            )
         except asyncio.CancelledError:
             _record_outcome(cancelled=True)
             raise

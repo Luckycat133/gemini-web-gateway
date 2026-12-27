@@ -22,7 +22,7 @@
 - 并发与粘性存储：`concurrency.py`、`concurrency_errors.py`、`concurrency_limiter.py`、`sticky_store.py`、`sticky_store_helpers.py`
 - 流式过滤：`stream_filter.py`、`stream_filter_scanner.py`、`stream_filter_tools.py`、`refusal_detector.py`
 - 工具协议：`tool_protocol.py`、`tool_protocol_media.py`、`tool_protocol_schemas.py`、`protocol.py`
-- 流式执行：`stream_runner.py`、`stream_runner_helpers.py`、`stream_execution.py`、`stream_execution_attempts.py`、`stream_execution_helpers.py`、`stream_policy.py`、`stream_prompt_prep.py`、`stream_retry.py`、`stream_telemetry.py`
+- 流式执行：`stream_runner.py`、`stream_runner_helpers.py`, `stream_runner_events.py`、`stream_execution.py`、`stream_execution_attempts.py`、`stream_execution_helpers.py`、`stream_policy.py`、`stream_prompt_prep.py`、`stream_retry.py`、`stream_telemetry.py`
 
 ## 安装
 

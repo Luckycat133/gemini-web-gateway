@@ -363,7 +363,7 @@ def test_cleanup_if_due_passes_budget_and_falls_back_for_legacy_callable(monkeyp
 
     monkeypatch.setattr(http_api, "cleanup_due_remote_chats", cleanup_with_budget)
     asyncio.run(http_api._call_cleanup_due_remote_chats())
-    assert recorded_calls == [{"max_items": 20, "time_budget_seconds": 20.0}]
+    assert recorded_calls == [{"max_items": 10, "time_budget_seconds": 15.0}]
 
     legacy_calls = 0
 

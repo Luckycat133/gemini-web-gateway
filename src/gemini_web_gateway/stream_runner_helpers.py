@@ -18,6 +18,7 @@ from gemini_web_core.services.process_session_transport import (
 )
 from gemini_web_core.services.web_context_transport import delete_task_metadata
 
+from .concurrency_errors import _AccountAbusePausedError as _AccountAbusePausedErrorAlias
 from .concurrency import (
     _SERIALIZED_PROCESS_SESSION_MODELS,
     _ChatRetriesPaused,
@@ -351,7 +352,6 @@ async def classify_attempt_exception(
     }
 
 
-from .concurrency import _AccountAbusePausedError as _AccountAbusePausedErrorAlias  # noqa: E402
 
 ProcessSessionAuthErrorAlias = ProcessSessionAuthError
 
