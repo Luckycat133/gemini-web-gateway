@@ -252,11 +252,11 @@ def build_inference_routes(
             hdrs["X-Gemini-Chat-Id"] = chat_id
         return hdrs
 
-    async def _read_json_object(request: Request, anthropic: bool) -> tuple[Mapping[str, Any] | None, JSONResponse | None]:
+    async def _read_json_object(
+        request: Request, anthropic: bool
+    ) -> tuple[Mapping[str, Any] | None, JSONResponse | None]:
         max_bytes = _http_api_attr("_MAX_JSON_BODY_BYTES", _MAX_JSON_BODY_BYTES)
-        body, status_code, error_type, message = await _read_json_body_with_limit(
-            request, max_bytes=max_bytes
-        )
+        body, status_code, error_type, message = await _read_json_body_with_limit(request, max_bytes=max_bytes)
         if status_code is not None or body is None:
             return None, _error_response(
                 status_code or 400,

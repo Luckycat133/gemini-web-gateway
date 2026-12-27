@@ -85,7 +85,7 @@ def test_read_json_body_with_limit_cases() -> None:
     body, code, err_type, msg = asyncio.run(_read_json_body_with_limit(req_surr, max_bytes=1024))
     assert body is None and code == 400 and "surrogate" in (msg or "").lower()
 
-    req_list = _make_request(b'[1, 2, 3]')
+    req_list = _make_request(b"[1, 2, 3]")
     body, code, err_type, msg = asyncio.run(_read_json_body_with_limit(req_list, max_bytes=1024))
     assert body is None and code == 400 and msg == "Expected JSON object"
 
@@ -458,16 +458,24 @@ def test_per_attempt_observed_cids_reset_and_uncertain_retains_sticky() -> None:
     uncertain_branch = attempts_src.split("if isinstance(error, ProcessSessionUncertainError):", 1)[1]
     uncertain_return = uncertain_branch.split("return RetryDirective(", 1)[1].split(")", 1)[0]
     assert "suppress_error=True" in uncertain_return
-    assert "store.evict_chat" not in uncertain_branch.split("elif isinstance(error, ProcessSessionAttachmentScopeChanged):", 1)[0]
+    assert (
+        "store.evict_chat"
+        not in uncertain_branch.split("elif isinstance(error, ProcessSessionAttachmentScopeChanged):", 1)[0]
+    )
 
 
 def test_refusal_retry_budget_combines_canned_and_tool_amnesia() -> None:
     import inspect
+    import re
     from gemini_web_gateway import stream_execution
 
     src = inspect.getsource(stream_execution.run_locked_stream_execution)
-    assert "(exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2" in src
-    assert "canned_refusal_retries=exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count," in src
+    compact = re.sub(r"\s+", "", src)
+    assert "(exec_state.canned_refusal_retries+exec_state.tool_amnesia_retry_count)<2" in compact
+    assert (
+        "canned_refusal_retries=exec_state.canned_refusal_retries+exec_state.tool_amnesia_retry_count,"
+        in compact
+    )
 
 
 def test_concurrency_limiter_reserve_duplicate_ticket_raises() -> None:
@@ -511,3 +519,101 @@ def test_refusal_budget_boundary_canned_plus_amnesia_equals_two() -> None:
             retry_budget_fn=lambda _t: 60.0,
             early_aborted_tool_amnesia=False,
         )
+
+
+def test_modular_submodules_concurrency_filter_protocol_and_runner() -> None:
+    import inspect
+    from gemini_web_gateway import (
+        concurrency_errors,
+        concurrency_limiter,
+        sticky_store,
+        sticky_store_helpers,
+        stream_filter,
+        stream_filter_scanner,
+        stream_filter_tools,
+        stream_runner,
+        stream_runner_helpers,
+        tool_protocol,
+        tool_protocol_media,
+        tool_protocol_schemas,
+    )
+
+    assert hasattr(concurrency_errors, "_GatewayOverloadedError")
+    assert hasattr(concurrency_limiter, "_ConcurrencyLimiter")
+    assert hasattr(sticky_store, "StickyChatStore")
+    assert hasattr(sticky_store_helpers, "_cleanup_chat_ids")
+    assert hasattr(stream_filter, "_FieldDeltaAccumulator")
+    assert hasattr(stream_filter_scanner, "_StreamTagFilter")
+    assert hasattr(stream_filter_tools, "_ToolCallParserMixin")
+    assert hasattr(tool_protocol, "_parse_message")
+    assert hasattr(tool_protocol_media, "_estimate_tokens")
+    assert hasattr(tool_protocol_schemas, "_compact_schema")
+    assert hasattr(stream_runner, "_execute_gemini_stream")
+    assert hasattr(stream_runner_helpers, "materialize_attempt_inputs")
+    assert inspect.iscoroutinefunction(stream_runner._execute_gemini_stream)
+
+    filt = stream_filter_scanner._StreamTagFilter({"read"})
+    events = filt.feed('hello <tool_call>{"name": "read", "arguments": {}}</tool_call>')
+    assert any(kind == "text" for kind, _ in events)
+    assert any(kind == "tool_use" for kind, _ in events)
+
+    compact = tool_protocol_schemas._compact_schema(
+        {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}
+    )
+    assert compact["type"] == "object"
+
+    assert tool_protocol_media._estimate_tokens("abcd") >= 1
+
+
+def test_http_api_warmup_non_blocking_and_cleanup_backoff(monkeypatch) -> None:
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from starlette.testclient import TestClient
+    from gemini_web_gateway import http_api
+
+    warmup_started = asyncio.Event()
+    release_warmup = asyncio.Event()
+    cleanup_calls: list[int] = []
+    rate_limited = False
+
+    async def _slow_init() -> None:
+        warmup_started.set()
+        await release_warmup.wait()
+
+    async def _fake_cleanup() -> None:
+        cleanup_calls.append(1)
+        if rate_limited:
+            raise RuntimeError("429 clientratelimited")
+
+    monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "0")
+    monkeypatch.setattr(http_api, "initialize_client", _slow_init)
+    monkeypatch.setattr(http_api, "cleanup_due_remote_chats", _fake_cleanup)
+    monkeypatch.setattr(
+        http_api,
+        "list_pending_remote_chat_cleanup",
+        lambda: {"c1": {"delete_at": time.time() - 10.0}},
+    )
+    monkeypatch.setattr(
+        http_api,
+        "get_gemini_client",
+        lambda: SimpleNamespace(is_rate_limited=lambda: rate_limited),
+    )
+
+    app = http_api.create_app()
+    t0 = time.monotonic()
+    with TestClient(app) as client:
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0
+        resp = client.get("/health")
+        assert resp.status_code in (200, 503)
+
+        # _call_cleanup_due_remote_chats propagates errors; _cleanup_if_due catches rate-limit errors.
+        import pytest
+
+        rate_limited = True
+        with pytest.raises(RuntimeError, match="429 clientratelimited"):
+            asyncio.run(http_api._call_cleanup_due_remote_chats())
+        assert len(cleanup_calls) == 1
+
+        release_warmup.set()

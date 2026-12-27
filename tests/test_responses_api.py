@@ -16,9 +16,9 @@ def _parse_sse_events(raw_text: str) -> list[tuple[str, Any]]:
     data_lines: list[str] = []
     for line in raw_text.splitlines():
         if line.startswith("event: "):
-            current_event = line[len("event: "):].strip()
+            current_event = line[len("event: ") :].strip()
         elif line.startswith("data: "):
-            data_lines.append(line[len("data: "):])
+            data_lines.append(line[len("data: ") :])
         elif line == "":
             if data_lines:
                 joined = "\n".join(data_lines)
@@ -46,12 +46,15 @@ def _fake_exec_factory(captured: list[dict[str, Any]], scripted_events: list[tup
         async def _gen():
             for kind, payload in scripted_events:
                 yield kind, payload
-            yield "done", {
-                "chat_id": "chat_resp_test_1",
-                "text": "".join(p for k, p in scripted_events if k == "text"),
-                "thinking": "".join(p for k, p in scripted_events if k == "thinking"),
-                "tool_calls": [p for k, p in scripted_events if k == "tool_use"],
-            }
+            yield (
+                "done",
+                {
+                    "chat_id": "chat_resp_test_1",
+                    "text": "".join(p for k, p in scripted_events if k == "text"),
+                    "thinking": "".join(p for k, p in scripted_events if k == "thinking"),
+                    "tool_calls": [p for k, p in scripted_events if k == "tool_use"],
+                },
+            )
 
         return True, "chat_resp_test_1", 12, _gen()
 
@@ -201,7 +204,11 @@ def test_responses_streaming_sse_with_text_and_tool_call(monkeypatch) -> None:
     assert "response.function_call_arguments.done" in event_names
     assert event_names[-1] == "response.completed"
 
-    seqs = [payload["sequence_number"] for _, payload in events if isinstance(payload, dict) and "sequence_number" in payload]
+    seqs = [
+        payload["sequence_number"]
+        for _, payload in events
+        if isinstance(payload, dict) and "sequence_number" in payload
+    ]
     assert seqs == list(range(len(seqs)))
 
     completed_resp = events[-1][1]["response"]
@@ -232,7 +239,7 @@ def test_responses_function_call_roundtrip_and_nested_tools(monkeypatch) -> None
                     "type": "function_call",
                     "call_id": "call_1",
                     "name": "shell",
-                    "arguments": "{\"cmd\": \"pwd\"}",
+                    "arguments": '{"cmd": "pwd"}',
                 },
                 {
                     "type": "function_call_output",
@@ -278,7 +285,9 @@ def test_responses_validation_and_stream_failure(monkeypatch) -> None:
         return False, None, 0, _gen()
 
     monkeypatch.setattr(http_api, "_execute_gemini_stream", _failing_stream)
-    with client.stream("POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}) as resp:
+    with client.stream(
+        "POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}
+    ) as resp:
         assert resp.status_code == 200
         events = _parse_sse_events(resp.read().decode("utf-8"))
 
@@ -354,13 +363,17 @@ def test_responses_tool_choice_none_required_and_forced_function(monkeypatch) ->
     ]
 
     # tool_choice="none" strips tools from effective_system and allowed_tools
-    res_none = client.post("/v1/responses", json={"model": "gemini-4-helium", "input": "hi", "tools": tools, "tool_choice": "none"})
+    res_none = client.post(
+        "/v1/responses", json={"model": "gemini-4-helium", "input": "hi", "tools": tools, "tool_choice": "none"}
+    )
     assert res_none.status_code == 200
     assert captured[-1]["allowed_tools"] == set()
     assert "Output Protocol" not in captured[-1]["effective_system"]
 
     # tool_choice="required" emits "at least one `<tool_call>`" requirement and keeps custom tools
-    res_req = client.post("/v1/responses", json={"model": "gemini-4-helium", "input": "hi", "tools": tools, "tool_choice": "required"})
+    res_req = client.post(
+        "/v1/responses", json={"model": "gemini-4-helium", "input": "hi", "tools": tools, "tool_choice": "required"}
+    )
     assert res_req.status_code == 200
     assert "apply_patch" in captured[-1]["allowed_tools"]
     assert "Output at least one `<tool_call>`" in captured[-1]["effective_system"]
@@ -368,7 +381,12 @@ def test_responses_tool_choice_none_required_and_forced_function(monkeypatch) ->
     # Forced function emits `tool:<name>` requirement and filters allowed_tools
     res_forced = client.post(
         "/v1/responses",
-        json={"model": "gemini-4-helium", "input": "hi", "tools": tools, "tool_choice": {"type": "function", "name": "beta"}},
+        json={
+            "model": "gemini-4-helium",
+            "input": "hi",
+            "tools": tools,
+            "tool_choice": {"type": "function", "name": "beta"},
+        },
     )
     assert res_forced.status_code == 200
     assert captured[-1]["allowed_tools"] == {"beta"}
@@ -384,7 +402,14 @@ def test_responses_sticky_fingerprint_matches_parse_message_and_base64_image(mon
     body = {
         "instructions": "Sys",
         "input": [
-            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "See img"}, {"type": "input_image", "image_url": f"data:image/png;base64,{tiny_png}"}]},
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "See img"},
+                    {"type": "input_image", "image_url": f"data:image/png;base64,{tiny_png}"},
+                ],
+            },
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
             {"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": '{"cmd":"ls"}'},
             {"type": "function_call_output", "call_id": "call_1", "output": {"exit_code": 0}},
@@ -432,7 +457,9 @@ def test_responses_streaming_item_ids_match_completed_and_interleaved_events(mon
     app = http_api.create_app()
     client = TestClient(app)
 
-    with client.stream("POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}) as resp:
+    with client.stream(
+        "POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}
+    ) as resp:
         assert resp.status_code == 200
         events = _parse_sse_events(resp.read().decode("utf-8"))
 
@@ -452,7 +479,9 @@ def test_responses_streaming_item_ids_match_completed_and_interleaved_events(mon
 
     # Empty stream should not fabricate an un-emitted message item
     monkeypatch.setattr(http_api, "_execute_gemini_stream", _fake_exec_factory(captured, []))
-    with client.stream("POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}) as resp2:
+    with client.stream(
+        "POST", "/v1/responses", json={"model": "gemini-4-helium", "stream": True, "input": "hi"}
+    ) as resp2:
         events2 = _parse_sse_events(resp2.read().decode("utf-8"))
     assert events2[-1][1]["response"]["output"] == []
 
@@ -588,7 +617,10 @@ def test_stream_filter_parses_multi_object_ndjson_and_array_inside_single_tool_c
 
     # 3. Unknown tool name inside multi-object block is rejected cleanly
     f3 = _StreamTagFilter(allowed_tools={"Read"})
-    events3 = f3.feed('<tool_call>\n{"name": "Read", "arguments": {}}\n{"name": "NotAllowed", "arguments": {}}\n</tool_call>') + f3.finalize()
+    events3 = (
+        f3.feed('<tool_call>\n{"name": "Read", "arguments": {}}\n{"name": "NotAllowed", "arguments": {}}\n</tool_call>')
+        + f3.finalize()
+    )
     assert not any(k == "tool_use" for k, _ in events3)
 
 
@@ -608,11 +640,15 @@ def test_tool_amnesia_detects_native_invalid_argument_zh_leaks_and_late_scan_ful
         "当前会话仅提供 NotebookLM 管理工具与 retriever 工具，未加载本地文件系统读写或终端执行工具。",
         allowed_tools=allowed,
     )
-    late_reply = ("Summary of findings. " * 70) + "\nIn this environment, file-editing tools (Edit/Write/Bash) were not available to apply the patch directly."
+    late_reply = (
+        "Summary of findings. " * 70
+    ) + "\nIn this environment, file-editing tools (Edit/Write/Bash) were not available to apply the patch directly."
     assert not _is_tool_amnesia_refusal(late_reply, allowed_tools=allowed, scan_full=False)
     assert _is_tool_amnesia_refusal(late_reply, allowed_tools=allowed, scan_full=True)
     # Normal prose with no refusal stays False
-    assert not _is_tool_amnesia_refusal("All 281 unit tests passed cleanly in 40 seconds.", allowed_tools=allowed, scan_full=True)
+    assert not _is_tool_amnesia_refusal(
+        "All 281 unit tests passed cleanly in 40 seconds.", allowed_tools=allowed, scan_full=True
+    )
 
 
 def test_responses_custom_tool_call_and_namespace_expansion(monkeypatch) -> None:
@@ -683,6 +719,7 @@ def test_responses_custom_tool_call_and_namespace_expansion(monkeypatch) -> None
             yield ("tool_use", {"id": "call_1", "name": "exec_command", "input": {"cmd": "ls"}})
             yield ("tool_use", {"id": "call_2", "name": "apply_patch", "input": {"input": "*** Begin Patch"}})
             yield ("done", {"text": "", "tool_calls": [], "thinking": "", "chat_id": "chat_test"})
+
         return (False, "chat_test", 0, gen())
 
     monkeypatch.setattr(http_api, "_execute_gemini_stream", fake_execute_stream)
@@ -694,7 +731,9 @@ def test_responses_custom_tool_call_and_namespace_expansion(monkeypatch) -> None
     added_items = [
         payload["item"]
         for event_name, payload in events
-        if event_name == "response.output_item.added" and isinstance(payload, dict) and isinstance(payload.get("item"), dict)
+        if event_name == "response.output_item.added"
+        and isinstance(payload, dict)
+        and isinstance(payload.get("item"), dict)
     ]
     fn_added = next(item for item in added_items if item.get("type") == "function_call")
     custom_added = next(item for item in added_items if item.get("type") == "custom_tool_call")

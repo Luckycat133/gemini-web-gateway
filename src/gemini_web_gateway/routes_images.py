@@ -31,6 +31,7 @@ def _read_json_body_with_limit_hook(request: Request, *, max_bytes: int) -> Any:
 
     return _http_api_attr("_read_json_body_with_limit", _read_json_body_with_limit)(request, max_bytes=max_bytes)
 
+
 _IMAGE_SIZE_MAP: dict[str, tuple[str | None, str | None]] = {
     "1024x1024": ("1:1", "1K"),
     "2048x2048": ("1:1", "2K"),
@@ -146,9 +147,7 @@ async def _parse_image_edit_request(
     content_type = (request.headers.get("content-type") or "").strip()
     ct_lower = content_type.lower()
     if ct_lower.startswith("multipart/form-data"):
-        raw_body, size_err = await _read_multipart_body_with_limit(
-            request, max_bytes=_MAX_EDIT_BODY_BYTES
-        )
+        raw_body, size_err = await _read_multipart_body_with_limit(request, max_bytes=_MAX_EDIT_BODY_BYTES)
         if size_err is not None or raw_body is None:
             return None, None, f"__413__:{size_err or 'Multipart request exceeds maximum size.'}"
         try:
@@ -179,26 +178,34 @@ async def _parse_image_edit_request(
                 if not payload:
                     return None, None, "Uploaded image file must not be empty."
                 if len(payload) > _MAX_EDIT_IMAGE_BYTES:
-                    return None, None, f"Image exceeds maximum allowed size ({_MAX_EDIT_IMAGE_BYTES // (1024 * 1024)} MiB)."
+                    return (
+                        None,
+                        None,
+                        f"Image exceeds maximum allowed size ({_MAX_EDIT_IMAGE_BYTES // (1024 * 1024)} MiB).",
+                    )
                 payload_bytes = payload if isinstance(payload, bytes) else bytes(str(payload), "utf-8")
                 ext = _sniff_image_ext(payload_bytes, filename or "")
                 if ext is None:
                     return None, None, "Unsupported image file (expected PNG, JPEG, WebP, or GIF)."
                 images.append((f"input_{len(images)}{ext}", payload_bytes))
             elif filename is None:
-                fields[field_name] = payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else str(payload)
+                fields[field_name] = (
+                    payload.decode("utf-8", errors="replace") if isinstance(payload, bytes) else str(payload)
+                )
         if not images:
             return None, None, "At least one 'image' file is required."
         return fields, images, None
 
     max_json_bytes = _http_api_attr("_MAX_JSON_BODY_BYTES", _MAX_JSON_BODY_BYTES)
 
-    body, status_code, _err_type, err_msg = await _read_json_body_with_limit_hook(
-        request, max_bytes=max_json_bytes
-    )
+    body, status_code, _err_type, err_msg = await _read_json_body_with_limit_hook(request, max_bytes=max_json_bytes)
     if status_code is not None or body is None:
         prefix = "__413__:" if status_code == 413 else ""
-        return None, None, f"{prefix}{err_msg or 'Malformed request body (expected multipart/form-data or JSON object).'}"
+        return (
+            None,
+            None,
+            f"{prefix}{err_msg or 'Malformed request body (expected multipart/form-data or JSON object).'}",
+        )
     raw_items: list[Any] = []
     if body.get("images") is not None:
         if not isinstance(body["images"], list) or not body["images"]:
@@ -364,11 +371,7 @@ def build_image_routes(
         aspect_ratio, resolution, output_format, opt_err = _parse_image_generation_options(dict(body))
         if opt_err is not None:
             return _openai_error_response(opt_err)
-        prompt = (
-            f"Generate a GIF: {raw_prompt}"
-            if output_format == "gif"
-            else f"Generate an image: {raw_prompt}"
-        )
+        prompt = f"Generate a GIF: {raw_prompt}" if output_format == "gif" else f"Generate an image: {raw_prompt}"
         model, _ = _resolve_model_and_thinking(str(body.get("model") or "gemini-4-helium"))
         base_url = str(request.base_url).rstrip("/")
         init_client_fn = _http_api_attr("initialize_client", initialize_client)

@@ -164,12 +164,14 @@ _TOOL_AMNESIA_MULTILINGUAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_CANNED_REFUSAL_REPLIES = frozenset({
-    "由于程序代码的局限，我没法办到。",
-    "由于程序代码的局限，我没法办到",
-    "由于程序代码的局限，我无法提供这方面的帮助。",
-    "由于程序代码的局限，我无法提供这方面的帮助",
-})
+_CANNED_REFUSAL_REPLIES = frozenset(
+    {
+        "由于程序代码的局限，我没法办到。",
+        "由于程序代码的局限，我没法办到",
+        "由于程序代码的局限，我无法提供这方面的帮助。",
+        "由于程序代码的局限，我无法提供这方面的帮助",
+    }
+)
 _CANNED_REFUSAL_RE = re.compile(
     r"\A(?:"
     r"由于程序代码的局限|"
@@ -227,8 +229,13 @@ _TRANSIENT_FAILURE_PREFIX_RE = re.compile(
 _ORPHAN_CLOSE_TAG_PREFIX_RE = re.compile(r"\A\s*(?:</tool_call>|\[/tool_call\])\s*", re.IGNORECASE)
 _ORPHAN_CLOSE_TAG_SUFFIX_RE = re.compile(r"\s*(?:</tool_call>|\[/tool_call\])\s*\Z", re.IGNORECASE)
 
-_CAP_SHELL_RE = re.compile(r"(?:\b(?:shell|bash|terminal|git|command|exec(?:ution)?)\b|终端|命令行|命令执行)", re.IGNORECASE)
-_CAP_WRITE_RE = re.compile(r"(?:\b(?:edit(?:ing)?|writ(?:e|ing)|file[- ]?write|mutate|modify|patch|create|delete)\b|修改|编辑|写入)", re.IGNORECASE)
+_CAP_SHELL_RE = re.compile(
+    r"(?:\b(?:shell|bash|terminal|git|command|exec(?:ution)?)\b|终端|命令行|命令执行)", re.IGNORECASE
+)
+_CAP_WRITE_RE = re.compile(
+    r"(?:\b(?:edit(?:ing)?|writ(?:e|ing)|file[- ]?write|mutate|modify|patch|create|delete)\b|修改|编辑|写入)",
+    re.IGNORECASE,
+)
 _CAP_READ_OR_FS_RE = re.compile(
     r"(?:\b(?:file[- ]?system|filesystem|read(?:ing)?|open|view|inspect|access|any\s+tools?)\b|文件系统|文件读写|读取|查看|访问)",
     re.IGNORECASE,
@@ -294,7 +301,11 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
     if not mentions_shell and not mentions_write:
         return True
     lower_tools = [t.lower() for t in allowed_tools]
-    has_shell = any(k in t for t in lower_tools for k in ("bash", "shell", "exec", "run_command", "terminal", "command", "powershell"))
+    has_shell = any(
+        k in t
+        for t in lower_tools
+        for k in ("bash", "shell", "exec", "run_command", "terminal", "command", "powershell")
+    )
     has_write = any(k in t for t in lower_tools for k in ("edit", "write", "patch", "replace", "create"))
     if mentions_shell and not mentions_write:
         return has_shell
@@ -437,7 +448,7 @@ def _is_transient_generation_failure(text: str) -> bool:
         # (e.g. "...something else instead?I'm having a hard").
         prefix_match = _TRANSIENT_FAILURE_PREFIX_RE.match(candidate)
         if prefix_match is not None:
-            tail = candidate[prefix_match.end():].strip().lower()
+            tail = candidate[prefix_match.end() :].strip().lower()
             if not tail or any(p.lower().startswith(tail) for p in _TRANSIENT_FAILURE_PHRASES):
                 return True
     # Also catch a <tool_call> block (unclosed or unparsed malformed JSON) aborted with trailing Google error phrase(s).

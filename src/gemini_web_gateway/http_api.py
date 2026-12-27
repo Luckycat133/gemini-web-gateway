@@ -11,6 +11,7 @@ import os
 from pathlib import Path as Path
 import shutil as shutil
 import time
+from typing import Any, cast
 
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -231,7 +232,8 @@ async def _call_cleanup_due_remote_chats(*, allow_init: bool = True) -> object:
         if has_var_kw or "allow_init" in params:
             kwargs["allow_init"] = allow_init
     if kwargs:
-        return await cleanup_due_remote_chats(**kwargs)
+        cleanup_fn = cast(Any, cleanup_due_remote_chats)
+        return await cleanup_fn(**kwargs)
     return await cleanup_due_remote_chats()
 
 

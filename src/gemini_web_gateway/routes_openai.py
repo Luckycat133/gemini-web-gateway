@@ -58,13 +58,17 @@ def build_openai_routes(
     async def openai_chat_completions(request: Request) -> Response:
         body, err_resp = await read_json_object(request, False)
         if err_resp is not None or body is None:
-            return err_resp or JSONResponse({"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400)
+            return err_resp or JSONResponse(
+                {"error": {"message": "Expected JSON object", "type": "invalid_request_error"}}, status_code=400
+            )
         try:
             system_text, messages = _prepare_conversation(body)
         except ValueError as exc:
             return JSONResponse({"error": {"message": str(exc), "type": "invalid_request_error"}}, status_code=400)
         if not messages:
-            return JSONResponse({"error": {"message": "messages must not be empty", "type": "invalid_request_error"}}, status_code=400)
+            return JSONResponse(
+                {"error": {"message": "messages must not be empty", "type": "invalid_request_error"}}, status_code=400
+            )
         tools, choice_mode = _extract_tools(body)
         tools_prompt = _format_tools_instructions(tools, choice_mode)
         effective_system = "\n\n".join(p for p in (system_text, tools_prompt) if p)
@@ -85,9 +89,8 @@ def build_openai_routes(
             max_tokens=raw_oai_max,
             has_tools=bool(tools),
         )
-        one_shot = (
-            header_truthy(request, "X-Gemini-Temporary", "X-Gemini-One-Shot")
-            or (not tools and isinstance(raw_oai_max, int) and 0 < raw_oai_max <= 128 and len(messages) == 1)
+        one_shot = header_truthy(request, "X-Gemini-Temporary", "X-Gemini-One-Shot") or (
+            not tools and isinstance(raw_oai_max, int) and 0 < raw_oai_max <= 128 and len(messages) == 1
         )
         temporary_chat = resolve_temporary_chat(request, one_shot=one_shot)
         base_url = str(request.base_url).rstrip("/")
@@ -120,7 +123,9 @@ def build_openai_routes(
                     endpoint="/v1/chat/completions",
                     model=model,
                     thinking_level=thinking_level,
-                    transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                    transport="process_session"
+                    if (process_session_enabled() and model in process_session_models())
+                    else "stream_generate",
                     temporary=temporary_chat,
                     sticky_hit=False,
                     tools_count=len(allowed_tools),
@@ -145,15 +150,18 @@ def build_openai_routes(
         cached_prompt_tokens = min(cached_tokens, prompt_tokens) if sticky_hit else 0
 
         if body.get("stream"):
+
             async def oai_sse() -> AsyncIterator[bytes]:
                 try:
-                    yield _openai_sse({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": requested_model,
-                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
-                    })
+                    yield _openai_sse(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": requested_model,
+                            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                        }
+                    )
                     tool_idx = 0
                     out_text = ""
                     reasoning_text = ""
@@ -164,52 +172,66 @@ def build_openai_routes(
                             yield b": keepalive\n\n"
                         elif kind == "thinking":
                             reasoning_text += str(payload)
-                            yield _openai_sse({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": requested_model,
-                                "choices": [{"index": 0, "delta": {"reasoning_content": payload}, "finish_reason": None}],
-                            })
+                            yield _openai_sse(
+                                {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": requested_model,
+                                    "choices": [
+                                        {"index": 0, "delta": {"reasoning_content": payload}, "finish_reason": None}
+                                    ],
+                                }
+                            )
                         elif kind == "text":
                             out_text += str(payload)
-                            yield _openai_sse({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": requested_model,
-                                "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
-                            })
+                            yield _openai_sse(
+                                {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": requested_model,
+                                    "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
+                                }
+                            )
                         elif kind == "tool_use":
                             args_str = json.dumps(payload["input"], ensure_ascii=False)
                             tool_calls_est.append((str(payload.get("name") or ""), args_str))
-                            yield _openai_sse({
-                                "id": req_id,
-                                "object": "chat.completion.chunk",
-                                "created": created,
-                                "model": requested_model,
-                                "choices": [{
-                                    "index": 0,
-                                    "delta": {
-                                        "tool_calls": [{
-                                            "index": tool_idx,
-                                            "id": payload["id"],
-                                            "type": "function",
-                                            "function": {"name": payload["name"], "arguments": args_str},
-                                        }],
-                                    },
-                                    "finish_reason": None,
-                                }],
-                            })
+                            yield _openai_sse(
+                                {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": requested_model,
+                                    "choices": [
+                                        {
+                                            "index": 0,
+                                            "delta": {
+                                                "tool_calls": [
+                                                    {
+                                                        "index": tool_idx,
+                                                        "id": payload["id"],
+                                                        "type": "function",
+                                                        "function": {"name": payload["name"], "arguments": args_str},
+                                                    }
+                                                ],
+                                            },
+                                            "finish_reason": None,
+                                        }
+                                    ],
+                                }
+                            )
                             tool_idx += 1
                     finish_reason = "tool_calls" if tool_idx > 0 else "stop"
-                    yield _openai_sse({
-                        "id": req_id,
-                        "object": "chat.completion.chunk",
-                        "created": created,
-                        "model": requested_model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                    })
+                    yield _openai_sse(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": requested_model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        }
+                    )
                     if include_usage:
                         reasoning_tokens = _estimate_tokens(reasoning_text)
                         comp_tokens = (
@@ -217,20 +239,22 @@ def build_openai_routes(
                             + _estimate_tokens(out_text)
                             + sum(_estimate_tool_call_tokens(name, args_str) for name, args_str in tool_calls_est)
                         )
-                        yield _openai_sse({
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": requested_model,
-                            "choices": [],
-                            "usage": {
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": comp_tokens,
-                                "total_tokens": prompt_tokens + comp_tokens,
-                                "prompt_tokens_details": {"cached_tokens": cached_prompt_tokens},
-                                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
-                            },
-                        })
+                        yield _openai_sse(
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": requested_model,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": comp_tokens,
+                                    "total_tokens": prompt_tokens + comp_tokens,
+                                    "prompt_tokens_details": {"cached_tokens": cached_prompt_tokens},
+                                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+                                },
+                            }
+                        )
                     yield _openai_sse("[DONE]")
                 except Exception as err:
                     _code, error_body, _hdrs = chat_error(err, False)
@@ -246,9 +270,7 @@ def build_openai_routes(
         thinking_buf: list[str] = []
         collect_fn = http_api_attr("_collect_events_with_disconnect", _collect_events_with_disconnect)
         try:
-            for kind, payload in await collect_fn(
-                events, is_disconnected=request.is_disconnected
-            ):
+            for kind, payload in await collect_fn(events, is_disconnected=request.is_disconnected):
                 if kind == "thinking":
                     thinking_buf.append(str(payload))
                 elif kind == "done" and isinstance(payload, dict):
@@ -269,7 +291,9 @@ def build_openai_routes(
                         endpoint="/v1/chat/completions",
                         model=model,
                         thinking_level=thinking_level,
-                        transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                        transport="process_session"
+                        if (process_session_enabled() and model in process_session_models())
+                        else "stream_generate",
                         temporary=temporary_chat,
                         sticky_hit=False,
                         tools_count=len(allowed_tools),
@@ -290,7 +314,10 @@ def build_openai_routes(
         final_text = str(done_info.get("text") or "")
         raw_done_tools = done_info.get("tool_calls")
         done_tools: list[dict[str, Any]] = raw_done_tools if isinstance(raw_done_tools, list) else []
-        message: dict[str, Any] = {"role": "assistant", "content": final_text if (final_text or not done_tools) else None}
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": final_text if (final_text or not done_tools) else None,
+        }
         raw_thinking = done_info.get("thinking")
         thinking_text = str(raw_thinking) if raw_thinking else "".join(thinking_buf)
         reasoning_tokens = _estimate_tokens(thinking_text)

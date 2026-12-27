@@ -157,9 +157,7 @@ def read_mcp_monitor_snapshot(
                     if c in cols
                 ]
                 if "operation_id" in select_cols:
-                    rows = conn.execute(
-                        f"SELECT {', '.join(select_cols)} FROM operations"
-                    ).fetchall()
+                    rows = conn.execute(f"SELECT {', '.join(select_cols)} FROM operations").fetchall()
                     for row in rows:
                         op_id = str(row["operation_id"] or "").strip()
                         if not op_id:
@@ -175,7 +173,8 @@ def read_mcp_monitor_snapshot(
                             "state": _normalize_state(row["state"] if "state" in cols else ""),
                             "phase": str(row["phase"] if "phase" in cols else "") or None,
                             "requested_model": str(row["requested_model"] if "requested_model" in cols else "") or None,
-                            "effective_backend": str(row["effective_backend"] if "effective_backend" in cols else "") or None,
+                            "effective_backend": str(row["effective_backend"] if "effective_backend" in cols else "")
+                            or None,
                             "error_code": str(row["error_code"] if "error_code" in cols else "") or None,
                             "artifact_state": str(row["artifact_state"] if "artifact_state" in cols else "") or None,
                             "created_at": created_at,
@@ -192,9 +191,7 @@ def read_mcp_monitor_snapshot(
                     proj = ["operation_id"]
                     proj.append("path" if has_path else "NULL AS path")
                     proj.append("mime_type" if has_mime else "NULL AS mime_type")
-                    art_rows = conn.execute(
-                        f"SELECT {', '.join(proj)} FROM operation_artifacts"
-                    ).fetchall()
+                    art_rows = conn.execute(f"SELECT {', '.join(proj)} FROM operation_artifacts").fetchall()
                     for r in art_rows:
                         artifacts_total += 1
                         op_id = str(r["operation_id"] or "").strip()
@@ -219,11 +216,13 @@ def read_mcp_monitor_snapshot(
                     ).fetchall()
                     for r in cd_rows:
                         exp = _to_float(r["expires_at"])
-                        active_cooldowns.append({
-                            "media_type": str(r["media_type"] or "unknown"),
-                            "expires_at": exp,
-                            "remaining_seconds": max(0.0, round(exp - now, 3)),
-                        })
+                        active_cooldowns.append(
+                            {
+                                "media_type": str(r["media_type"] or "unknown"),
+                                "expires_at": exp,
+                                "remaining_seconds": max(0.0, round(exp - now, 3)),
+                            }
+                        )
 
             if _table_exists(conn, "media_concurrency_slots"):
                 sl_cols = _table_columns(conn, "media_concurrency_slots")
@@ -233,11 +232,13 @@ def read_mcp_monitor_snapshot(
                         (now,),
                     ).fetchall()
                     for r in sl_rows:
-                        active_slots.append({
-                            "media_type": str(r["media_type"] or "unknown"),
-                            "operation_id": str(r["operation_id"] or ""),
-                            "expires_at": _to_float(r["expires_at"]),
-                        })
+                        active_slots.append(
+                            {
+                                "media_type": str(r["media_type"] or "unknown"),
+                                "operation_id": str(r["operation_id"] or ""),
+                                "expires_at": _to_float(r["expires_at"]),
+                            }
+                        )
 
             if _table_exists(conn, "web_task_approval_claims"):
                 row = conn.execute("SELECT COUNT(*) AS cnt FROM web_task_approval_claims").fetchone()
@@ -266,13 +267,7 @@ def read_mcp_monitor_snapshot(
         try:
             if _table_exists(conn, "cleanup"):
                 cl_cols = _table_columns(conn, "cleanup")
-                state_col = (
-                    "state"
-                    if "state" in cl_cols
-                    else "status"
-                    if "status" in cl_cols
-                    else None
-                )
+                state_col = "state" if "state" in cl_cols else "status" if "status" in cl_cols else None
                 if state_col is not None:
                     has_due = "delete_at" in cl_cols
                     if has_due:

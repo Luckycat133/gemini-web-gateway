@@ -80,15 +80,13 @@ def test_all_six_production_tool_amnesia_transcripts_detected_including_long_ram
             "I cannot complete the implementation of the gateway patch because the client-side "
             "filesystem/shell tools (`Bash`, `Read`, `Edit`, `Write`) are not available as callable "
             "declarations in this environment (the initial read/status calls returned `agent_error` "
-            "when re-invoked).\n\n"
-            + ("Proposed diff walkthrough to apply manually on your local checkout. " * 42)
+            "when re-invoked).\n\n" + ("Proposed diff walkthrough to apply manually on your local checkout. " * 42)
         ),
         "fcebf7f0": (
             "claude-mem has paused automatic observation capture for this session.\n\n"
             "### QA 总体结论\n\n"
             "当前环境未提供 `Bash` / `Read` 工具声明，无法在 `/tmp/qa_v2_t2/` 抽取并逐帧视检渲染产物，"
-            "因此本轮无法给出实测放行结论。\n\n"
-            + ("请在本地手动运行抽帧脚本并核对每一帧的材质与边缘细节。" * 75)
+            "因此本轮无法给出实测放行结论。\n\n" + ("请在本地手动运行抽帧脚本并核对每一帧的材质与边缘细节。" * 75)
         ),
         "82000644": (
             "I am unable to complete the Blender 5.2.2 GUI edits, renders, and FBX export from this "

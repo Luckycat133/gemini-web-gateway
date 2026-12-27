@@ -111,9 +111,8 @@ def build_anthropic_routes(
             max_tokens=raw_max_tokens,
             has_tools=bool(tools),
         )
-        one_shot = (
-            header_truthy(request, "X-Gemini-Temporary", "X-Gemini-One-Shot")
-            or (not tools and isinstance(raw_max_tokens, int) and 0 < raw_max_tokens <= 128 and len(messages) == 1)
+        one_shot = header_truthy(request, "X-Gemini-Temporary", "X-Gemini-One-Shot") or (
+            not tools and isinstance(raw_max_tokens, int) and 0 < raw_max_tokens <= 128 and len(messages) == 1
         )
         temporary_chat = resolve_temporary_chat(request, one_shot=one_shot)
         base_url = str(request.base_url).rstrip("/")
@@ -146,7 +145,9 @@ def build_anthropic_routes(
                     endpoint="/v1/messages",
                     model=model,
                     thinking_level=thinking_level,
-                    transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                    transport="process_session"
+                    if (process_session_enabled() and model in process_session_models())
+                    else "stream_generate",
                     temporary=temporary_chat,
                     sticky_hit=False,
                     tools_count=len(allowed_tools),
@@ -184,21 +185,25 @@ def build_anthropic_routes(
         }
 
         if body.get("stream"):
+
             async def sse_gen() -> AsyncIterator[bytes]:
                 try:
-                    yield _anthropic_sse("message_start", {
-                        "type": "message_start",
-                        "message": {
-                            "id": msg_id,
-                            "type": "message",
-                            "role": "assistant",
-                            "model": requested_model,
-                            "content": [],
-                            "stop_reason": None,
-                            "stop_sequence": None,
-                            "usage": {**anthropic_input_usage, "output_tokens": 0},
+                    yield _anthropic_sse(
+                        "message_start",
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "id": msg_id,
+                                "type": "message",
+                                "role": "assistant",
+                                "model": requested_model,
+                                "content": [],
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                                "usage": {**anthropic_input_usage, "output_tokens": 0},
+                            },
                         },
-                    })
+                    )
                     block_idx = 0
                     thinking_open = False
                     text_open = False
@@ -215,53 +220,77 @@ def build_anthropic_routes(
                         elif kind == "thinking":
                             if not thinking_open:
                                 thinking_open = True
-                                yield _anthropic_sse("content_block_start", {
-                                    "type": "content_block_start",
-                                    "index": block_idx,
-                                    "content_block": {"type": "thinking", "thinking": ""},
-                                })
+                                yield _anthropic_sse(
+                                    "content_block_start",
+                                    {
+                                        "type": "content_block_start",
+                                        "index": block_idx,
+                                        "content_block": {"type": "thinking", "thinking": ""},
+                                    },
+                                )
                             thinking_tokens += _estimate_tokens(str(payload))
-                            yield _anthropic_sse("content_block_delta", {
-                                "type": "content_block_delta",
-                                "index": block_idx,
-                                "delta": {"type": "thinking_delta", "thinking": payload},
-                            })
-                        elif kind == "text":
-                            if thinking_open:
-                                yield _anthropic_sse("content_block_delta", {
+                            yield _anthropic_sse(
+                                "content_block_delta",
+                                {
                                     "type": "content_block_delta",
                                     "index": block_idx,
-                                    "delta": {"type": "signature_delta", "signature": "gemini-web"},
-                                })
-                                yield _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                                    "delta": {"type": "thinking_delta", "thinking": payload},
+                                },
+                            )
+                        elif kind == "text":
+                            if thinking_open:
+                                yield _anthropic_sse(
+                                    "content_block_delta",
+                                    {
+                                        "type": "content_block_delta",
+                                        "index": block_idx,
+                                        "delta": {"type": "signature_delta", "signature": "gemini-web"},
+                                    },
+                                )
+                                yield _anthropic_sse(
+                                    "content_block_stop", {"type": "content_block_stop", "index": block_idx}
+                                )
                                 thinking_open = False
                                 block_idx += 1
                             if not text_open:
                                 text_open = True
                                 text_idx = block_idx
-                                yield _anthropic_sse("content_block_start", {
-                                    "type": "content_block_start",
-                                    "index": text_idx,
-                                    "content_block": {"type": "text", "text": ""},
-                                })
+                                yield _anthropic_sse(
+                                    "content_block_start",
+                                    {
+                                        "type": "content_block_start",
+                                        "index": text_idx,
+                                        "content_block": {"type": "text", "text": ""},
+                                    },
+                                )
                             out_text += str(payload)
-                            yield _anthropic_sse("content_block_delta", {
-                                "type": "content_block_delta",
-                                "index": text_idx,
-                                "delta": {"type": "text_delta", "text": payload},
-                            })
+                            yield _anthropic_sse(
+                                "content_block_delta",
+                                {
+                                    "type": "content_block_delta",
+                                    "index": text_idx,
+                                    "delta": {"type": "text_delta", "text": payload},
+                                },
+                            )
                         elif kind == "tool_use":
                             if thinking_open:
-                                yield _anthropic_sse("content_block_delta", {
-                                    "type": "content_block_delta",
-                                    "index": block_idx,
-                                    "delta": {"type": "signature_delta", "signature": "gemini-web"},
-                                })
-                                yield _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                                yield _anthropic_sse(
+                                    "content_block_delta",
+                                    {
+                                        "type": "content_block_delta",
+                                        "index": block_idx,
+                                        "delta": {"type": "signature_delta", "signature": "gemini-web"},
+                                    },
+                                )
+                                yield _anthropic_sse(
+                                    "content_block_stop", {"type": "content_block_stop", "index": block_idx}
+                                )
                                 thinking_open = False
                                 block_idx += 1
                             if text_open:
-                                yield _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": text_idx})
+                                yield _anthropic_sse(
+                                    "content_block_stop", {"type": "content_block_stop", "index": text_idx}
+                                )
                                 text_open = False
                                 block_idx += 1
                             tool_idx = block_idx
@@ -270,48 +299,65 @@ def build_anthropic_routes(
                             args_json = json.dumps(payload["input"], ensure_ascii=False)
                             tool_arg_chars += len(args_json)
                             tool_tokens += _estimate_tool_call_tokens(str(payload.get("name") or ""), args_json)
-                            yield _anthropic_sse("content_block_start", {
-                                "type": "content_block_start",
-                                "index": tool_idx,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": payload["id"],
-                                    "name": payload["name"],
-                                    "input": {},
+                            yield _anthropic_sse(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": tool_idx,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": payload["id"],
+                                        "name": payload["name"],
+                                        "input": {},
+                                    },
                                 },
-                            })
-                            yield _anthropic_sse("content_block_delta", {
-                                "type": "content_block_delta",
-                                "index": tool_idx,
-                                "delta": {"type": "input_json_delta", "partial_json": args_json},
-                            })
-                            yield _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": tool_idx})
+                            )
+                            yield _anthropic_sse(
+                                "content_block_delta",
+                                {
+                                    "type": "content_block_delta",
+                                    "index": tool_idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": args_json},
+                                },
+                            )
+                            yield _anthropic_sse(
+                                "content_block_stop", {"type": "content_block_stop", "index": tool_idx}
+                            )
 
                     if thinking_open:
-                        yield _anthropic_sse("content_block_delta", {
-                            "type": "content_block_delta",
-                            "index": block_idx,
-                            "delta": {"type": "signature_delta", "signature": "gemini-web"},
-                        })
+                        yield _anthropic_sse(
+                            "content_block_delta",
+                            {
+                                "type": "content_block_delta",
+                                "index": block_idx,
+                                "delta": {"type": "signature_delta", "signature": "gemini-web"},
+                            },
+                        )
                         yield _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": block_idx})
                         block_idx += 1
                     if not text_open and not out_text and tool_count == 0:
-                        yield _anthropic_sse("content_block_start", {
-                            "type": "content_block_start",
-                            "index": block_idx,
-                            "content_block": {"type": "text", "text": ""},
-                        })
+                        yield _anthropic_sse(
+                            "content_block_start",
+                            {
+                                "type": "content_block_start",
+                                "index": block_idx,
+                                "content_block": {"type": "text", "text": ""},
+                            },
+                        )
                         text_open = True
                         text_idx = block_idx
                     if text_open:
                         yield _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": text_idx})
                     stop_reason = "tool_use" if tool_count > 0 else "end_turn"
                     total_out_tokens = thinking_tokens + _estimate_tokens(out_text) + tool_tokens
-                    yield _anthropic_sse("message_delta", {
-                        "type": "message_delta",
-                        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                        "usage": {"output_tokens": total_out_tokens},
-                    })
+                    yield _anthropic_sse(
+                        "message_delta",
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                            "usage": {"output_tokens": total_out_tokens},
+                        },
+                    )
                     yield _anthropic_sse("message_stop", {"type": "message_stop"})
                 except Exception as err:
                     _code, error_body, _hdrs = chat_error(err, True)
@@ -326,15 +372,15 @@ def build_anthropic_routes(
         thinking_buf: list[str] = []
         collect_fn = http_api_attr("_collect_events_with_disconnect", _collect_events_with_disconnect)
         try:
-            for kind, payload in await collect_fn(
-                events, is_disconnected=request.is_disconnected
-            ):
+            for kind, payload in await collect_fn(events, is_disconnected=request.is_disconnected):
                 if kind == "thinking":
                     thinking_buf.append(str(payload))
                 elif kind == "done" and isinstance(payload, dict):
                     done_info = payload
         except asyncio.CancelledError:
-            return _anthropic_error_response("Client disconnected before completion.", error_type="client_cancelled", status_code=499)
+            return _anthropic_error_response(
+                "Client disconnected before completion.", error_type="client_cancelled", status_code=499
+            )
         except Exception as err:
             code, error_body, err_hdrs = chat_error(err, True)
             if not getattr(events, "telemetry_recorded", False):
@@ -346,7 +392,9 @@ def build_anthropic_routes(
                         endpoint="/v1/messages",
                         model=model,
                         thinking_level=thinking_level,
-                        transport="process_session" if (process_session_enabled() and model in process_session_models()) else "stream_generate",
+                        transport="process_session"
+                        if (process_session_enabled() and model in process_session_models())
+                        else "stream_generate",
                         temporary=temporary_chat,
                         sticky_hit=False,
                         tools_count=len(allowed_tools),
@@ -376,24 +424,30 @@ def build_anthropic_routes(
             content_blocks.extend(raw_done_blocks)
             for block in raw_done_blocks:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    done_tool_calls.append((
-                        str(block.get("name") or ""),
-                        json.dumps(block.get("input", {}), ensure_ascii=False),
-                    ))
+                    done_tool_calls.append(
+                        (
+                            str(block.get("name") or ""),
+                            json.dumps(block.get("input", {}), ensure_ascii=False),
+                        )
+                    )
         else:
             if final_text or not done_tools:
                 content_blocks.append({"type": "text", "text": final_text})
             for call in done_tools:
-                content_blocks.append({
-                    "type": "tool_use",
-                    "id": call["id"],
-                    "name": call["name"],
-                    "input": call["input"],
-                })
-                done_tool_calls.append((
-                    str(call.get("name") or ""),
-                    json.dumps(call["input"], ensure_ascii=False),
-                ))
+                content_blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": call["id"],
+                        "name": call["name"],
+                        "input": call["input"],
+                    }
+                )
+                done_tool_calls.append(
+                    (
+                        str(call.get("name") or ""),
+                        json.dumps(call["input"], ensure_ascii=False),
+                    )
+                )
         stop_reason = "tool_use" if done_tools else "end_turn"
         thinking_text = "".join(thinking_buf)
         out_tokens = (

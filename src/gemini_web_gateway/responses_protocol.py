@@ -39,11 +39,7 @@ def _normalize_content_to_blocks(
     if isinstance(content, str):
         return [{"type": "text", "text": content}] if content.strip() else []
     if isinstance(content, Mapping):
-        should_unwrap = (
-            not serialize_mapping_fallback
-            or "type" in content
-            or len(content) == 1
-        )
+        should_unwrap = not serialize_mapping_fallback or "type" in content or len(content) == 1
         if should_unwrap:
             for key in ("text", "output_text", "input_text", "value"):
                 val = content.get(key)
@@ -149,11 +145,7 @@ def _parse_responses_input(body: Mapping[str, Any]) -> tuple[str, list[_Prepared
                 name = str(item.get("name") or "tool")
                 if item_type == "custom_tool_call":
                     raw_in = item.get("input")
-                    args_val = (
-                        {"input": raw_in}
-                        if isinstance(raw_in, str)
-                        else _parse_tool_args_value(raw_in)
-                    )
+                    args_val = {"input": raw_in} if isinstance(raw_in, str) else _parse_tool_args_value(raw_in)
                 else:
                     args_val = _parse_tool_args_value(item.get("arguments"))
                 pending_assistant_blocks.append(
@@ -167,9 +159,7 @@ def _parse_responses_input(body: Mapping[str, Any]) -> tuple[str, list[_Prepared
             elif item_type in {"function_call_output", "custom_tool_call_output"}:
                 _flush_pending_assistant()
                 call_id = str(item.get("call_id") or "call_unknown")
-                output_blocks = _normalize_content_to_blocks(
-                    item.get("output"), serialize_mapping_fallback=True
-                )
+                output_blocks = _normalize_content_to_blocks(item.get("output"), serialize_mapping_fallback=True)
                 messages.append(
                     _parse_message(
                         {

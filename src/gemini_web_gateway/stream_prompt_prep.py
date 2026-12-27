@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
+import inspect
 import logging
 from pathlib import Path
 from typing import Any
@@ -53,9 +54,7 @@ def prepare_sticky_prompt(
         prompt_text = _serialize_delta_prompt(delta_msgs)
         attach_msgs = delta_msgs
         existing_meta: tuple[str, ...] | None = prev_meta
-        cached_tokens = _estimate_tokens(effective_system) + sum(
-            _estimate_tokens(m.text) for m in messages[:split_idx]
-        )
+        cached_tokens = _estimate_tokens(effective_system) + sum(_estimate_tokens(m.text) for m in messages[:split_idx])
         if added_tools:
             added_block = "Newly available tools for this session:\n" + "\n".join(added_tools)
             prompt_text = f"{added_block}\n\n{prompt_text}" if prompt_text else added_block
@@ -113,8 +112,7 @@ async def prepare_attempt_prompt_and_attachments(
     )
     used_spilled_file = ctx_file_path is not None
     if allowed_tools and (
-        (not used_spilled_file and existing_meta is None)
-        or (used_spilled_file and not tools_bridge)
+        (not used_spilled_file and existing_meta is None) or (used_spilled_file and not tools_bridge)
     ):
         reminder = _format_sticky_tool_reminder(allowed_tools)
         if reminder and reminder not in attempt_prompt:
@@ -179,6 +177,12 @@ def build_upstream_stream(
             temporary=temporary_turn,
             timeout=attempt_timeout,
         )
+    if inspect.iscoroutine(upstream_iter):
+        async def _await_iter(coro=upstream_iter):
+            gen = await coro
+            async for item in gen:
+                yield item
+        upstream_iter = _await_iter()
     return chat, upstream_iter
 
 
@@ -192,11 +196,7 @@ def update_ps_last_text(
     """Update tracked process-session cumulative text and reset pre-emission state on full replacement."""
     if not raw_ps_text:
         return ps_last_text
-    if (
-        ps_last_text
-        and not raw_ps_text.startswith(ps_last_text)
-        and not ps_last_text.startswith(raw_ps_text)
-    ):
+    if ps_last_text and not raw_ps_text.startswith(ps_last_text) and not ps_last_text.startswith(raw_ps_text):
         lcp = StreamTextAccumulator._common_prefix_len(ps_last_text, raw_ps_text)
         if lcp < StreamTextAccumulator._CUMULATIVE_REVISION_MIN_PREFIX and not downstream_emitted:
             if callable(reset_callback):
@@ -219,12 +219,14 @@ def record_emitted_text(emitted_blocks: list[dict[str, Any]], piece: str) -> Non
 
 def record_emitted_tool(emitted_blocks: list[dict[str, Any]], call: dict[str, Any]) -> None:
     """Append a normalized tool_use block to the ordered emitted_blocks list."""
-    emitted_blocks.append({
-        "type": "tool_use",
-        "id": call["id"],
-        "name": call["name"],
-        "input": call["input"],
-    })
+    emitted_blocks.append(
+        {
+            "type": "tool_use",
+            "id": call["id"],
+            "name": call["name"],
+            "input": call["input"],
+        }
+    )
 
 
 def flush_provisional_events(
@@ -243,9 +245,7 @@ def flush_provisional_events(
         combined_text = "".join(str(payload) for kind, payload in flushed if kind == "text")
         if combined_text and _is_transient_failure_prefix(combined_text):
             flushed = [(kind, payload) for kind, payload in flushed if kind != "text"]
-            visible_text_parts[:] = [
-                part for part in visible_text_parts if not _is_transient_failure_prefix(part)
-            ]
+            visible_text_parts[:] = [part for part in visible_text_parts if not _is_transient_failure_prefix(part)]
             emitted_blocks[:] = [
                 blk
                 for blk in emitted_blocks

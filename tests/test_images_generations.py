@@ -16,7 +16,10 @@ def test_parse_image_generation_options_maps_size_resolution_and_gif_constraints
     assert _parse_image_generation_options({"size": "2048x2048"}) == ("1:1", "2K", None, None)
     assert _parse_image_generation_options({"size": "1792x1024", "resolution": "2k"}) == ("16:9", "2K", None, None)
     assert _parse_image_generation_options({"aspect_ratio": "9:16", "output_format": "gif"}) == (
-        "9:16", None, "gif", None,
+        "9:16",
+        None,
+        "gif",
+        None,
     )
     assert _parse_image_generation_options({"output_format": "gif", "resolution": "2K"})[3] is not None
     assert _parse_image_generation_options({"output_format": "gif", "aspect_ratio": "1:1"})[3] is not None
@@ -32,7 +35,9 @@ def test_images_generations_enters_image_generation_scope_and_saves_gif(monkeypa
 
         async def save(self, *, path: str, filename: str, verbose: bool = False, client=None):
             out = Path(path) / filename
-            out.write_bytes(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;")
+            out.write_bytes(
+                b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+            )
             return str(out)
 
     class _FakeClient:
@@ -67,11 +72,14 @@ def test_images_generations_enters_image_generation_scope_and_saves_gif(monkeypa
     app = http_api.create_app()
     with TestClient(app) as tc:
         # 1. Valid 2K image request
-        resp = tc.post("/v1/images/generations", json={
-            "prompt": "a glowing prism",
-            "aspect_ratio": "16:9",
-            "resolution": "2K",
-        })
+        resp = tc.post(
+            "/v1/images/generations",
+            json={
+                "prompt": "a glowing prism",
+                "aspect_ratio": "16:9",
+                "resolution": "2K",
+            },
+        )
         assert resp.status_code == 200
         assert captured["aspect_ratio"] == "16:9"
         assert captured["resolution"] == "2K"
@@ -79,22 +87,28 @@ def test_images_generations_enters_image_generation_scope_and_saves_gif(monkeypa
         assert resp.json()["data"][0]["url"].endswith(".gif")
 
         # 2. Valid GIF image request
-        resp_gif = tc.post("/v1/images/generations", json={
-            "prompt": "bouncing cat",
-            "aspect_ratio": "9:16",
-            "output_format": "gif",
-        })
+        resp_gif = tc.post(
+            "/v1/images/generations",
+            json={
+                "prompt": "bouncing cat",
+                "aspect_ratio": "9:16",
+                "output_format": "gif",
+            },
+        )
         assert resp_gif.status_code == 200
         assert captured["output_format"] == "gif"
         assert captured["resolution"] is None
         assert captured["prompt"] == "Generate a GIF: bouncing cat"
 
         # 3. Invalid GIF + resolution rejected with HTTP 400
-        resp_bad = tc.post("/v1/images/generations", json={
-            "prompt": "bouncing cat",
-            "output_format": "gif",
-            "resolution": "2K",
-        })
+        resp_bad = tc.post(
+            "/v1/images/generations",
+            json={
+                "prompt": "bouncing cat",
+                "output_format": "gif",
+                "resolution": "2K",
+            },
+        )
         assert resp_bad.status_code == 400
 
 

@@ -213,8 +213,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     init_startup_infrastructure()
     summary = gateway_runtime_summary()
     allow_remote_unauth = args.allow_unauthenticated_remote or (
-        os.environ.get("GEMINI_GATEWAY_ALLOW_UNAUTHENTICATED_REMOTE", "").strip().lower()
-        in {"1", "true", "yes", "on"}
+        os.environ.get("GEMINI_GATEWAY_ALLOW_UNAUTHENTICATED_REMOTE", "").strip().lower() in {"1", "true", "yes", "on"}
     )
     if not _is_loopback_bind_host(args.host) and not summary["auth_required"] and not allow_remote_unauth:
         raise SystemExit(
