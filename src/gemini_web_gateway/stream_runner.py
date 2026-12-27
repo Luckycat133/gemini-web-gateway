@@ -45,6 +45,7 @@ from .protocol import (
     _save_generated_images,
     _serialize_fresh_prompt,
 )
+from .quota_reserve import check_quota_reserve
 from .routes_gateway import _ps_max_prompt_bytes, _temporary_chat_enabled
 from .sticky_store import StickyChatStore
 from .stream_filter import (
@@ -156,6 +157,7 @@ async def _execute_gemini_stream(
             large_tool_result_anchor_bytes=_LARGE_TOOL_RESULT_ANCHOR_BYTES,
         )
         client = await _resolve_hook("initialize_client", initialize_client)()
+        check_quota_reserve(client)
         if cleanup_lease.owner is None and not cleanup_lease.cids:
             cleanup_lease.owner = _resolve_hook("current_account_key", current_account_key)()
     except BaseException:
