@@ -45,6 +45,7 @@ from .stream_policy import (
 
 _stream_process_session = stream_process_session
 _delete_task_metadata = delete_task_metadata
+ProcessSessionAuthErrorAlias = ProcessSessionAuthError
 
 
 def compute_inline_prompt_budget(

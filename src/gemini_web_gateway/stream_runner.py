@@ -767,9 +767,7 @@ async def _execute_gemini_stream(
         await cleanup_lease.release()
 
     return (
-        sticky_hit,
-        prev_cid,
-        cached_tokens,
+        sticky_hit, prev_cid, cached_tokens,
         _StreamLease(
             run_stream(),
             on_unstarted_close=_release_unstarted,

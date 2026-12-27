@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Set as AbstractSet
 from contextlib import nullcontext, suppress
 import inspect
 import logging
@@ -164,8 +164,8 @@ def emit_stream_outcome(
         last_retry_reason=last_retry_reason,
         tool_amnesia_retries=tool_amnesia_retries,
         canned_refusal_retries=canned_refusal_retries,
-        slow_wait_ms=slow_wait_ms,
-        slow_elapsed_ms=slow_elapsed_ms,
+        slow_wait_ms=int(slow_wait_ms),
+        slow_elapsed_ms=int(slow_elapsed_ms),
         ttft_ms=ttft_ms,
         full_visible=full_visible,
         full_thinking=full_thinking,
@@ -330,7 +330,7 @@ async def finalize_and_cleanup_stream(
     saved_images: list[Any],
     thought_text: str,
     record_outcome_fn: Callable[..., None],
-) -> tuple[str, bool, dict[str, Any]]:
+) -> tuple[str | None, bool, dict[str, Any]]:
     full_visible = "".join(visible_text_parts).strip()
     gen_fail_fn = _resolve_hook("is_generation_failure_reply", is_generation_failure_reply)
     if not tool_calls and (gen_fail_fn(full_visible) or _is_transient_generation_failure(full_visible)):
@@ -496,7 +496,7 @@ async def evaluate_post_stream_sticky_state(
     post_emission_failure_reason: str | None,
     use_ps: bool,
     limiter: Any,
-    serialized_ps_models: set[str],
+    serialized_ps_models: AbstractSet[str],
     endpoint: str,
     model: str,
     tool_calls: list[dict[str, Any]],
