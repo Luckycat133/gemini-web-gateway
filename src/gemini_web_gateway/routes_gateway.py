@@ -59,6 +59,7 @@ _HEALTH_DEGRADED_REASONS = frozenset({
     "request_slow",
     "auth_expired",
     "auth_missing",
+    "rate_limited",
 })
 
 
@@ -68,11 +69,13 @@ def _auth_degraded_reason(auth_status: str | None, auth_reason: str | None) -> s
     if status_norm in {"ok", "ready"}:
         return None
     reason_norm = str(auth_reason or "").strip().lower()
+    if status_norm == "rate_limited" or "rate_limit" in reason_norm:
+        return "rate_limited"
     if (
         status_norm in {"expired", "invalid", "unauthenticated", "rejected", "error"}
         or any(
             tok in reason_norm
-            for tok in ("expired", "invalid", "rejected", "401", "unauthorized", "rate_limit", "rotated")
+            for tok in ("expired", "invalid", "rejected", "401", "unauthorized", "rotated")
         )
     ):
         return "auth_expired"

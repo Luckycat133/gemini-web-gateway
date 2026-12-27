@@ -557,6 +557,12 @@ def test_health_auth_degradation_and_closed_degraded_reasons_enum(monkeypatch):
         assert h_miss["degraded_reasons"] == ["auth_missing"]
         assert set(h_miss["degraded_reasons"]).issubset(_HEALTH_DEGRADED_REASONS)
 
+        from gemini_web_gateway.routes_gateway import _auth_degraded_reason
+
+        assert _auth_degraded_reason("rate_limited", "BROWSER_COOKIE_RATE_LIMITED") == "rate_limited"
+        assert _auth_degraded_reason("expired", "BROWSER_COOKIE_RATE_LIMITED") == "rate_limited"
+        assert "rate_limited" in _HEALTH_DEGRADED_REASONS
+
         # Combine auth_expired + queue_wait_high
         auth_state.update(auth_status="expired", auth_reason="HTTP_401")
         ticket = limiter.reserve(endpoint="/v1/messages", model="neon", thinking_level="medium")

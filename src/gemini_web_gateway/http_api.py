@@ -200,20 +200,38 @@ def _format_exc(exc: BaseException) -> str:
     return f"{name}: {detail}" if detail else name
 
 
-async def _call_cleanup_due_remote_chats() -> object:
+def _get_client_manager() -> object | None:
+    with suppress(Exception):
+        from gemini_web_core import client_wrapper
+
+        return getattr(client_wrapper, "_client_manager", None)
+    return None
+
+
+def _has_running_client() -> bool:
+    from .routes_gateway import _peek_initialized_client
+
+    client = _peek_initialized_client()
+    return client is not None and bool(getattr(client, "_running", True))
+
+
+async def _call_cleanup_due_remote_chats(*, allow_init: bool = True) -> object:
     try:
         sig = inspect.signature(cleanup_due_remote_chats)
     except (TypeError, ValueError):
         sig = None
-    accepts_kwargs = False
+    kwargs: dict[str, object] = {}
+    has_var_kw = False
     if sig is not None:
         params = sig.parameters
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        accepts_kwargs = has_var_kw or (
-            "max_items" in params and "time_budget_seconds" in params
-        )
-    if accepts_kwargs:
-        return await cleanup_due_remote_chats(max_items=20, time_budget_seconds=20.0)
+        if has_var_kw or ("max_items" in params and "time_budget_seconds" in params):
+            kwargs["max_items"] = 10
+            kwargs["time_budget_seconds"] = 15.0
+        if has_var_kw or "allow_init" in params:
+            kwargs["allow_init"] = allow_init
+    if kwargs:
+        return await cleanup_due_remote_chats(**kwargs)
     return await cleanup_due_remote_chats()
 
 
@@ -241,8 +259,17 @@ def create_app() -> Starlette:
 
     async def _cleanup_if_due() -> None:
         pending = list_pending_remote_chat_cleanup()
-        if any(item["delete_at"] <= time.time() for item in pending.values()):
-            await asyncio.wait_for(_call_cleanup_due_remote_chats(), timeout=45.0)
+        if not any(item["delete_at"] <= time.time() for item in pending.values()):
+            return
+        cm = _get_client_manager()
+        is_rate_limited = getattr(cm, "is_rate_limited", None)
+        if callable(is_rate_limited):
+            with suppress(Exception):
+                if bool(is_rate_limited()):
+                    return
+        if not _has_running_client():
+            return
+        await asyncio.wait_for(_call_cleanup_due_remote_chats(allow_init=False), timeout=45.0)
 
     async def _sweep_loop(interval: float) -> None:
         await asyncio.sleep(min(5.0, interval))
