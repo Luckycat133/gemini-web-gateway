@@ -47,11 +47,13 @@ from .protocol import (
     _SAFE_MEDIA_NAME,
     build_live_advertised_models,
 )
+from .quota_reserve import evaluate_quota_reserve
 from .sticky_store import StickyChatStore
 from .telemetry import GatewayTelemetry
 
 _DEFAULT_PS_MAX_PROMPT_BYTES = 700000
 _DEFAULT_QUOTA_CACHE_TTL_SECONDS = 60.0
+_latest_quota_snapshot: Any = None
 _DEFAULT_CORS_ORIGIN_REGEX = r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$"
 _DEFAULT_CORS_DISPLAY = ["http://127.0.0.1:*", "http://localhost:*"]
 _HEALTH_DEGRADED_REASONS = frozenset({
@@ -283,6 +285,7 @@ def build_gateway_routes(
         if client is not None:
             with suppress(Exception):
                 tier = account_model_tier(client)
+        reserve_status = evaluate_quota_reserve(client)
         return JSONResponse({
             "status": "degraded" if degraded_reasons else "ok",
             "degraded_reasons": degraded_reasons,
@@ -294,6 +297,13 @@ def build_gateway_routes(
             "client_initialized": bool(client is not None and getattr(client, "_running", False)),
             "auth_status": auth_snap["auth_status"],
             "auth_reason": auth_snap["auth_reason"],
+            "quota_reserve": {
+                "enabled": reserve_status.enabled,
+                "reserve_percent": reserve_status.reserve_percent,
+                "protected": reserve_status.protected,
+                "remaining_percent": reserve_status.remaining_percent,
+                "reset_at": reserve_status.reset_at,
+            },
             "web_task_approvals_enabled": web_approvals_fn(),
             "task_approval_watcher_running": watcher_running,
             "task_prefer_conversation_allow": bool(web_approval_snap.get("prefer_conversation_allow", prefer_conversation_allow_enabled())),
@@ -678,6 +688,7 @@ def build_gateway_routes(
                 quota_cached_data = res.data
                 quota_cached_at = time.monotonic()
                 quota_cached_account = acct_fn()
+                globals()["_latest_quota_snapshot"] = res.data
                 return JSONResponse(
                     {"ok": True, "data": res.data, "error": None, "cached": False},
                     status_code=200,

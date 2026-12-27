@@ -27,6 +27,8 @@ from gemini_web_core.services.process_session_transport import (
     ProcessSessionUncertainError,
 )
 
+from .quota_reserve import QuotaReserveExceededError
+
 _DISCONNECT_POLL_SECONDS = 1.0
 _CODE_1095_PACE_SECONDS = 4.0
 _CODE_1095_COOLDOWN_SECONDS = 20.0
@@ -328,6 +330,8 @@ def _api_error_response_parts(err: Exception, *, anthropic: bool) -> tuple[int, 
         err_type = "overloaded_error" if anthropic else "rate_limit_error"
         return status, err_type, str(err), {"Retry-After": str(max(1, err.retry_after_seconds))}
     if isinstance(err, _StreamGenerateRateLimitedError):
+        return 429, "rate_limit_error", str(err), {"Retry-After": str(max(1, err.retry_after_seconds))}
+    if isinstance(err, QuotaReserveExceededError):
         return 429, "rate_limit_error", str(err), {"Retry-After": str(max(1, err.retry_after_seconds))}
     if isinstance(err, _ChatUpstreamError) and err.completed_failure:
         return 502, "api_error", str(err), {"x-should-retry": "false"}
