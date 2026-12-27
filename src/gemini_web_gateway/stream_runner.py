@@ -521,91 +521,39 @@ async def _execute_gemini_stream(
                                     now=time.monotonic(),
                                 )
                                 active_chat = chat
-                                try:
-                                    stream_ctx = (
-                                        nullcontext()
-                                        if use_ps
-                                        else (
-                                            client.no_hang_scope(enabled=False)
-                                            if hasattr(client, "no_hang_scope")
-                                            else nullcontext()
-                                        )
-                                    )
-                                    with stream_ctx, observe_cleanup_frames(_on_observed_identity):
-                                        ps_last_text = ""
-                                        ps_suppress_failures = False
-                                        early_aborted_tool_amnesia = False
-                                        try:
-                                            async for chunk in upstream_iter:
-                                                final_response = chunk
-                                                thought_piece = thought_acc.consume(chunk)
-                                                if thought_piece:
-                                                    _mark_first_token()
-                                                    if provisional_mode:
-                                                        provisional_events.append(("thinking", thought_piece))
-                                                    else:
-                                                        downstream_emitted = True
-                                                        yield ("thinking", thought_piece)
-                                                raw_ps_text = str(getattr(chunk, "text", "") or "") if use_ps else ""
-                                                if use_ps and raw_ps_text:
-                                                    if downstream_emitted and _is_transient_generation_failure(
-                                                        raw_ps_text
-                                                    ):
-                                                        # Once downstream has already received valid output (e.g. an emitted
-                                                        # tool_use), never overwrite ps_last_text with an error replacement
-                                                        # or feed subsequent identical error frames into text_acc.
-                                                        ps_suppress_failures = True
-                                                        post_emission_failure_reason = " ".join(
-                                                            raw_ps_text.split()
-                                                        ).strip()[:120]
-                                                        continue
-                                                    if ps_suppress_failures and not _is_transient_generation_failure(
-                                                        raw_ps_text
-                                                    ):
-                                                        ps_suppress_failures = False
-                                                        post_emission_failure_reason = None
-                                                        ps_last_text = ""
-                                                    if ps_suppress_failures:
-                                                        continue
-                                                    ps_last_text = update_ps_last_text(
-                                                        ps_last_text=ps_last_text,
-                                                        raw_ps_text=raw_ps_text,
-                                                        downstream_emitted=downstream_emitted,
-                                                        reset_callback=_reset_pre_emission_state,
-                                                    )
-                                                text_piece = text_acc.consume(chunk)
-                                                if text_piece:
-                                                    for ev in _handle_tag_events(
-                                                        tag_filter.feed(text_piece), check_hold=True
-                                                    ):
-                                                        yield ev
-                                                if (
-                                                    provisional_mode
-                                                    and allowed_tools
-                                                    and not tool_calls
-                                                    and not downstream_emitted
-                                                    and canned_refusal_retries < 2
-                                                    and not tag_filter.has_pending_tool_call()
-                                                ):
-                                                    raw_lower = text_acc.text.lower()
-                                                    provisional_text = "".join(visible_text_parts)
-                                                    if (
-                                                        "<tool_call" not in raw_lower
-                                                        and "[tool_call" not in raw_lower
-                                                        and _is_tool_amnesia_refusal(
-                                                            provisional_text,
-                                                            allowed_tools=allowed_tools,
-                                                        )
-                                                    ):
-                                                        early_aborted_tool_amnesia = True
-                                                        break
-                                        finally:
-                                            if early_aborted_tool_amnesia:
-                                                close_fn = getattr(upstream_iter, "aclose", None)
-                                                if callable(close_fn):
-                                                    with suppress(Exception):
-                                                        await close_fn()
-
+                                stream_state: dict[str, Any] = {}
+                                async for ev_kind, ev_payload in consume_upstream_stream(
+                                    upstream_iter=upstream_iter,
+                                    client=client,
+                                    use_ps=use_ps,
+                                    thought_acc=thought_acc,
+                                    text_acc=text_acc,
+                                    tag_filter=tag_filter,
+                                    visible_text_parts=visible_text_parts,
+                                    tool_calls=tool_calls,
+                                    provisional_events=provisional_events,
+                                    provisional_mode=provisional_mode,
+                                    downstream_emitted=downstream_emitted,
+                                    post_emission_failure_reason=post_emission_failure_reason,
+                                    allowed_tools=allowed_tools,
+                                    canned_refusal_retries=canned_refusal_retries,
+                                    on_observed_identity=_on_observed_identity,
+                                    mark_first_token=_mark_first_token,
+                                    reset_pre_emission_state_cb=_reset_pre_emission_state,
+                                    handle_tag_events_cb=_handle_tag_events,
+                                    is_tool_amnesia_refusal_fn=_is_tool_amnesia_refusal,
+                                ):
+                                    if ev_kind == "__stream_state__":
+                                        stream_state = ev_payload
+                                    else:
+                                        if ev_kind == "thinking":
+                                            downstream_emitted = True
+                                        yield (ev_kind, ev_payload)
+                                final_response = stream_state.get("final_response")
+                                provisional_mode = bool(stream_state.get("provisional_mode", provisional_mode))
+                                downstream_emitted = bool(stream_state.get("downstream_emitted", downstream_emitted))
+                                post_emission_failure_reason = stream_state.get("post_emission_failure_reason")
+                                early_aborted_tool_amnesia = bool(stream_state.get("early_aborted_tool_amnesia", False))
                                     if not early_aborted_tool_amnesia:
                                         for ev in _handle_tag_events(tag_filter.finalize(), check_hold=False):
                                             yield ev
