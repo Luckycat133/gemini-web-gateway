@@ -353,10 +353,6 @@ async def classify_attempt_exception(
     }
 
 
-
-ProcessSessionAuthErrorAlias = ProcessSessionAuthError
-
-
 async def handle_attempt_exception(
     *,
     error: Exception,
