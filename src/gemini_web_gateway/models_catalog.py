@@ -218,9 +218,7 @@ def build_live_advertised_models(client: Any | None) -> list[dict[str, Any]]:
     return _filter_models_for_account_tier(results if results else fallback, client)
 
 
-def _filter_models_for_account_tier(
-    models: list[dict[str, Any]], client: Any | None
-) -> list[dict[str, Any]]:
+def _filter_models_for_account_tier(models: list[dict[str, Any]], client: Any | None) -> list[dict[str, Any]]:
     if client is None:
         return models
     tier = None
@@ -284,4 +282,3 @@ def _resolve_model_and_thinking(
     if model == "auto":
         thinking = "low"
     return model, thinking
-

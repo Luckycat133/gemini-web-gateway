@@ -92,9 +92,7 @@ def log_request_outcome(
         return
     if error is not None:
         err_exc = error if isinstance(error, Exception) else Exception(str(error))
-        status_code, err_type, _msg, _hdrs = _api_error_response_parts(
-            err_exc, anthropic=(endpoint == "/v1/messages")
-        )
+        status_code, err_type, _msg, _hdrs = _api_error_response_parts(err_exc, anthropic=(endpoint == "/v1/messages"))
         err_name = err_type or type(error).__name__
         logger.warning(
             "gateway_request_error status=%s err=%s endpoint=%s model=%s wait_ms=%d elapsed_ms=%d detail=%s",
@@ -206,9 +204,7 @@ def record_stream_telemetry(
         )
     elif error is not None:
         err_exc = error if isinstance(error, Exception) else Exception(str(error))
-        status_code, err_type, _msg, _hdrs = _api_error_response_parts(
-            err_exc, anthropic=(endpoint == "/v1/messages")
-        )
+        status_code, err_type, _msg, _hdrs = _api_error_response_parts(err_exc, anthropic=(endpoint == "/v1/messages"))
         record = request_record_cls(
             id=ticket_id,
             timestamp=time.time(),
@@ -233,8 +229,7 @@ def record_stream_telemetry(
         )
     else:
         out_tokens_est = estimate_tokens(full_visible) + sum(
-            estimate_tokens(json.dumps(call.get("input", {}), ensure_ascii=False))
-            for call in tool_calls
+            estimate_tokens(json.dumps(call.get("input", {}), ensure_ascii=False)) for call in tool_calls
         )
         record = request_record_cls(
             id=ticket_id,

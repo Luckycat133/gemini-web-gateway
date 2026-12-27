@@ -64,9 +64,7 @@ class AttemptStreamState:
 
     allowed_tools: set[str]
     downstream_emitted: bool
-    text_acc: _FieldDeltaAccumulator = field(
-        default_factory=lambda: _FieldDeltaAccumulator("text_delta", "text")
-    )
+    text_acc: _FieldDeltaAccumulator = field(default_factory=lambda: _FieldDeltaAccumulator("text_delta", "text"))
     thought_acc: _FieldDeltaAccumulator = field(
         default_factory=lambda: _FieldDeltaAccumulator("thoughts_delta", "thoughts")
     )

@@ -17,6 +17,13 @@ Local **Anthropic** (`/v1/messages`) and **OpenAI** (`/v1/chat/completions`, `/v
 - **Open Control Plane HTTP API v1**: Built-in `/health`, `/v1/gateway/stats`, `/v1/gateway/queue`, `/v1/gateway/config` (hot-reload `max_concurrency`, `max_queue`, `queue_timeout_seconds`, auto-approval controls), and `/v1/gateway/logs` — powering [**Gemini Web Studio**](https://github.com/Luckycat133/gemini-web-app) (macOS SwiftUI app) and open to community **Windows / Web / TUI** clients.
 - **Local-only & Privacy-first**: Binds to `127.0.0.1`, zero telemetry, zero prompt/cookie logging.
 
+## Module Layout
+
+- Concurrency & sticky store: `concurrency.py`, `concurrency_errors.py`, `concurrency_limiter.py`, `sticky_store.py`, `sticky_store_helpers.py`
+- Stream filtering: `stream_filter.py`, `stream_filter_scanner.py`, `stream_filter_tools.py`, `refusal_detector.py`
+- Tool protocol: `tool_protocol.py`, `tool_protocol_media.py`, `tool_protocol_schemas.py`, `protocol.py`
+- Stream runner & execution: `stream_runner.py`, `stream_runner_helpers.py`, `stream_execution.py`, `stream_execution_attempts.py`, `stream_execution_helpers.py`, `stream_policy.py`, `stream_prompt_prep.py`, `stream_retry.py`, `stream_telemetry.py`
+
 ## Installation
 
 Use matching checkouts or wheels for `gemini-auto-approver>=0.1.7,<0.2` and `gemini-web-core>=0.1.25,<0.2`:

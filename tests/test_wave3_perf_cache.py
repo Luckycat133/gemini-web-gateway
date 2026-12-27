@@ -20,12 +20,20 @@ def test_sticky_additive_tools_hit_preserves_cache_and_injects_delta_tools() -> 
         tool_read = {
             "name": "Read",
             "description": "Read a file",
-            "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]},
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string"}},
+                "required": ["file_path"],
+            },
         }
         tool_edit = {
             "name": "Edit",
             "description": "Edit a file",
-            "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]},
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string"}},
+                "required": ["file_path"],
+            },
         }
         sys_t1 = "You are a coding assistant.\n\n" + _format_tools_instructions([tool_read], None)
         sys_t2 = "You are a coding assistant.\n\n" + _format_tools_instructions([tool_read, tool_edit], None)
@@ -125,12 +133,20 @@ def test_sticky_base_entries_survives_newer_branch_eviction() -> None:
         tool_read = {
             "name": "Read",
             "description": "Read a file",
-            "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]},
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string"}},
+                "required": ["file_path"],
+            },
         }
         tool_edit = {
             "name": "Edit",
             "description": "Edit a file",
-            "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]},
+            "parameters": {
+                "type": "object",
+                "properties": {"file_path": {"type": "string"}},
+                "required": ["file_path"],
+            },
         }
         tool_grep = {
             "name": "Grep",

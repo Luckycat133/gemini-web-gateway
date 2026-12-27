@@ -55,7 +55,18 @@ def _create_ops_db(path, *, now: float) -> None:
             [
                 ("op-1", "generate-image", "running", "render", "neon", "web", None, "pending", now - 20, now - 10),
                 ("op-1", "generate-image", "completed", "done", "neon", "web", None, "ready", now - 20, now - 2),
-                ("op-2", "generate-video", "partial", "mux", "helium", "ps", "PARTIAL_MUX", "partial", now - 50, now - 5),
+                (
+                    "op-2",
+                    "generate-video",
+                    "partial",
+                    "mux",
+                    "helium",
+                    "ps",
+                    "PARTIAL_MUX",
+                    "partial",
+                    now - 50,
+                    now - 5,
+                ),
                 ("op-3", "generate-image", "failed", "error", "neon", "web", "QUOTA_ERR", None, now - 90, now - 30),
                 ("op-4", "ask-gemini", "cancelled", "abort", "auto", "web", None, None, now - 120, now - 60),
             ],
@@ -182,7 +193,11 @@ def test_snapshot_aggregation_and_dedup(tmp_path) -> None:
     assert snap["media_guards"]["active_cooldowns"][0]["remaining_seconds"] > 0
 
     assert snap["media_guards"]["active_slots"] == [
-        {"media_type": "video", "operation_id": "op-2", "expires_at": snap["media_guards"]["active_slots"][0]["expires_at"]}
+        {
+            "media_type": "video",
+            "operation_id": "op-2",
+            "expires_at": snap["media_guards"]["active_slots"][0]["expires_at"],
+        }
     ]
     assert snap["cleanup_queue"] == {
         "pending": 2,

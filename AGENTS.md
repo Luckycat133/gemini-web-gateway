@@ -6,10 +6,10 @@ Local Anthropic (`/v1/messages`), OpenAI Chat (`/v1/chat/completions`), and Open
 - `routes_anthropic.py`, `routes_openai.py`, `routes_images.py`, `routes_inference.py`: Anthropic, OpenAI Chat, image generation/editing, and inference endpoints.
 - `routes_responses.py` + `responses_protocol.py` + `responses_stream.py`: Responses API endpoints (`/v1/responses`, `/responses`), input/tool normalization, and SSE item state machine.
 - `routes_gateway.py` + `models_catalog.py`: Control Plane (`/health`, `/v1/gateway/*`) and `/v1/models` (OpenAI list + Codex catalog when `client_version` query param is present).
-- `tool_protocol.py` / `protocol.py`: Canonical message parsing (`_parse_message`), schema compaction (`_compact_schema`), and tool instructions.
-- `refusal_detector.py` / `stream_outcome.py`: Canned refusal & `tool_amnesia` detection and auto-retry orchestration.
-- `stream_runner.py` + `stream_execution.py` + `stream_execution_attempts.py` + `stream_execution_helpers.py` + `stream_policy.py` + `stream_prompt_prep.py` + `stream_retry.py` + `stream_telemetry.py`: Streaming execution pipeline, retry policy, and telemetry.
-- `sticky_store.py` + `concurrency.py`: Ownership-gated sticky chat pinning/cleanup and per-model concurrency lanes.
+- `tool_protocol.py` + `tool_protocol_media.py` + `tool_protocol_schemas.py` / `protocol.py`: Canonical message parsing (`_parse_message`), schema compaction (`_compact_schema`), media helpers, and tool instructions.
+- `refusal_detector.py` + `stream_filter.py` + `stream_filter_scanner.py` + `stream_filter_tools.py` + `stream_outcome.py`: Stream tag filtering, tool-call parsing, canned refusal & `tool_amnesia` detection, and auto-retry orchestration.
+- `stream_runner.py` + `stream_runner_helpers.py` + `stream_execution.py` + `stream_execution_attempts.py` + `stream_helpers.py` + `stream_policy.py` + `stream_prompt_prep.py` + `stream_retry.py` + `stream_telemetry.py`: Streaming execution pipeline, retry policy, and telemetry.
+- `sticky_store.py` + `sticky_store_helpers.py` + `concurrency.py` + `concurrency_errors.py` + `concurrency_limiter.py`: Ownership-gated sticky chat pinning/cleanup, error/disconnect helpers, and per-model concurrency lanes.
 
 ## Rules
 - Reuse canonical `tool_protocol._parse_message` and `_compact_schema` across all API protocols so sticky-session prefix fingerprints stay consistent with `stream_outcome.py`.

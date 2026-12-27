@@ -24,7 +24,6 @@ _SLOW_WAIT_WARNING_MS = 60_000
 _SLOW_ELAPSED_WARNING_MS = 180_000
 
 
-
 def _resolve_hook(name: str, default: Any) -> Any:
     mod = sys.modules.get("gemini_web_gateway.http_api")
     if mod is not None:
@@ -54,7 +53,9 @@ def _can_use_process_session(
     max_bytes = _ps_max_prompt_bytes()
     if max_bytes > 0 and prompt_bytes > max_bytes:
         return False
-    if existing_meta is not None and not _resolve_hook("is_process_session_metadata", is_process_session_metadata)(existing_meta):
+    if existing_meta is not None and not _resolve_hook("is_process_session_metadata", is_process_session_metadata)(
+        existing_meta
+    ):
         return False
     return bool(getattr(client, "_running", False) and getattr(client, "build_label", None))
 
@@ -96,5 +97,3 @@ def _total_retry_budget_seconds(upstream_timeout: float) -> float:
             return 0.0
         return parsed
     return max(240.0, upstream_timeout) if upstream_timeout > 0 else 300.0
-
-

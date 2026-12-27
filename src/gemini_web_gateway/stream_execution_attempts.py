@@ -263,8 +263,7 @@ async def handle_attempt_exception(
         raise _ChatUpstreamError(str(error), original_error=error) from error
     elif use_ps:
         is_empty_output = (
-            type(error).__name__ == "ProcessSessionEmptyOutputError"
-            or "completed without output" in str(error).lower()
+            type(error).__name__ == "ProcessSessionEmptyOutputError" or "completed without output" in str(error).lower()
         )
         is_noop_stall = (
             isinstance(error, (asyncio.TimeoutError, TimeoutError))

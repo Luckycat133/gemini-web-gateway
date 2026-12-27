@@ -17,6 +17,13 @@
 - **开放 Control Plane HTTP API v1**：内置 `/health`、`/v1/gateway/stats`、`/v1/gateway/queue`、`/v1/gateway/config`（支持热更新 `max_concurrency`、`max_queue`、`queue_timeout_seconds` 及自动批准配置）与 `/v1/gateway/logs`，驱动 [**Gemini Web Studio**](https://github.com/Luckycat133/gemini-web-app)（macOS SwiftUI 应用）并向社区 **Windows / Web / TUI** 客户端开放。
 - **纯本地与隐私优先**：仅绑定 `127.0.0.1`，零遥测、不记录提示词与 Cookie。
 
+## 模块结构
+
+- 并发与粘性存储：`concurrency.py`、`concurrency_errors.py`、`concurrency_limiter.py`、`sticky_store.py`、`sticky_store_helpers.py`
+- 流式过滤：`stream_filter.py`、`stream_filter_scanner.py`、`stream_filter_tools.py`、`refusal_detector.py`
+- 工具协议：`tool_protocol.py`、`tool_protocol_media.py`、`tool_protocol_schemas.py`、`protocol.py`
+- 流式执行：`stream_runner.py`、`stream_runner_helpers.py`、`stream_execution.py`、`stream_execution_attempts.py`、`stream_execution_helpers.py`、`stream_policy.py`、`stream_prompt_prep.py`、`stream_retry.py`、`stream_telemetry.py`
+
 ## 安装
 
 请使用匹配的 `gemini-auto-approver>=0.1.7,<0.2` 与 `gemini-web-core>=0.1.25,<0.2` 源码或 wheel：

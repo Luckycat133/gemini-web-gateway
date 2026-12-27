@@ -311,9 +311,16 @@ async def run_locked_stream_execution(
                             if not getattr(client, "_running", True):
                                 client = await limiter.acquire_slot_client(slot_id)
                             if exec_state.completed_failure_error is not None and _acct_key() != cleanup_lease.owner:
-                                raise ProcessSessionAttachmentScopeChanged("Chat account changed before retrying a completed failure.")
-                            if exec_state.completed_failure_error is not None and limiter.is_process_session_cooling_down(model):
-                                raise _ChatRetriesPaused(exec_state.completed_failure_error, model, exec_state.completed_failure_retries)
+                                raise ProcessSessionAttachmentScopeChanged(
+                                    "Chat account changed before retrying a completed failure."
+                                )
+                            if (
+                                exec_state.completed_failure_error is not None
+                                and limiter.is_process_session_cooling_down(model)
+                            ):
+                                raise _ChatRetriesPaused(
+                                    exec_state.completed_failure_error, model, exec_state.completed_failure_retries
+                                )
                             use_ps = can_ps_fn(
                                 client,
                                 model,
@@ -352,7 +359,11 @@ async def run_locked_stream_execution(
                                 stream_ctx = (
                                     nullcontext()
                                     if use_ps
-                                    else (client.no_hang_scope(enabled=False) if hasattr(client, "no_hang_scope") else nullcontext())
+                                    else (
+                                        client.no_hang_scope(enabled=False)
+                                        if hasattr(client, "no_hang_scope")
+                                        else nullcontext()
+                                    )
                                 )
                                 with stream_ctx, observe_cleanup_frames(_on_observed_identity):
                                     ps_last_text = ""
@@ -371,11 +382,18 @@ async def run_locked_stream_execution(
                                                     yield ("thinking", thought_piece)
                                             raw_ps_text = str(getattr(chunk, "text", "") or "") if use_ps else ""
                                             if use_ps and raw_ps_text:
-                                                if attempt_state.downstream_emitted and _is_transient_generation_failure(raw_ps_text):
+                                                if (
+                                                    attempt_state.downstream_emitted
+                                                    and _is_transient_generation_failure(raw_ps_text)
+                                                ):
                                                     ps_suppress_failures = True
-                                                    attempt_state.post_emission_failure_reason = " ".join(raw_ps_text.split()).strip()[:120]
+                                                    attempt_state.post_emission_failure_reason = " ".join(
+                                                        raw_ps_text.split()
+                                                    ).strip()[:120]
                                                     continue
-                                                if ps_suppress_failures and not _is_transient_generation_failure(raw_ps_text):
+                                                if ps_suppress_failures and not _is_transient_generation_failure(
+                                                    raw_ps_text
+                                                ):
                                                     ps_suppress_failures = False
                                                     attempt_state.post_emission_failure_reason = None
                                                     ps_last_text = ""
@@ -391,7 +409,9 @@ async def run_locked_stream_execution(
                                                 tag_filter = attempt_state.tag_filter
                                             text_piece = text_acc.consume(chunk)
                                             if text_piece:
-                                                for ev in handle_tag_events(attempt_state, tag_filter.feed(text_piece), check_hold=True):
+                                                for ev in handle_tag_events(
+                                                    attempt_state, tag_filter.feed(text_piece), check_hold=True
+                                                ):
                                                     downstream_emitted = attempt_state.downstream_emitted
                                                     yield ev
                                             if (
@@ -399,7 +419,11 @@ async def run_locked_stream_execution(
                                                 and allowed_tools
                                                 and not tool_calls
                                                 and not attempt_state.downstream_emitted
-                                                and (exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2
+                                                and (
+                                                    exec_state.canned_refusal_retries
+                                                    + exec_state.tool_amnesia_retry_count
+                                                )
+                                                < 2
                                                 and not tag_filter.has_pending_tool_call()
                                             ):
                                                 raw_lower = text_acc.text.lower()
@@ -451,11 +475,14 @@ async def run_locked_stream_execution(
                                     started=started,
                                     slot_acquired_at=exec_state.slot_acquired_at,
                                     completed_failure_retries=exec_state.completed_failure_retries,
-                                    canned_refusal_retries=exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count,
+                                    canned_refusal_retries=exec_state.canned_refusal_retries
+                                    + exec_state.tool_amnesia_retry_count,
                                     backoff_schedule=resolve_hook(
                                         "_COMPLETED_FAILURE_BACKOFF_SECONDS", completed_failure_backoff_default
                                     ),
-                                    retry_budget_fn=resolve_hook("_total_retry_budget_seconds", total_retry_budget_default),
+                                    retry_budget_fn=resolve_hook(
+                                        "_total_retry_budget_seconds", total_retry_budget_default
+                                    ),
                                     early_aborted_tool_amnesia=early_aborted_tool_amnesia,
                                 )
                                 if failure_decision is not None:
@@ -482,7 +509,10 @@ async def run_locked_stream_execution(
                                     if attempt_state.post_emission_failure_reason is not None:
                                         logger.warning(
                                             "Suppressed post-emission upstream generation failure; evicting sticky chat endpoint=%s model=%s tool_calls=%d reason=%r",
-                                            endpoint, model, len(tool_calls), attempt_state.post_emission_failure_reason,
+                                            endpoint,
+                                            model,
+                                            len(tool_calls),
+                                            attempt_state.post_emission_failure_reason,
                                         )
                                         prev_cid, existing_meta = await discard_attempt_chat(
                                             chat_obj=active_chat,
@@ -503,12 +533,18 @@ async def run_locked_stream_execution(
                                         chat_meta = (
                                             getattr(final_response, "metadata", None)
                                             if use_ps
-                                            else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
+                                            else (
+                                                getattr(chat, "metadata", None)
+                                                or getattr(final_response, "metadata", None)
+                                            )
                                         )
-                                        if _has_unquoted_native_notebook_url(candidate_visible) or _is_native_action_card_reply(candidate_visible):
+                                        if _has_unquoted_native_notebook_url(
+                                            candidate_visible
+                                        ) or _is_native_action_card_reply(candidate_visible):
                                             logger.warning(
                                                 "Evicting sticky chat after native Gemini extension/NotebookLM leak endpoint=%s model=%s",
-                                                endpoint, model,
+                                                endpoint,
+                                                model,
                                             )
                                             prev_cid, existing_meta = await discard_attempt_chat(
                                                 chat_obj=active_chat,
@@ -547,7 +583,9 @@ async def run_locked_stream_execution(
                                         "_CODE_1095_BACKOFF_SECONDS", code_1095_backoff_default
                                     ),
                                     retain_uncertain_fn=_retain_uncertain,
-                                    try_auto_refresh_auth_fn=resolve_hook("try_auto_refresh_auth", try_auto_refresh_auth),
+                                    try_auto_refresh_auth_fn=resolve_hook(
+                                        "try_auto_refresh_auth", try_auto_refresh_auth
+                                    ),
                                     initialize_client_fn=resolve_hook("initialize_client", initialize_client),
                                 )
                                 prev_cid = directive.prev_cid

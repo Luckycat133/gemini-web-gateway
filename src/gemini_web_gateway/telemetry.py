@@ -203,10 +203,7 @@ class GatewayTelemetry:
     def stats_snapshot(self) -> dict[str, Any]:
         with self._lock:
             totals = _finalize_counters(self._totals)
-            by_model = {
-                model: _finalize_counters(counters)
-                for model, counters in sorted(self._by_model.items())
-            }
+            by_model = {model: _finalize_counters(counters) for model, counters in sorted(self._by_model.items())}
         return {
             "started_at": round(self.started_at, 3),
             "uptime_seconds": max(0, int(time.monotonic() - self._started_mono)),

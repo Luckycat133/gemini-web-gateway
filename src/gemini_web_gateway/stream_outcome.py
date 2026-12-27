@@ -47,7 +47,7 @@ def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
     return (
         "\n\n[Protocol Reminder: Do NOT invoke native/built-in function declarations "
         "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`). "
-        "Write PLAIN TEXT `<tool_call>{\"name\":\"<tool_name>\",\"arguments\":{...}}</tool_call>` "
+        'Write PLAIN TEXT `<tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>` '
         f"(1 JSON/block). Available client tools: {names}.]"
     )
 
@@ -97,9 +97,7 @@ def evaluate_completed_attempt_failure(
     if tool_calls or saved_images or not (is_canned_refusal or truncated_tool_failure):
         return None
 
-    is_transient_or_truncated = (
-        _is_transient_generation_failure(candidate_visible) or truncated_tool_failure
-    )
+    is_transient_or_truncated = _is_transient_generation_failure(candidate_visible) or truncated_tool_failure
     can_retry_ps = (
         use_ps
         and getattr(final_response, "is_final", False) is True
@@ -110,11 +108,7 @@ def evaluate_completed_attempt_failure(
         is_tool_amnesia
         and not downstream_emitted
         and not getattr(final_response, "images", None)
-        and (
-            early_aborted_tool_amnesia
-            or not use_ps
-            or getattr(final_response, "is_final", False) is True
-        )
+        and (early_aborted_tool_amnesia or not use_ps or getattr(final_response, "is_final", False) is True)
     )
     if can_retry_ps and is_transient_or_truncated:
         attempts = completed_failure_retries + 1
@@ -123,11 +117,7 @@ def evaluate_completed_attempt_failure(
         retry_budget = retry_budget_fn(upstream_timeout)
         exec_elapsed = time.monotonic() - (slot_acquired_at or started)
         budget_exhausted = retry_budget > 0 and (retry_budget - exec_elapsed) < 30.0
-        fail_reason = (
-            "truncated_tool_call"
-            if truncated_tool_failure
-            else candidate_visible[:80].replace("\n", " ")
-        )
+        fail_reason = "truncated_tool_call" if truncated_tool_failure else candidate_visible[:80].replace("\n", " ")
         if completed_failure_retries >= len(backoff_schedule) or budget_exhausted:
             cooldown = limiter.note_process_session_failure(model, threshold=1)
             logger.warning(
@@ -163,11 +153,7 @@ def evaluate_completed_attempt_failure(
         if refusal_kind == "canned_refusal" and hasattr(limiter, "note_canned_refusal"):
             retry_delay = float(limiter.note_canned_refusal(next_attempt))
         else:
-            retry_delay = (
-                0.0
-                if os.environ.get("PYTEST_CURRENT_TEST")
-                else (1.5 if next_attempt == 1 else 2.5)
-            )
+            retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else (1.5 if next_attempt == 1 else 2.5)
         logger.warning(
             "Retrying %s fresh attempt=%d/%d backoff=%.1fs endpoint=%s model=%s reason=%r",
             refusal_kind,
@@ -292,12 +278,14 @@ def build_assistant_blocks(
     if full_visible:
         blocks.append({"type": "text", "text": full_visible})
     for call in tool_calls:
-        blocks.append({
-            "type": "tool_use",
-            "id": call["id"],
-            "name": call["name"],
-            "input": call["input"],
-        })
+        blocks.append(
+            {
+                "type": "tool_use",
+                "id": call["id"],
+                "name": call["name"],
+                "input": call["input"],
+            }
+        )
     return blocks
 
 
@@ -356,9 +344,7 @@ def log_request_outcome(
         return
     if error is not None:
         err_exc = error if isinstance(error, Exception) else Exception(str(error))
-        status_code, err_type, _msg, _hdrs = _api_error_response_parts(
-            err_exc, anthropic=(endpoint == "/v1/messages")
-        )
+        status_code, err_type, _msg, _hdrs = _api_error_response_parts(err_exc, anthropic=(endpoint == "/v1/messages"))
         err_name = err_type or type(error).__name__
         logger.warning(
             "gateway_request_error status=%s err=%s endpoint=%s model=%s wait_ms=%d elapsed_ms=%d detail=%s",
@@ -473,9 +459,7 @@ def record_stream_telemetry(
         )
     elif error is not None:
         err_exc = error if isinstance(error, Exception) else Exception(str(error))
-        status_code, err_type, _msg, _hdrs = _api_error_response_parts(
-            err_exc, anthropic=(endpoint == "/v1/messages")
-        )
+        status_code, err_type, _msg, _hdrs = _api_error_response_parts(err_exc, anthropic=(endpoint == "/v1/messages"))
         record = request_record_cls(
             id=ticket_id,
             timestamp=time.time(),

@@ -109,7 +109,9 @@ def test_process_session_empty_output_retries_once_fresh_and_recovers(monkeypatc
     monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon")
-    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    stub_client = SimpleNamespace(
+        _running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[])
+    )
     monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
     monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
     monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
@@ -142,7 +144,9 @@ def test_process_session_empty_output_does_not_loop_infinitely(monkeypatch, tmp_
     monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon")
-    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    stub_client = SimpleNamespace(
+        _running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[])
+    )
     monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
     monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
     monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
@@ -290,9 +294,9 @@ def test_json_endpoints_enforce_413_body_cap_and_reject_lone_surrogates(monkeypa
 def test_stream_tag_filter_repairs_invalid_json_escapes_in_tool_calls() -> None:
     flt = _StreamTagFilter({"Edit"})
     raw = (
-        '<tool_call>'
+        "<tool_call>"
         '{"name":"Edit","arguments":{"file_path":"a.py","old_string":"\\s+\\d+\\(\\\'x\\\')","new_string":"\\s\\n\\t\\u0041\\x1b"}}'
-        '</tool_call>'
+        "</tool_call>"
     )
     events = flt.feed(raw)
     events.extend(flt.finalize())
@@ -346,7 +350,9 @@ def test_process_session_noop_stall_retries_once_fresh_and_recovers(monkeypatch,
     monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon")
-    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    stub_client = SimpleNamespace(
+        _running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[])
+    )
     monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
     monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
     monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
@@ -381,7 +387,9 @@ def test_process_session_noop_stall_exhausts_after_one_retry(monkeypatch, tmp_pa
     monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon")
-    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    stub_client = SimpleNamespace(
+        _running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[])
+    )
     monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
     monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
     monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
@@ -476,4 +484,3 @@ def test_canned_refusal_retries_up_to_3_and_tool_amnesia_exhausts_at_2() -> None
             retry_budget_fn=lambda t: t,
         )
     assert exc_amnesia.value.completed_failure is True
-

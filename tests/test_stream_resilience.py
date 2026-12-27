@@ -82,7 +82,9 @@ def test_p0_post_tool_use_repeated_error_frames_suppressed_and_sticky_evicted(mo
             json={
                 "model": "gemini-4-neon",
                 "max_tokens": 256,
-                "tools": [{"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
+                "tools": [
+                    {"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}
+                ],
                 "messages": [{"role": "user", "content": "Run ls"}],
             },
         )
@@ -103,11 +105,18 @@ def test_p0_post_tool_use_repeated_error_frames_suppressed_and_sticky_evicted(mo
             json={
                 "model": "gemini-4-neon",
                 "max_tokens": 256,
-                "tools": [{"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}],
+                "tools": [
+                    {"name": "Bash", "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}
+                ],
                 "messages": [
                     {"role": "user", "content": "Run ls"},
                     {"role": "assistant", "content": body["content"]},
-                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_blocks[0]["id"], "content": "file.txt"}]},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": tool_blocks[0]["id"], "content": "file.txt"}
+                        ],
+                    },
                 ],
             },
         )
@@ -365,9 +374,12 @@ def test_tool_amnesia_client_side_execution_phrases() -> None:
     )
 
     phrases = (
-        "I do not have direct shell or filesystem execution in this environment. " + "Please inspect the repo manually. " * 4,
-        "Note that shell execution is client-side here, so I cannot run commands directly. " + "Please inspect the repo manually. " * 4,
-        "Once you run the client-side edits and report back, I can review the diff. " + "Please inspect the repo manually. " * 4,
+        "I do not have direct shell or filesystem execution in this environment. "
+        + "Please inspect the repo manually. " * 4,
+        "Note that shell execution is client-side here, so I cannot run commands directly. "
+        + "Please inspect the repo manually. " * 4,
+        "Once you run the client-side edits and report back, I can review the diff. "
+        + "Please inspect the repo manually. " * 4,
     )
     for text in phrases:
         assert _is_tool_amnesia_refusal(text) is True
@@ -465,7 +477,9 @@ def test_tool_amnesia_runtime_interface_refusal_82000644_retried_when_tools_enab
         assert "tool-calling interface no longer exposes Bash or Read" in r_no_tools.json()["content"][0]["text"]
 
 
-def test_post_tool_use_upstream_exception_finishes_cleanly_and_evicts_sticky_chat(monkeypatch: Any, caplog: Any) -> None:
+def test_post_tool_use_upstream_exception_finishes_cleanly_and_evicts_sticky_chat(
+    monkeypatch: Any, caplog: Any
+) -> None:
     """Reproduce 1f6863b2-d0f: upstream error AFTER valid tool_use emits clean stop_reason=tool_use, no event: error."""
     _setup_fake_ps_client(monkeypatch)
     tool_markup = '<tool_call>\n{"name": "Bash", "arguments": {"command": "pwd"}}\n</tool_call>'
@@ -516,7 +530,10 @@ def test_post_tool_use_upstream_exception_finishes_cleanly_and_evicts_sticky_cha
                 "tools": [{"name": "Bash", "input_schema": {"type": "object"}}],
                 "messages": [
                     {"role": "user", "content": "Check pwd"},
-                    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pwd"}}]},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pwd"}}],
+                    },
                     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "/tmp"}]},
                 ],
             },
@@ -560,7 +577,3 @@ def test_cli_validate_port_bounds() -> None:
     for bad in (0, -1, 65536, 70000):
         with pytest.raises((ValueError, SystemExit, argparse.ArgumentTypeError)):
             cli._validate_port(bad)
-
-
-
-

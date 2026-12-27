@@ -104,9 +104,8 @@ def build_responses_routes(
             has_tools=bool(tools),
         )
 
-        one_shot = (
-            header_truthy(request, "X-Gemini-Temporary", "X-Gemini-One-Shot")
-            or (not tools and isinstance(max_output_tokens, int) and 0 < max_output_tokens <= 128 and len(messages) == 1)
+        one_shot = header_truthy(request, "X-Gemini-Temporary", "X-Gemini-One-Shot") or (
+            not tools and isinstance(max_output_tokens, int) and 0 < max_output_tokens <= 128 and len(messages) == 1
         )
         temporary_chat = resolve_temporary_chat(request, one_shot=one_shot)
         base_url = str(request.base_url).rstrip("/")
@@ -198,9 +197,7 @@ def build_responses_routes(
         thinking_buf: list[str] = []
         collect_fn = http_api_attr("_collect_events_with_disconnect", _collect_events_with_disconnect)
         try:
-            for kind, payload in await collect_fn(
-                events, is_disconnected=request.is_disconnected
-            ):
+            for kind, payload in await collect_fn(events, is_disconnected=request.is_disconnected):
                 if kind == "thinking":
                     thinking_buf.append(str(payload))
                 elif kind == "done" and isinstance(payload, dict):

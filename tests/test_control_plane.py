@@ -454,7 +454,9 @@ def test_control_plane_retry_telemetry_and_refusal_counters(monkeypatch, tmp_pat
     monkeypatch.setenv("GEMINI_API_MEDIA_DIR", str(tmp_path / "media"))
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION", "1")
     monkeypatch.setenv("GEMINI_API_PROCESS_SESSION_MODELS", "neon,carbon")
-    stub_client = SimpleNamespace(_running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[]))
+    stub_client = SimpleNamespace(
+        _running=True, build_label="boq_test", start_chat=lambda **_kw: SimpleNamespace(metadata=[])
+    )
     monkeypatch.setattr(http_api, "initialize_client", AsyncMock(return_value=stub_client))
     monkeypatch.setattr(http_api, "get_gemini_client", lambda: stub_client)
     monkeypatch.setattr(http_api, "_materialize_attachments", AsyncMock(return_value=[]))
@@ -462,22 +464,28 @@ def test_control_plane_retry_telemetry_and_refusal_counters(monkeypatch, tmp_pat
     monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
 
     with TestClient(http_api.create_app()) as tc:
-        r1 = tc.post("/v1/messages", json={
-            "model": "gemini-4-neon",
-            "max_tokens": 128,
-            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
-            "messages": [{"role": "user", "content": "Read a.py"}],
-        })
+        r1 = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 128,
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Read a.py"}],
+            },
+        )
         assert r1.status_code == 200
         assert attempts == 2
 
         mode = "canned_refusal"
         attempts = 0
-        r2 = tc.post("/v1/messages", json={
-            "model": "gemini-4-carbon",
-            "max_tokens": 64,
-            "messages": [{"role": "user", "content": "Say hi"}],
-        })
+        r2 = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-carbon",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "Say hi"}],
+            },
+        )
         assert r2.status_code == 200
         assert attempts == 2
 
@@ -500,26 +508,28 @@ def test_control_plane_retry_telemetry_and_refusal_counters(monkeypatch, tmp_pat
 
     # Unit check: GatewayTelemetry infers retry counters when passed RequestRecord alone
     tel = GatewayTelemetry()
-    tel.record(RequestRecord(
-        id="req_ta",
-        timestamp=2.0,
-        endpoint="/v1/messages",
-        model="neon",
-        thinking_level="medium",
-        transport="process_session",
-        temporary=True,
-        sticky_hit=True,
-        tools_count=2,
-        tool_calls_count=1,
-        input_tokens_est=100,
-        output_tokens_est=20,
-        cached_tokens_est=80,
-        wait_ms=0,
-        elapsed_ms=100,
-        status="ok",
-        retry_count=2,
-        retry_reason="tool_amnesia",
-    ))
+    tel.record(
+        RequestRecord(
+            id="req_ta",
+            timestamp=2.0,
+            endpoint="/v1/messages",
+            model="neon",
+            thinking_level="medium",
+            transport="process_session",
+            temporary=True,
+            sticky_hit=True,
+            tools_count=2,
+            tool_calls_count=1,
+            input_tokens_est=100,
+            output_tokens_est=20,
+            cached_tokens_est=80,
+            wait_ms=0,
+            elapsed_ms=100,
+            status="ok",
+            retry_count=2,
+            retry_reason="tool_amnesia",
+        )
+    )
     snap = tel.stats_snapshot()
     assert snap["totals"]["tool_amnesia_retries"] == 2
     assert snap["by_model"]["neon"]["tool_amnesia_retries"] == 2
@@ -575,24 +585,26 @@ def test_requests_canonical_model_alias_filtering_and_config_model_concurrency_l
 
     tel = GatewayTelemetry()
     for idx, model_name in enumerate(("helium", "hydrogen", "neon", "carbon", "argon")):
-        tel.record(RequestRecord(
-            id=f"req_{idx}",
-            timestamp=float(idx + 1),
-            endpoint="/v1/messages",
-            model=model_name,
-            thinking_level="medium",
-            transport="process_session",
-            temporary=True,
-            sticky_hit=False,
-            tools_count=0,
-            tool_calls_count=0,
-            input_tokens_est=10,
-            output_tokens_est=5,
-            cached_tokens_est=0,
-            wait_ms=0,
-            elapsed_ms=50,
-            status="ok",
-        ))
+        tel.record(
+            RequestRecord(
+                id=f"req_{idx}",
+                timestamp=float(idx + 1),
+                endpoint="/v1/messages",
+                model=model_name,
+                thinking_level="medium",
+                transport="process_session",
+                temporary=True,
+                sticky_hit=False,
+                tools_count=0,
+                tool_calls_count=0,
+                input_tokens_est=10,
+                output_tokens_est=5,
+                cached_tokens_est=0,
+                wait_ms=0,
+                elapsed_ms=50,
+                status="ok",
+            )
+        )
 
     monkeypatch.setenv("GEMINI_API_SKIP_WARMUP", "1")
     monkeypatch.delenv("GEMINI_GATEWAY_API_KEY", raising=False)
