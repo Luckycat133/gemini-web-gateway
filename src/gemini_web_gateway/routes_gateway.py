@@ -41,6 +41,7 @@ from gemini_web_core.services.web_task_approvals import (
 
 from . import __version__
 from .concurrency import _ConcurrencyLimiter
+from .mcp_monitor import read_mcp_monitor_snapshot
 from .protocol import (
     _MODEL_BASE_ALIASES,
     _SAFE_MEDIA_NAME,
@@ -462,6 +463,15 @@ def build_gateway_routes(
         items = telemetry.recent_requests(limit=limit, model=model_filter, status=status_filter)
         return JSONResponse({"count": len(items), "requests": items})
 
+    async def gateway_mcp_status(request: Request) -> JSONResponse:
+        raw_limit = request.query_params.get("limit", "30")
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            limit = 30
+        snapshot = await asyncio.to_thread(read_mcp_monitor_snapshot, limit=limit)
+        return JSONResponse(snapshot)
+
     _CODEX_EFFORT_DESCRIPTIONS: dict[str, str] = {
         "low": "Fast responses with lighter reasoning",
         "medium": "Balances speed and reasoning depth for everyday tasks",
@@ -706,6 +716,7 @@ def build_gateway_routes(
         Route("/v1/gateway/config", gateway_patch_config, methods=["PATCH"]),
         Route("/v1/gateway/stats", gateway_stats, methods=["GET"]),
         Route("/v1/gateway/requests", gateway_requests, methods=["GET"]),
+        Route("/v1/gateway/mcp-status", gateway_mcp_status, methods=["GET"]),
         Route("/v1/gateway/catalog", gateway_catalog, methods=["GET"]),
         Route("/v1/models", list_models, methods=["GET"]),
         Route("/models", list_models, methods=["GET"]),

@@ -4575,3 +4575,28 @@ def test_multilingual_canned_refusal_and_tool_amnesia_detection() -> None:
 
     assert _is_tool_amnesia_refusal("Ich habe keinen Zugriff auf das Internet.") is False
 
+
+def test_tool_amnesia_and_korean_transient_failure_regressions() -> None:
+    from gemini_web_gateway.refusal_detector import (
+        _is_tool_amnesia_refusal,
+        _is_transient_generation_failure,
+    )
+
+    assert _is_tool_amnesia_refusal("The default_api:Bash tool is not available in this execution environment.") is True
+    assert (
+        _is_tool_amnesia_refusal(
+            "Note: In this environment, local Edit/Bash tools are only client-side declarations without live execution here."
+        )
+        is True
+    )
+    assert (
+        _is_tool_amnesia_refusal(
+            "I cannot perform the requested repository/file edits because I do not have shell/file-tool execution here—only a web search tool."
+        )
+        is True
+    )
+
+    assert _is_transient_generation_failure("오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요?") is True
+    assert _is_transient_generation_failure("Gateway queue telemetry is healthy and all workers are idle.") is False
+    assert _is_transient_generation_failure("한국어 기술 문서 요약이 정상적으로 완료되었습니다.") is False
+

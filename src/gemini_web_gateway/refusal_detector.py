@@ -114,6 +114,9 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"(?:have|provide|support|include)\s+(?:access\s+to\s+)?(?:your\s+|the\s+)?(?:local\s+)?(?:file[- ]?system|files?|tools?|shell|bash|terminal)\b"
     r"|\bonly\s+(?:google:search|image_agent:fetch_images|notebooklm:|retriever:)[^.!?\n]{0,120}(?:registered|available|exposed|enabled)"
     r"|\bno\s+tool\s+calls?\s+(?:remain|left|available)\s+in\s+this\s+(?:turn|session|environment)\b"
+    r"|\bthe\s+default_api:[A-Za-z0-9_.-]+\s+tool\s+is\s+(?:not\s+available|unavailable|disabled|missing)\b"
+    r"|\blocal\s+[A-Za-z0-9_./-]+\s+tools?\s+are\s+only\s+client[- ]?side\s+declarations\b"
+    r"|\bI\s+(?:do\s+not|don['’]t)\s+have\s+(?:direct\s+)?(?:shell|bash|file|file[- ]?tool|file[- ]?execution)(?:/(?:shell|bash|file|file[- ]?tool|file[- ]?execution))?\s+execution\b"
     r")",
     re.IGNORECASE,
 )
@@ -206,6 +209,8 @@ _TRANSIENT_FAILURE_PHRASES: tuple[str, ...] = (
     "I'm having a hard time fulfilling your request. Can I help you with something else instead",
     "I'm having a hard time fulfilling your request",
     "Sorry, something went wrong. Please try your request again",
+    "오류가 발생한 것 같습니다. 다른 작업을 도와드릴까요",
+    "오류가 발생한 것 같습니다 다른 작업을 도와드릴까요",
 )
 _TRANSIENT_FAILURE_REPEAT_RE = re.compile(
     r"\A(?:\s*(?:" + "|".join(re.escape(p) for p in _TRANSIENT_FAILURE_PHRASES) + r")[.?!]?\s*)+\Z",
@@ -264,6 +269,7 @@ def _has_transient_failure_keyword(text: str) -> bool:
         or "error doing what you asked" in lower
         or "hard time fulfilling" in lower
         or "something went wrong" in lower
+        or "오류가 발생한 것 같습니다" in text
         or "<tool_call" in lower
         or "</tool_call>" in lower
     )
