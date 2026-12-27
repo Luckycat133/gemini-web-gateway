@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+import inspect
 import logging
 import os
 from pathlib import Path as Path
@@ -193,6 +194,12 @@ from .telemetry import GatewayTelemetry
 logger = logging.getLogger(__name__)
 
 
+def _format_exc(exc: BaseException) -> str:
+    detail = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {detail}" if detail else name
+
+
 def create_app() -> Starlette:
     """Create the ASGI application exposing Anthropic + OpenAI endpoints over Gemini Web."""
     store = StickyChatStore(idle_ttl_seconds=_sticky_idle_ttl())
@@ -213,36 +220,55 @@ def create_app() -> Starlette:
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Gemini Web client warmup failed: %s", exc)
+            logger.warning("Gemini Web client warmup failed: %s", _format_exc(exc))
+
+    async def _call_cleanup_due_remote_chats() -> object:
+        try:
+            sig = inspect.signature(cleanup_due_remote_chats)
+        except (TypeError, ValueError):
+            sig = None
+        accepts_kwargs = False
+        if sig is not None:
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            accepts_kwargs = has_var_kw or (
+                "max_items" in params and "time_budget_seconds" in params
+            )
+        if accepts_kwargs:
+            try:
+                return await cleanup_due_remote_chats(max_items=20, time_budget_seconds=20.0)
+            except TypeError:
+                return await cleanup_due_remote_chats()
+        return await cleanup_due_remote_chats()
 
     async def _cleanup_if_due() -> None:
         pending = list_pending_remote_chat_cleanup()
         if any(item["delete_at"] <= time.time() for item in pending.values()):
-            await asyncio.wait_for(cleanup_due_remote_chats(), timeout=30.0)
+            await asyncio.wait_for(_call_cleanup_due_remote_chats(), timeout=45.0)
 
     async def _sweep_loop(interval: float) -> None:
         await asyncio.sleep(min(5.0, interval))
         try:
             await _cleanup_if_due()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Initial cleanup sweep failed: %s", exc)
+            logger.warning("Initial cleanup sweep failed: %s", _format_exc(exc))
         while True:
             await asyncio.sleep(interval)
             try:
                 await store.prune_expired()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Sticky store prune failed: %s", exc)
+                logger.warning("Sticky store prune failed: %s", _format_exc(exc))
             try:
                 await _cleanup_if_due()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Cleanup sweep failed: %s", exc)
+                logger.warning("Cleanup sweep failed: %s", _format_exc(exc))
             if not os.environ.get("PYTEST_CURRENT_TEST"):
                 try:
                     from .cli import rotate_gateway_log_if_needed
 
                     await asyncio.to_thread(rotate_gateway_log_if_needed)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Gateway log rotation failed: %s", exc)
+                    logger.warning("Gateway log rotation failed: %s", _format_exc(exc))
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
