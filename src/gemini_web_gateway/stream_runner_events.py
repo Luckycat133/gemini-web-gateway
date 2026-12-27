@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable
 from contextlib import nullcontext, suppress
 import inspect
+import logging
+import os
 import time
 from typing import Any
 
@@ -13,10 +15,12 @@ from gemini_web_core.services.process_session_transport import ProcessSessionUnc
 from gemini_web_core.constants import is_generation_failure_reply
 from gemini_web_core.utils import extract_remote_chat_id
 
-from .protocol import _extract_chat_cid
+from .protocol import _extract_chat_cid, _normalize_chat_metadata
 from .stream_filter import (
     _FieldDeltaAccumulator,
     _StreamTagFilter,
+    _has_unquoted_native_notebook_url,
+    _is_native_action_card_reply,
     _is_transient_generation_failure,
     _should_hold_provisional_buffer,
     _strip_transient_generation_failure_suffix,
@@ -485,4 +489,154 @@ async def consume_upstream_stream(
     state["ps_suppress_failures"] = ps_suppress_failures
     state["early_aborted_tool_amnesia"] = early_aborted_tool_amnesia
     yield ("__stream_state__", state)
+
+
+async def evaluate_post_stream_sticky_state(
+    *,
+    post_emission_failure_reason: str | None,
+    use_ps: bool,
+    limiter: Any,
+    serialized_ps_models: set[str],
+    endpoint: str,
+    model: str,
+    tool_calls: list[dict[str, Any]],
+    candidate_visible: str,
+    allowed_tools: set[str],
+    is_tool_amnesia_refusal_fn: Callable[..., bool],
+    chat: Any,
+    active_chat: Any,
+    final_response: Any,
+    prev_cid: str | None,
+    existing_meta: tuple[str, ...] | None,
+    observed_cids: list[str],
+    store: Any,
+    cleanup_lease: Any,
+    flush_provisional_fn: Callable[[], list[tuple[str, Any]]],
+    discard_chat_fn: Callable[[Any, Any], Any],
+    logger: logging.Logger,
+) -> tuple[list[tuple[str, Any]], list[str], str | None, tuple[str, ...] | None]:
+    if post_emission_failure_reason is not None:
+        logger.warning(
+            "Suppressed post-emission upstream generation failure; evicting sticky chat endpoint=%s model=%s tool_calls=%d reason=%r",
+            endpoint,
+            model,
+            len(tool_calls),
+            post_emission_failure_reason,
+        )
+        await discard_chat_fn(active_chat, final_response)
+        return [], [], prev_cid, existing_meta
+    if use_ps:
+        limiter.note_process_session_success(model)
+        if model in serialized_ps_models and not os.environ.get("PYTEST_CURRENT_TEST"):
+            limiter.note_process_session_heavy_pace()
+    flushed_events = list(flush_provisional_fn())
+    chat_meta = (
+        getattr(final_response, "metadata", None)
+        if use_ps
+        else (getattr(chat, "metadata", None) or getattr(final_response, "metadata", None))
+    )
+    late_tool_amnesia = (
+        bool(allowed_tools)
+        and not tool_calls
+        and is_tool_amnesia_refusal_fn(
+            candidate_visible,
+            allowed_tools=allowed_tools,
+            scan_full=True,
+        )
+    )
+    if (
+        _has_unquoted_native_notebook_url(candidate_visible)
+        or _is_native_action_card_reply(candidate_visible)
+        or late_tool_amnesia
+    ):
+        logger.warning(
+            "Evicting sticky chat after native Gemini leak or late tool amnesia endpoint=%s model=%s late_amnesia=%s",
+            endpoint,
+            model,
+            late_tool_amnesia,
+        )
+        await discard_chat_fn(active_chat, final_response)
+        if prev_cid:
+            evict_target = prev_cid
+            prev_cid = None
+            existing_meta = None
+            await store.evict_chat(evict_target)
+        return flushed_events, [], prev_cid, existing_meta
+    return flushed_events, _normalize_chat_metadata(chat_meta), prev_cid, existing_meta
+
+
+def apply_exception_outcome(
+    *,
+    outcome: dict[str, Any],
+    client: Any,
+    prev_cid: str | None,
+    existing_meta: tuple[str, ...] | None,
+    observed_cids: list[str],
+    active_chat: Any,
+    final_response: Any,
+    completed_failure_retries: int,
+    continuation_retried: bool,
+    stability_retried: bool,
+    code_1095_retries: int,
+    auth_refreshed: bool,
+    last_retry_reason: str | None,
+) -> dict[str, Any]:
+    action = outcome["action"]
+    if action == "raise_scope_changed":
+        return {
+            "action": "raise_scope_changed",
+            "attachment_scope_changed": True,
+            "error": outcome["error"],
+        }
+    if action == "break_post_tool":
+        if outcome.get("evicted_prev_cid"):
+            prev_cid = None
+            existing_meta = None
+        return {
+            "action": "break_post_tool",
+            "client": outcome["client"],
+            "attachment_scope_changed": outcome["attachment_scope_changed"],
+            "prev_cid": prev_cid,
+            "existing_meta": existing_meta,
+            "observed_meta": outcome["observed_meta"],
+            "retry_requested": outcome["retry_requested"],
+        }
+    if action == "retry":
+        if "client" in outcome:
+            client = outcome["client"]
+        if outcome.get("continuation_retried"):
+            continuation_retried = True
+        if "completed_failure_retries" in outcome:
+            completed_failure_retries = outcome["completed_failure_retries"]
+        if "code_1095_retries" in outcome:
+            code_1095_retries = outcome["code_1095_retries"]
+        if "stability_retried" in outcome:
+            stability_retried = outcome["stability_retried"]
+        if outcome.get("auth_refreshed"):
+            auth_refreshed = True
+        if "last_retry_reason" in outcome:
+            last_retry_reason = outcome["last_retry_reason"]
+        for cid_item in outcome.get("extra_cids", ()):
+            if cid_item not in observed_cids:
+                observed_cids.append(cid_item)
+        if outcome.get("clear_chat_and_resp"):
+            active_chat = None
+            final_response = None
+        return {
+            "action": "retry",
+            "client": client,
+            "active_chat": active_chat,
+            "final_response": final_response,
+            "completed_failure_retries": completed_failure_retries,
+            "continuation_retried": continuation_retried,
+            "stability_retried": stability_retried,
+            "code_1095_retries": code_1095_retries,
+            "auth_refreshed": auth_refreshed,
+            "last_retry_reason": last_retry_reason,
+            "retry_delay": outcome.get("retry_delay", 0.0),
+            "retry_requested": True,
+            "retry_fresh": outcome.get("retry_fresh", False),
+        }
+    return {"action": action}
+
 

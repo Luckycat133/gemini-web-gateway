@@ -7,7 +7,6 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 import inspect
 import logging
-import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -43,7 +42,6 @@ from .protocol import (
     _extract_sticky_system_parts,
     _format_images_markdown,
     _inline_prompt_max_bytes,
-    _normalize_chat_metadata,
     _save_generated_images,
     _serialize_fresh_prompt,
 )
@@ -52,8 +50,6 @@ from .sticky_store import StickyChatStore
 from .stream_filter import (
     _StreamLease,
     _StreamTagFilter,
-    _has_unquoted_native_notebook_url,
-    _is_native_action_card_reply,
     _is_tool_amnesia_refusal,
 )
 from .stream_helpers import (
@@ -83,10 +79,12 @@ from .stream_runner_helpers import (
     materialize_attempt_inputs,
 )
 from .stream_runner_events import (
+    apply_exception_outcome,
     consume_upstream_stream,
     compute_total_retry_count,
     discard_attempt_chat_state,
     emit_stream_outcome,
+    evaluate_post_stream_sticky_state,
     finalize_and_cleanup_stream,
     flush_provisional_state,
     handle_tag_events_batch,
@@ -563,62 +561,33 @@ async def _execute_gemini_stream(
                                         await _discard_attempt_chat(active_chat, final_response)
                                         retry_requested = retry_fresh = True
                                     if not retry_requested:
-                                        if post_emission_failure_reason is not None:
-                                            logger.warning(
-                                                "Suppressed post-emission upstream generation failure; evicting sticky chat endpoint=%s model=%s tool_calls=%d reason=%r",
-                                                endpoint,
-                                                model,
-                                                len(tool_calls),
-                                                post_emission_failure_reason,
+                                        flushed_events, observed_meta, prev_cid, existing_meta = (
+                                            await evaluate_post_stream_sticky_state(
+                                                post_emission_failure_reason=post_emission_failure_reason,
+                                                use_ps=use_ps,
+                                                limiter=limiter,
+                                                serialized_ps_models=_SERIALIZED_PROCESS_SESSION_MODELS,
+                                                endpoint=endpoint,
+                                                model=model,
+                                                tool_calls=tool_calls,
+                                                candidate_visible=candidate_visible,
+                                                allowed_tools=allowed_tools,
+                                                is_tool_amnesia_refusal_fn=_is_tool_amnesia_refusal,
+                                                chat=chat,
+                                                active_chat=active_chat,
+                                                final_response=final_response,
+                                                prev_cid=prev_cid,
+                                                existing_meta=existing_meta,
+                                                observed_cids=observed_cids,
+                                                store=store,
+                                                cleanup_lease=cleanup_lease,
+                                                flush_provisional_fn=_flush_provisional,
+                                                discard_chat_fn=_discard_attempt_chat,
+                                                logger=logger,
                                             )
-                                            await _discard_attempt_chat(active_chat, final_response)
-                                            observed_meta = []
-                                        else:
-                                            if use_ps:
-                                                limiter.note_process_session_success(model)
-                                                if model in _SERIALIZED_PROCESS_SESSION_MODELS and not os.environ.get(
-                                                    "PYTEST_CURRENT_TEST"
-                                                ):
-                                                    limiter.note_process_session_heavy_pace()
-                                            for ev in _flush_provisional():
-                                                yield ev
-                                            chat_meta = (
-                                                getattr(final_response, "metadata", None)
-                                                if use_ps
-                                                else (
-                                                    getattr(chat, "metadata", None)
-                                                    or getattr(final_response, "metadata", None)
-                                                )
-                                            )
-                                            late_tool_amnesia = (
-                                                bool(allowed_tools)
-                                                and not tool_calls
-                                                and _is_tool_amnesia_refusal(
-                                                    candidate_visible,
-                                                    allowed_tools=allowed_tools,
-                                                    scan_full=True,
-                                                )
-                                            )
-                                            if (
-                                                _has_unquoted_native_notebook_url(candidate_visible)
-                                                or _is_native_action_card_reply(candidate_visible)
-                                                or late_tool_amnesia
-                                            ):
-                                                logger.warning(
-                                                    "Evicting sticky chat after native Gemini leak or late tool amnesia endpoint=%s model=%s late_amnesia=%s",
-                                                    endpoint,
-                                                    model,
-                                                    late_tool_amnesia,
-                                                )
-                                                await _discard_attempt_chat(active_chat, final_response)
-                                                if prev_cid:
-                                                    evict_target = prev_cid
-                                                    prev_cid = None
-                                                    existing_meta = None
-                                                    await store.evict_chat(evict_target)
-                                                observed_meta = []
-                                            else:
-                                                observed_meta = _normalize_chat_metadata(chat_meta)
+                                        )
+                                        for ev in flushed_events:
+                                            yield ev
                                 except asyncio.CancelledError as error:
                                     if getattr(error, "process_session_uncertain", False):
                                         await _retain_uncertain(error)
@@ -664,43 +633,46 @@ async def _execute_gemini_stream(
                                         stream_rate_limited_cls=_StreamGenerateRateLimitedError,
                                         logger=logger,
                                     )
-                                    action = outcome["action"]
+                                    applied = apply_exception_outcome(
+                                        outcome=outcome,
+                                        client=client,
+                                        prev_cid=prev_cid,
+                                        existing_meta=existing_meta,
+                                        observed_cids=observed_cids,
+                                        active_chat=active_chat,
+                                        final_response=final_response,
+                                        completed_failure_retries=completed_failure_retries,
+                                        continuation_retried=continuation_retried,
+                                        stability_retried=stability_retried,
+                                        code_1095_retries=code_1095_retries,
+                                        auth_refreshed=auth_refreshed,
+                                        last_retry_reason=last_retry_reason,
+                                    )
+                                    action = applied["action"]
                                     if action == "raise_scope_changed":
-                                        attachment_scope_changed = True
-                                        raise outcome["error"]
+                                        attachment_scope_changed = applied["attachment_scope_changed"]
+                                        raise applied["error"]
                                     if action == "break_post_tool":
-                                        client = outcome["client"]
-                                        attachment_scope_changed = outcome["attachment_scope_changed"]
-                                        if outcome.get("evicted_prev_cid"):
-                                            prev_cid = None
-                                            existing_meta = None
-                                        observed_meta = outcome["observed_meta"]
-                                        retry_requested = outcome["retry_requested"]
+                                        client = applied["client"]
+                                        attachment_scope_changed = applied["attachment_scope_changed"]
+                                        prev_cid = applied["prev_cid"]
+                                        existing_meta = applied["existing_meta"]
+                                        observed_meta = applied["observed_meta"]
+                                        retry_requested = applied["retry_requested"]
                                         break
                                     if action == "retry":
-                                        if "client" in outcome:
-                                            client = outcome["client"]
-                                        if outcome.get("continuation_retried"):
-                                            continuation_retried = True
-                                        if "completed_failure_retries" in outcome:
-                                            completed_failure_retries = outcome["completed_failure_retries"]
-                                        if "code_1095_retries" in outcome:
-                                            code_1095_retries = outcome["code_1095_retries"]
-                                        if "stability_retried" in outcome:
-                                            stability_retried = outcome["stability_retried"]
-                                        if outcome.get("auth_refreshed"):
-                                            auth_refreshed = True
-                                        if "last_retry_reason" in outcome:
-                                            last_retry_reason = outcome["last_retry_reason"]
-                                        for cid_item in outcome.get("extra_cids", ()):
-                                            if cid_item not in observed_cids:
-                                                observed_cids.append(cid_item)
-                                        if outcome.get("clear_chat_and_resp"):
-                                            active_chat = None
-                                            final_response = None
-                                        retry_delay = outcome.get("retry_delay", 0.0)
-                                        retry_requested = True
-                                        retry_fresh = outcome.get("retry_fresh", False)
+                                        client = applied["client"]
+                                        active_chat = applied["active_chat"]
+                                        final_response = applied["final_response"]
+                                        completed_failure_retries = applied["completed_failure_retries"]
+                                        continuation_retried = applied["continuation_retried"]
+                                        stability_retried = applied["stability_retried"]
+                                        code_1095_retries = applied["code_1095_retries"]
+                                        auth_refreshed = applied["auth_refreshed"]
+                                        last_retry_reason = applied["last_retry_reason"]
+                                        retry_delay = applied["retry_delay"]
+                                        retry_requested = applied["retry_requested"]
+                                        retry_fresh = applied["retry_fresh"]
                     finally:
                         if ctx_temp_dir is not None:
                             shutil.rmtree(ctx_temp_dir, ignore_errors=True)
