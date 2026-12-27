@@ -89,14 +89,14 @@ def _create_ops_db(path, *, now: float) -> None:
         conn.close()
 
 
-def _create_cleanup_db(path, *, now: float) -> None:
+def _create_cleanup_db(path, *, now: float, state_col: str = "state") -> None:
     conn = sqlite3.connect(path)
     try:
         conn.executescript(
-            """
+            f"""
             CREATE TABLE cleanup (
                 id TEXT,
-                status TEXT,
+                {state_col} TEXT,
                 delete_at REAL
             );
             """
@@ -221,3 +221,20 @@ def test_gateway_mcp_status_endpoint_and_auth(monkeypatch, tmp_path) -> None:
         assert payload["available"] is True
         assert payload["operations_summary"]["total"] == 4
         assert payload["artifacts_total"] == 3
+
+
+def test_snapshot_cleanup_legacy_status_column_fallback(tmp_path) -> None:
+    now = time.time()
+    cleanup_db = tmp_path / "cleanup_legacy.sqlite3"
+    _create_cleanup_db(cleanup_db, now=now, state_col="status")
+
+    snap = read_mcp_monitor_snapshot(
+        operation_db_paths=[tmp_path / "missing_ops.sqlite3"],
+        cleanup_db_paths=[cleanup_db],
+    )
+    assert snap["cleanup_queue"] == {
+        "pending": 2,
+        "due_pending": 1,
+        "completed": 1,
+        "retained": 1,
+    }

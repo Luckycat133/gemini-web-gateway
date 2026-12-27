@@ -266,23 +266,42 @@ def read_mcp_monitor_snapshot(
         try:
             if _table_exists(conn, "cleanup"):
                 cl_cols = _table_columns(conn, "cleanup")
-                if "status" in cl_cols:
+                state_col = (
+                    "state"
+                    if "state" in cl_cols
+                    else "status"
+                    if "status" in cl_cols
+                    else None
+                )
+                if state_col is not None:
                     has_due = "delete_at" in cl_cols
-                    sql = (
-                        "SELECT status, delete_at FROM cleanup"
-                        if has_due
-                        else "SELECT status, NULL AS delete_at FROM cleanup"
-                    )
-                    for r in conn.execute(sql).fetchall():
-                        status = str(r["status"] or "").strip().lower()
+                    if has_due:
+                        sql = (
+                            f"SELECT LOWER(TRIM(COALESCE({state_col}, ''))) AS st, "
+                            "COUNT(*) AS cnt, "
+                            "SUM(CASE WHEN delete_at IS NOT NULL AND delete_at <= ? THEN 1 ELSE 0 END) AS due_cnt "
+                            "FROM cleanup GROUP BY st"
+                        )
+                        rows = conn.execute(sql, (now,)).fetchall()
+                    else:
+                        sql = (
+                            f"SELECT LOWER(TRIM(COALESCE({state_col}, ''))) AS st, "
+                            "COUNT(*) AS cnt, "
+                            "0 AS due_cnt "
+                            "FROM cleanup GROUP BY st"
+                        )
+                        rows = conn.execute(sql).fetchall()
+                    for r in rows:
+                        status = str(r["st"] or "")
+                        cnt = int(r["cnt"] or 0)
+                        due_cnt = int(r["due_cnt"] or 0)
                         if status in {"pending", "queued"}:
-                            cleanup_pending += 1
-                            if has_due and _to_float(r["delete_at"], default=now + 1.0) <= now:
-                                cleanup_due_pending += 1
+                            cleanup_pending += cnt
+                            cleanup_due_pending += due_cnt
                         elif status in {"completed", "done", "deleted"}:
-                            cleanup_completed += 1
+                            cleanup_completed += cnt
                         elif status in {"retained", "kept", "pinned"}:
-                            cleanup_retained += 1
+                            cleanup_retained += cnt
         except sqlite3.Error:
             continue
         finally:
