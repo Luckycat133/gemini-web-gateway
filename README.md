@@ -1,6 +1,6 @@
 # gemini-web-gateway
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md)
 
 > [!NOTE]
 > **Unofficial research & local-only gateway:** Not affiliated with Google. Interacts with reverse-engineered Gemini Web behavior, which may violate Google Terms of Service (use the official Gemini / Vertex AI API for production or ToS-compliant workloads). Binds to `127.0.0.1` with zero telemetry—cookies and requests stay on your machine.

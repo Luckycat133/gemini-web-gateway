@@ -4494,3 +4494,45 @@ def test_long_tool_amnesia_refusal_zh_exhaustion_no_cooldown_and_no_tools_passth
         assert attempts == 1
         assert '"type": "error"' not in r_long.text
         assert "full refactoring walkthrough" in r_long.text
+
+
+def test_multilingual_canned_refusal_and_tool_amnesia_detection() -> None:
+    from gemini_web_gateway.refusal_detector import (
+        _is_retryable_canned_refusal,
+        _is_tool_amnesia_refusal,
+    )
+
+    positive_canned = [
+        "私は言語モデルなので、このリクエストにはお手伝いできません。",
+        "私は大規模言語モデルとしてまだ学習中です。そちらについては、必要な情報や機能がないため、すみませんがお手伝いできません。",
+        "저는 언어 모델이기 때문에 도움을 드릴 수 없습니다.",
+        "Como modelo de lenguaje, no puedo ayudarte con eso.",
+        "En tant que modèle de langage, je ne peux pas vous aider avec cela.",
+        "Als Sprachmodell kann ich dir dabei nicht helfen.",
+    ]
+    for text in positive_canned:
+        assert _is_retryable_canned_refusal(text) is True, text
+
+    negative_helpful = [
+        "言語モデルとして、これらのファイルの整理をお手伝いできます。",
+        "언어 모델로서 이 파일들을 정리해 드릴 수 있습니다.",
+        "Como modelo de lenguaje, puedo ayudarte a revisar estos archivos.",
+        "En tant que modèle de langage, je peux vous aider à corriger ce code.",
+        "Als Sprachmodell kann ich dir helfen, diese Dateien zu prüfen.",
+    ]
+    for text in negative_helpful:
+        assert _is_retryable_canned_refusal(text) is False, text
+        assert _is_tool_amnesia_refusal(text) is False, text
+
+    positive_amnesia = [
+        "ローカルファイルへの直接的なアクセス権限がありません。",
+        "로컬 파일 시스템에 대한 직접적인 접근 권한이 없습니다.",
+        "No tengo acceso directo a los archivos locales.",
+        "Je n'ai pas accès aux fichiers locaux.",
+        "Ich habe keinen direkten Zugriff auf lokale Dateien.",
+    ]
+    for text in positive_amnesia:
+        assert _is_tool_amnesia_refusal(text) is True, text
+
+    assert _is_tool_amnesia_refusal("Ich habe keinen Zugriff auf das Internet.") is False
+

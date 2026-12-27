@@ -142,6 +142,25 @@ _TOOL_AMNESIA_ZH_RE = re.compile(
     re.IGNORECASE,
 )
 
+_TOOL_AMNESIA_MULTILINGUAL_RE = re.compile(
+    r"(?:"
+    # Japanese (ja)
+    r"(?:ローカル(?:ファイル|システム|ディレクトリ|フォルダ|環境|リポジトリ|ワークスペース)|ファイルシステム|端末|ターミナル|シェル|コマンド|ツール)(?:への)?(?:直接的な)?(?:アクセス|読み込み|編集|書き込み|実行)(?:権限|手段|機能)?(?:が|は)?(?:ありません|できない|できません|不可|不可能です)|"
+    r"(?:ファイル|読み書き|編集|シェル|コマンド|実行)(?:ツール|機能)?(?:が|は)?(?:利用できませ?ん|使えませ?ん|有効ではありませ?ん|提供されていませ?ん)|"
+    # Korean (ko)
+    r"(?:로컬\s*(?:파일|시스템|디렉터리|폴더|환경|저장소|워크스페이스)|파일\s*시스템|터미널|셸|명령어|도구)(?:에\s*(?:대한)?\s*)?(?:직접적인\s*)?(?:접근|읽기|편집|쓰기|실행)(?:\s*권한)?(?:이|가|은|는)?\s*(?:없습니다|할\s*수\s*없습니다|불가합니다)|"
+    r"(?:파일|읽기|쓰기|편집|셸|명령|실행)\s*(?:도구|기능)(?:이|가|은|는)?\s*(?:사용할\s*수\s*없습니다|제공되지\s*않습니다|비활성화되어\s*있습니다)|"
+    # Spanish (es)
+    r"\bno\s+(?:tengo|dispongo\s+de|hay)\s+(?:acceso\s+(?:directo\s+)?a|herramientas?\s+(?:para|de))\s+(?:los\s+)?(?:archivos?\s+locales?|sistema\s+de\s+archivos?|terminal|shell|comandos?|herramientas?)\b|"
+    r"\bno\s+puedo\s+(?:acceder|leer|editar|escribir|ejecutar)\s+(?:a\s+)?(?:los\s+)?(?:archivos?\s+locales?|sistema\s+de\s+archivos?|terminal|shell|comandos?)\b|"
+    # French (fr)
+    r"\bje\s+(?:n['’]ai\s+(?:pas|aucun)\s+(?:accès\s+(?:direct\s+)?(?:à|aux)|outil(?:s)?\s+(?:pour|de))|ne\s+peux\s+pas\s+(?:accéder|lire|modifier|écrire|exécuter))\s+(?:aux\s+)?(?:fichiers?\s+locaux?|système\s+de\s+fichiers?|terminal|shell|commandes?|outils?)\b|"
+    # German (de)
+    r"\bich\s+(?:habe\s+keinen?\s+(?:direkten\s+)?(?:zugriff\s+auf\s+(?:lokale\s+dateien|das\s+dateisystem|das\s+terminal|lokale\s+tools?)|zugang\s+zu)|kann\s+(?:nicht|keine)\s+(?:lokalen?\s+)?(?:dateien?|dateisystem|terminal|shell|befehle?|werkzeuge?)\s+(?:lesen|bearbeiten|schreiben|ausführen|zugreifen))\b"
+    r")",
+    re.IGNORECASE,
+)
+
 _CANNED_REFUSAL_REPLIES = frozenset({
     "由于程序代码的局限，我没法办到。",
     "由于程序代码的局限，我没法办到",
@@ -169,7 +188,13 @@ _CANNED_REFUSAL_RE = re.compile(
     r"Sorry,?\s*I (?:can['’]t|cannot) (?:help|assist|do that)|"
     r"身为一个(?:大)?(?:语言模型|文本\s*AI)|"
     r"我的设计用途只是(?:处理和)?生成文本|"
-    r"作为(?:一个|一名)?(?:大)?(?:语言模型|文本\s*AI)[，,]?\s*我(?:无法|不能|没法)"
+    r"作为(?:一个|一名)?(?:大)?(?:语言模型|文本\s*AI)[，,]?\s*我(?:无法|不能|没法)|"
+    # Multilingual short canned AI-identity refusals (JA, KO, ES, FR, DE)
+    r"(?:私は\s*)?(?:(?:大規模)?(?:言語モデル|AI))(?:として|なので|であるため|ですので)?(?:は)?(?:まだ学習中です|[^。\n]{0,16}(?:できません|できませ?ん|対応できません|お答えできません|お手伝いできません))|"
+    r"(?:저는\s*)?(?:언어\s*모델|AI)(?:로서|로서는|이기\s*때문에)?[^。\n]{0,24}(?:도움을?\s*(?:드릴|줄)\s*수\s*없습니다|도울\s*수\s*없습니다|지원할\s*수\s*없습니다|수행할\s*수\s*없습니다|처리할\s*수\s*없습니다|할\s*수\s*없습니다|어렵습니다)|"
+    r"como\s+modelo\s+de\s+(?:lenguaje|ia)[^.!\n]{0,24}\b(?:no\s+puedo|no\s+es\s+posible|no\s+estoy\s+autorizado)\b|"
+    r"en\s+tant\s+que\s+(?:modèle\s+de\s+langage|ia)[^.!\n]{0,24}\b(?:je\s+ne\s+peux\s+pas|impossible|je\s+ne\s+suis\s+pas\s+en\s+mesure)\b|"
+    r"als\s+(?:sprachmodell|ki)[^.!\n]{0,24}\b(?:kann\s+ich\s+(?:(?:dabei|Ihnen|dir)\s+){0,2}nicht|ist\s+es\s+mir\s+nicht\s+möglich|darf\s+ich\s+nicht)\b"
     r")",
     re.IGNORECASE,
 )
@@ -328,7 +353,7 @@ def _is_tool_amnesia_refusal(
     lead = cleaned if scan_full else cleaned[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
     if not lead:
         return False
-    for pattern in (_TOOL_AMNESIA_EN_RE, _TOOL_AMNESIA_ZH_RE):
+    for pattern in (_TOOL_AMNESIA_EN_RE, _TOOL_AMNESIA_ZH_RE, _TOOL_AMNESIA_MULTILINGUAL_RE):
         for match in pattern.finditer(lead):
             if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
                 return True

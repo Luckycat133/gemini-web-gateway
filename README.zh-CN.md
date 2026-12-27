@@ -1,6 +1,6 @@
 # gemini-web-gateway
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md)
 
 > [!NOTE]
 > **非官方本地研究网关：** 与 Google 无关，基于逆向工程的 Gemini Web 行为实现，可能违反 Google 服务条款并存在账号受限风险（生产或合规场景请使用官方 Gemini / Vertex AI API）。默认仅监听 `127.0.0.1`、零遥测，Cookie 与请求数据仅保留在本机。
