@@ -201,6 +201,46 @@ def test_health_reports_quota_reserve_and_snapshot_fallback(monkeypatch: pytest.
         "_latest_quota_snapshot",
         {"current_5h": {"remaining_credits": 1000, "total_credits": 48000, "reset_timestamp": future_reset}},
     )
+    monkeypatch.setattr(routes_gateway, "_latest_quota_captured_at", quota_reserve.time.monotonic())
     snap_status = quota_reserve.evaluate_quota_reserve(client_no_quota)
     assert snap_status.protected is True
     assert snap_status.source == "quota_snapshot"
+
+
+def test_snapshot_fallback_account_and_ttl_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_QUOTA_RESERVE_PERCENT", "10")
+    future_reset = (datetime.now(timezone.utc) + timedelta(minutes=10)).timestamp()
+    low_snapshot = {"current_5h": {"remaining_credits": 1000, "total_credits": 48000, "reset_timestamp": future_reset}}
+    monkeypatch.setattr(routes_gateway, "_latest_quota_snapshot", low_snapshot)
+    monkeypatch.setattr(routes_gateway, "_latest_quota_captured_at", 1000.0)
+    monkeypatch.setattr(quota_reserve.time, "monotonic", lambda: 1010.0)
+    monkeypatch.setattr(routes_gateway, "_latest_quota_account", "acct-a")
+
+    # Account A low-quota snapshot does NOT 429 Account B
+    client_b = SimpleNamespace(_running=True, account_key="acct-b")
+    status_b = quota_reserve.evaluate_quota_reserve(client_b)
+    assert status_b.protected is False
+
+    # Account A low-quota snapshot with unknown/None current account is skipped (fail-closed)
+    client_unknown = SimpleNamespace(_running=True)
+    status_unknown = quota_reserve.evaluate_quota_reserve(client_unknown)
+    assert status_unknown.protected is False
+
+    # Same-account low-quota snapshot with fresh monotonic() STILL 429s
+    client_a = SimpleNamespace(_running=True, account_key="acct-a")
+    status_a = quota_reserve.evaluate_quota_reserve(client_a)
+    assert status_a.protected is True
+    assert status_a.source == "quota_snapshot"
+    with pytest.raises(quota_reserve.QuotaReserveExceededError):
+        quota_reserve.check_quota_reserve(client_a)
+
+    # Stale snapshot past cache TTL (age > ttl) is ignored
+    monkeypatch.setattr(routes_gateway, "_latest_quota_captured_at", 900.0)
+    status_stale = quota_reserve.evaluate_quota_reserve(client_a)
+    assert status_stale.protected is False
+
+    # Future-dated / negative-age snapshot (age < 0) is ignored
+    monkeypatch.setattr(routes_gateway, "_latest_quota_captured_at", 2000.0)
+    status_future = quota_reserve.evaluate_quota_reserve(client_a)
+    assert status_future.protected is False
+
