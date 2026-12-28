@@ -54,6 +54,8 @@ from .telemetry import GatewayTelemetry
 _DEFAULT_PS_MAX_PROMPT_BYTES = 700000
 _DEFAULT_QUOTA_CACHE_TTL_SECONDS = 60.0
 _latest_quota_snapshot: Any = None
+_latest_quota_account: str | None = None
+_latest_quota_captured_at: float | None = None
 _DEFAULT_CORS_ORIGIN_REGEX = r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$"
 _DEFAULT_CORS_DISPLAY = ["http://127.0.0.1:*", "http://localhost:*"]
 _HEALTH_DEGRADED_REASONS = frozenset({
@@ -689,6 +691,8 @@ def build_gateway_routes(
                 quota_cached_at = time.monotonic()
                 quota_cached_account = acct_fn()
                 globals()["_latest_quota_snapshot"] = res.data
+                globals()["_latest_quota_account"] = quota_cached_account
+                globals()["_latest_quota_captured_at"] = quota_cached_at
                 return JSONResponse(
                     {"ok": True, "data": res.data, "error": None, "cached": False},
                     status_code=200,
