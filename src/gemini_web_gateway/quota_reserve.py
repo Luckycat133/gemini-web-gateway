@@ -227,6 +227,7 @@ def evaluate_quota_reserve(
     *,
     cached_quota_snapshot: Any | None = None,
     now_ts: float | None = None,
+    monotonic_now: float | None = None,
 ) -> QuotaReserveStatus:
     """Evaluate cached quota without issuing any upstream or init calls.
 
@@ -279,11 +280,10 @@ def evaluate_quota_reserve(
                             val = acct_fn()
                             if isinstance(val, str) and val.strip():
                                 current_account = val.strip()
-            account_mismatch = (
-                isinstance(recorded_account, str)
-                and recorded_account.strip()
-                and current_account is not None
-                and recorded_account.strip() != current_account
+            recorded_account_clean = recorded_account.strip() if isinstance(recorded_account, str) else ""
+            account_mismatch = bool(
+                recorded_account_clean
+                and (current_account is None or recorded_account_clean != current_account)
             )
             captured_at = getattr(routes_mod, "_latest_quota_captured_at", None) if routes_mod else None
             ttl_seconds = 60.0
@@ -294,12 +294,15 @@ def evaluate_quota_reserve(
                         ttl_val = float(ttl_fn())
                         if math.isfinite(ttl_val) and ttl_val > 0:
                             ttl_seconds = ttl_val
-            is_stale = (
+            mono_now = time.monotonic() if monotonic_now is None else monotonic_now
+            is_stale = True
+            if (
                 isinstance(captured_at, (int, float))
                 and not isinstance(captured_at, bool)
                 and math.isfinite(captured_at)
-                and (time.time() - float(captured_at)) > ttl_seconds
-            )
+            ):
+                age = mono_now - float(captured_at)
+                is_stale = age < 0 or age > ttl_seconds
             if not account_mismatch and not is_stale:
                 cached_quota_snapshot = snapshot
     if cached_quota_snapshot is not None:
@@ -342,12 +345,14 @@ def check_quota_reserve(
     *,
     cached_quota_snapshot: Any | None = None,
     now_ts: float | None = None,
+    monotonic_now: float | None = None,
 ) -> QuotaReserveStatus:
     """Check cached quota reserve and raise :class:`QuotaReserveExceededError` if protected."""
     status = evaluate_quota_reserve(
         client=client,
         cached_quota_snapshot=cached_quota_snapshot,
         now_ts=now_ts,
+        monotonic_now=monotonic_now,
     )
     if status.protected:
         rem_display = f"{status.remaining_percent:.1f}%" if status.remaining_percent is not None else "low"
