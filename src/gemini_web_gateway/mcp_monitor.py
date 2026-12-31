@@ -16,26 +16,28 @@ _SQLITE_TIMEOUT_SECONDS = 1.5
 _OPERATION_STATES = ("running", "partial", "completed", "failed", "cancelled")
 
 
-def _default_operation_db_paths() -> list[Path]:
+def _candidate_db_paths(*, db_name: str) -> list[Path]:
+    """Canonical MCP ledger lives at the state root; `dsh/` is a legacy DeepSeek
+    Harness location kept as fallback so pre-fix gateways still read it."""
     home = Path.home()
+    return [
+        home / ".local" / "state" / "gemini-web-mcp" / db_name,
+        home / ".local" / "state" / "gemini-web-mcp" / "dsh" / db_name,
+    ]
+
+
+def _default_operation_db_paths() -> list[Path]:
     env_path = os.environ.get("GEMINI_OPERATION_DB_PATH", "").strip()
     if env_path:
         return [Path(env_path).expanduser()]
-    return [
-        home / ".local" / "state" / "gemini-web-mcp" / "dsh" / "operations.sqlite3",
-        home / ".local" / "state" / "gemini-web-mcp" / "operations.sqlite3",
-    ]
+    return _candidate_db_paths(db_name="operations.sqlite3")
 
 
 def _default_cleanup_db_paths() -> list[Path]:
-    home = Path.home()
     env_path = os.environ.get("GEMINI_CLEANUP_DB_PATH", "").strip()
     if env_path:
         return [Path(env_path).expanduser()]
-    return [
-        home / ".local" / "state" / "gemini-web-mcp" / "dsh" / "cleanup.sqlite3",
-        home / ".local" / "state" / "gemini-web-mcp" / "cleanup.sqlite3",
-    ]
+    return _candidate_db_paths(db_name="cleanup.sqlite3")
 
 
 def _resolve_existing_paths(paths: Iterable[str | Path] | None, fallback: list[Path]) -> list[Path]:
