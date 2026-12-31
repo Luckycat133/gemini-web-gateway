@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.43 (2026-12-31)
+
+- **State-Root MCP Ledger Precedence (`mcp_monitor.py`):** Reordered `_candidate_db_paths` so the MCP product line's canonical ledger at `~/.local/state/gemini-web-mcp/{operations,cleanup}.sqlite3` is checked before the legacy `~/.local/state/gemini-web-mcp/dsh/*.sqlite3` copy that earlier deployments wrote while nested under a DeepSeek Harness state dir; both are kept as fallback candidates in priority order (never deduplicated away, since the two paths only ever resolve to themselves) and covered by a new regression test asserting ordered resolution when both locations exist.
+
 ## 0.1.42 (2026-12-26)
 
 - **Early-Abort `tool_amnesia` Guard Parity (`stream_execution.py`, `stream_runner.py`):** Kept the early-abort `tool_amnesia` retry guard capped at `< 2` (`(exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count) < 2` in `stream_execution.py` and `canned_refusal_retries < 2` in `stream_runner.py`) so attempt 3 with `tool_amnesia_retry_count == 2` is not prematurely aborted.

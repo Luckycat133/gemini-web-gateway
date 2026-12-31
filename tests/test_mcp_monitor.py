@@ -8,7 +8,10 @@ import time
 from starlette.testclient import TestClient
 
 from gemini_web_gateway.http_api import create_app
-from gemini_web_gateway.mcp_monitor import read_mcp_monitor_snapshot
+from gemini_web_gateway.mcp_monitor import (
+    _resolve_existing_paths,
+    read_mcp_monitor_snapshot,
+)
 
 
 def _create_ops_db(path, *, now: float) -> None:
@@ -253,3 +256,39 @@ def test_snapshot_cleanup_legacy_status_column_fallback(tmp_path) -> None:
         "completed": 1,
         "retained": 1,
     }
+
+
+def test_default_db_paths_prefer_state_root_over_legacy_dsh_subdir(monkeypatch, tmp_path) -> None:
+    from pathlib import Path
+
+    from gemini_web_gateway.mcp_monitor import _candidate_db_paths, _default_cleanup_db_paths
+
+    state_root = tmp_path / ".local" / "state" / "gemini-web-mcp"
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("GEMINI_OPERATION_DB_PATH", raising=False)
+    monkeypatch.delenv("GEMINI_CLEANUP_DB_PATH", raising=False)
+
+    candidates = _candidate_db_paths(db_name="cleanup.sqlite3")
+    assert candidates[0] == state_root / "cleanup.sqlite3"
+    assert candidates[1] == state_root / "dsh" / "cleanup.sqlite3"
+
+    # Neither file exists yet: both candidate locations stay in the ordered
+    # fallback list so a fresh gateway keeps working during migration.
+    missing = _resolve_existing_paths(None, _default_cleanup_db_paths())
+    assert missing == []
+
+    root_cleanup = state_root / "cleanup.sqlite3"
+    dsh_cleanup = state_root / "dsh" / "cleanup.sqlite3"
+    root_cleanup.parent.mkdir(parents=True, exist_ok=True)
+    dsh_cleanup.parent.mkdir(parents=True, exist_ok=True)
+    root_cleanup.touch()
+
+    root_only = _resolve_existing_paths(None, _default_cleanup_db_paths())
+    assert root_only == [root_cleanup]
+
+    dsh_cleanup.touch()
+    both = _resolve_existing_paths(None, _default_cleanup_db_paths())
+    assert both == [root_cleanup, dsh_cleanup], (
+        "the state-root ledger is checked first; the legacy dsh/ copy only adds "
+        "data that was never migrated out of it, not duplicate reads of itself."
+    )
