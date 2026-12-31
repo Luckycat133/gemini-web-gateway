@@ -71,6 +71,39 @@ class _ToolCallParserMixin:
             "input": self._unwrap_self_links(raw_args),
         }
 
+    def _has_closed_malformed_tool_call_batch(self, text: str) -> bool:
+        """Detect wholly tool-style multi-block responses containing a malformed closed tool call."""
+        if not text or not self._allowed_tools:
+            return False
+        stripped = text.strip()
+        if not stripped:
+            return False
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            return False
+        lower = stripped.lower()
+        if not ("<tool_call" in lower or "[tool_call" in lower):
+            return False
+        # Plain-text prose mentioning <tool_call> without closed blocks should not fail.
+        tag_re = re.compile(r"(?:<tool_call(?:\s[^>]*)?>|[\[\s]*\[tool_call(?:\s[^\]]*)?\])(.*?)(?:</tool_call>|\[/tool_call\])", re.DOTALL | re.IGNORECASE)
+        matches = list(tag_re.finditer(stripped))
+        if len(matches) < 2:
+            return False
+        # Ensure the response is wholly tool-style (only whitespace/close tags outside matched blocks).
+        residual = tag_re.sub("", stripped).strip()
+        residual_lower = residual.lower()
+        residual_clean = residual_lower.replace("</tool_call>", "").replace("[/tool_call]", "").replace("<stop_after_tool_use>", "").strip()
+        if residual_clean:
+            return False
+        # Ignore if any match looks like a quoted string example.
+        for m in matches:
+            prefix = stripped[: m.start()].rstrip()
+            if prefix.endswith(('"', "'")):
+                return False
+            inner = m.group(1)
+            if not self._parse_tool_calls(inner):
+                return True
+        return False
+
     def _clean_tool_call_inner(self, inner: str) -> str:
         candidate = inner.strip()
         if candidate.startswith("```"):

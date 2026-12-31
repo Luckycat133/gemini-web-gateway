@@ -31,6 +31,8 @@ class _StreamTagFilter(_ToolCallParserMixin):
         self._fence_marker = ""
         self._line_buf = ""
         self._has_emitted_text = False
+        self._pending_batch_events: list[tuple[str, Any]] = []
+        self._pending_batch_raw: list[str] = []
 
     def _update_code_fence_state(self, text: str) -> None:
         """Track markdown fenced code blocks (``` / ~~~) so prose/code examples are never rewritten."""
@@ -157,6 +159,16 @@ class _StreamTagFilter(_ToolCallParserMixin):
 
     def finalize(self) -> list[tuple[str, Any]]:
         events = self._drain(final=True)
+        if self._pending_batch_events or self._pending_batch_raw:
+            pending_events = list(self._pending_batch_events)
+            pending_raw = "".join(self._pending_batch_raw) + self._buf
+            self._buf = ""
+            self._pending_batch_events.clear()
+            self._pending_batch_raw.clear()
+            if not self._has_emitted_text and not self._in_code_fence and self._has_closed_malformed_tool_call_batch(pending_raw):
+                events.append(("text", pending_raw))
+            else:
+                events.extend(pending_events)
         if self._buf:
             self._emit_text_events(self._buf, events)
             self._buf = ""
@@ -176,6 +188,10 @@ class _StreamTagFilter(_ToolCallParserMixin):
         stripped = combined.rstrip("\r\n")
         trailing = combined[len(stripped) :]
         if stripped:
+            if self._pending_batch_events:
+                out.extend(self._pending_batch_events)
+                self._pending_batch_events.clear()
+                self._pending_batch_raw.clear()
             out.append(("text", stripped))
             self._last_was_stripped_tag = False
             if stripped.strip():
@@ -352,13 +368,34 @@ class _StreamTagFilter(_ToolCallParserMixin):
                     if parsed_events and all(k == "tool_use" for k, _ in parsed_events):
                         self._pending_ws = ""
                         self._last_was_stripped_tag = True
-                        out.extend(parsed_events)
+                        step = max(1, consumed)
+                        if not self._has_emitted_text and not self._in_code_fence:
+                            self._pending_batch_raw.append(self._buf[:step])
+                            self._pending_batch_events.extend(parsed_events)
+                        else:
+                            out.extend(parsed_events)
                     else:
-                        for ev_kind, ev_payload in parsed_events:
-                            if ev_kind == "text":
-                                self._emit_text_events(str(ev_payload), out)
-                            else:
-                                out.append((ev_kind, ev_payload))
+                        step = max(1, consumed)
+                        segment = self._buf[:step]
+                        is_malformed_closed_block = (
+                            not self._has_emitted_text
+                            and not self._in_code_fence
+                            and len(parsed_events) == 1
+                            and parsed_events[0][0] == "text"
+                            and str(parsed_events[0][1]).lstrip().lower().startswith(("<tool_call", "[tool_call"))
+                        )
+                        if is_malformed_closed_block and self._pending_batch_events:
+                            self._pending_batch_raw.append(segment)
+                        else:
+                            if self._pending_batch_events:
+                                out.extend(self._pending_batch_events)
+                                self._pending_batch_events.clear()
+                                self._pending_batch_raw.clear()
+                            for ev_kind, ev_payload in parsed_events:
+                                if ev_kind == "text":
+                                    self._emit_text_events(str(ev_payload), out)
+                                else:
+                                    out.append((ev_kind, ev_payload))
                     self._buf = self._buf[max(1, consumed) :]
                     continue
 

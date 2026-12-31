@@ -484,3 +484,93 @@ def test_canned_refusal_retries_up_to_3_and_tool_amnesia_exhausts_at_2() -> None
             retry_budget_fn=lambda t: t,
         )
     assert exc_amnesia.value.completed_failure is True
+
+
+def test_malformed_multi_tool_call_batch_all_or_nothing_and_retry_guards() -> None:
+    from types import SimpleNamespace
+    import pytest
+    from gemini_web_gateway.concurrency import _ChatUpstreamError
+    from gemini_web_gateway.stream_outcome import CompletedFailureDecision, evaluate_completed_attempt_failure
+
+    batch = (
+        '<tool_call>{"name":"Read","arguments":{"file_path":"a.py"}}</tool_call>'
+        '<tool_call>{"name":"Read","arguments":{broken}}</tool_call>'
+        '<tool_call>{"name":"Read","arguments":{"file_path":"b.py"}}</tool_call>'
+    )
+    for chunk_size in (1, 16, len(batch)):
+        flt = _StreamTagFilter({"Read"})
+        events = []
+        for i in range(0, len(batch), chunk_size):
+            events.extend(flt.feed(batch[i : i + chunk_size]))
+        events.extend(flt.finalize())
+        tool_uses = [payload for kind, payload in events if kind == "tool_use"]
+        assert tool_uses == [], f"expected no tool_use for chunk_size={chunk_size}, got {tool_uses}"
+
+    # Fenced / quoted examples and plain-text mentions pass through as text:
+    fenced = "```xml\n" + batch + "\n```"
+    flt_fenced = _StreamTagFilter({"Read"})
+    ev_fenced = flt_fenced.feed(fenced) + flt_fenced.finalize()
+    assert [k for k, _ in ev_fenced] == ["text"]
+
+    quoted = 'Example: "<tool_call>{\"name\":\"Read\",\"arguments\":{bad}}</tool_call>"'
+    flt_quoted = _StreamTagFilter({"Read"})
+    ev_quoted = flt_quoted.feed(quoted) + flt_quoted.finalize()
+    assert [k for k, _ in ev_quoted] == ["text"]
+
+    prose = "Mentioning <tool_call> in prose does not fail."
+    flt_prose = _StreamTagFilter({"Read"})
+    ev_prose = flt_prose.feed(prose) + flt_prose.finalize()
+    assert [k for k, _ in ev_prose] == ["text"]
+
+    # Disallowed tool name inside <tool_call> is not executed:
+    disallowed = '<tool_call>{"name":"Bash","arguments":{"command":"id"}}</tool_call>'
+    flt_dis = _StreamTagFilter({"Read"})
+    ev_dis = flt_dis.feed(disallowed) + flt_dis.finalize()
+    assert [k for k, _ in ev_dis] == ["text"]
+
+    # Retry decision for malformed batch before emission, and no retry once downstream_emitted is True:
+    limiter = SimpleNamespace(is_process_session_cooling_down=lambda _m: False)
+    final_resp = SimpleNamespace(is_final=True, images=[])
+    decision = evaluate_completed_attempt_failure(
+        candidate_visible=batch,
+        allowed_tools={"Read"},
+        tool_calls=[],
+        saved_images=[],
+        downstream_emitted=False,
+        use_ps=True,
+        final_response=final_resp,
+        limiter=limiter,
+        endpoint="/v1/messages",
+        model="neon",
+        upstream_timeout=60.0,
+        started=0.0,
+        slot_acquired_at=0.0,
+        completed_failure_retries=0,
+        canned_refusal_retries=0,
+        backoff_schedule=(1.0, 2.0),
+        retry_budget_fn=lambda t: t,
+    )
+    assert isinstance(decision, CompletedFailureDecision)
+    assert decision.retry_kind == "malformed_tool_call_batch"
+
+    with pytest.raises(_ChatUpstreamError) as exc_emitted:
+        evaluate_completed_attempt_failure(
+            candidate_visible=batch,
+            allowed_tools={"Read"},
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=True,
+            use_ps=True,
+            final_response=final_resp,
+            limiter=limiter,
+            endpoint="/v1/messages",
+            model="neon",
+            upstream_timeout=60.0,
+            started=0.0,
+            slot_acquired_at=0.0,
+            completed_failure_retries=0,
+            canned_refusal_retries=0,
+            backoff_schedule=(1.0, 2.0),
+            retry_budget_fn=lambda t: t,
+        )
+    assert exc_emitted.value.completed_failure is True

@@ -23,6 +23,7 @@ from .protocol import (
     _parse_message,
 )
 from .stream_filter import (
+    _StreamTagFilter,
     _is_retryable_canned_refusal,
     _is_tool_amnesia_refusal,
     _is_transient_generation_failure,
@@ -94,6 +95,28 @@ def evaluate_completed_attempt_failure(
         )
     )
     is_canned_refusal = _is_retryable_canned_refusal(candidate_visible) or is_tool_amnesia
+    has_malformed_batch = (
+        bool(allowed_tools)
+        and not saved_images
+        and _StreamTagFilter(allowed_tools)._has_closed_malformed_tool_call_batch(candidate_visible)
+    )
+    if has_malformed_batch:
+        can_retry_malformed = (
+            not downstream_emitted
+            and not tool_calls
+            and not getattr(final_response, "images", None)
+            and (not use_ps or getattr(final_response, "is_final", False) is True)
+        )
+        if can_retry_malformed and canned_refusal_retries < 2:
+            next_attempt = canned_refusal_retries + 1
+            retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else (1.5 if next_attempt == 1 else 2.5)
+            return CompletedFailureDecision(
+                retry_kind="malformed_tool_call_batch",
+                retry_reason="malformed_tool_call_batch",
+                retry_delay=retry_delay,
+            )
+        raise _ChatUpstreamError("malformed_tool_call_batch", completed_failure=True)
+
     if tool_calls or saved_images or not (is_canned_refusal or truncated_tool_failure):
         return None
 
