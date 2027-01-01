@@ -131,9 +131,12 @@ def _format_param_type(prop_schema: Any, depth: int = 0) -> str:
     return str(ptype) if ptype else "any"
 
 
-@lru_cache(maxsize=256)
-def _format_tool_signature_from_json(tool_json: str) -> str:
-    tool = json.loads(tool_json)
+_COMPACT_TOOLSET_THRESHOLD = 20
+_FULL_DESC_MAX_CHARS = 300
+_COMPACT_DESC_MAX_CHARS = 100
+
+
+def _render_tool_signature(tool: Mapping[str, Any], *, compact: bool) -> str:
     name = str(tool["name"])
     raw_params = tool.get("parameters")
     params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
@@ -145,9 +148,12 @@ def _format_tool_signature_from_json(tool_json: str) -> str:
         f"{pname}{'' if pname in req else '?'}: {_format_param_type(pschema)}" for pname, pschema in props.items()
     ]
     raw_desc = str(tool.get("description") or "").strip()
-    desc = raw_desc[:297].rstrip() + "..." if len(raw_desc) > 300 else raw_desc
+    max_desc = _COMPACT_DESC_MAX_CHARS if compact else _FULL_DESC_MAX_CHARS
+    desc = raw_desc[: max_desc - 3].rstrip() + "..." if len(raw_desc) > max_desc else raw_desc
     sig = f"{name}({', '.join(sig_parts)})"
     header = f"* {sig} — {desc}" if desc else f"* {sig}"
+    if compact:
+        return header
     param_lines: list[str] = []
     for pname, pschema in props.items():
         if not isinstance(pschema, Mapping):
@@ -163,28 +169,19 @@ def _format_tool_signature_from_json(tool_json: str) -> str:
     return header
 
 
-def _format_tool_signature(tool: Mapping[str, Any]) -> str:
+@lru_cache(maxsize=512)
+def _format_tool_signature_from_json(tool_json: str, compact: bool = False) -> str:
+    return _render_tool_signature(json.loads(tool_json), compact=compact)
+
+
+def _format_tool_signature(tool: Mapping[str, Any], *, compact: bool = False) -> str:
     try:
         key = json.dumps(tool, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     except (TypeError, ValueError):
         key = ""
     if key:
-        return _format_tool_signature_from_json(key)
-    name = str(tool["name"])
-    raw_params = tool.get("parameters")
-    params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
-    raw_props = params.get("properties")
-    props: Mapping[str, Any] = raw_props if isinstance(raw_props, Mapping) else {}
-    raw_req = params.get("required")
-    req = set(raw_req) if isinstance(raw_req, list) else set()
-    sig_parts = [
-        f"{pname}{'' if pname in req else '?'}: {_format_param_type(pschema)}" for pname, pschema in props.items()
-    ]
-    raw_desc = str(tool.get("description") or "").strip()
-    desc = raw_desc[:297].rstrip() + "..." if len(raw_desc) > 300 else raw_desc
-    sig = f"{name}({', '.join(sig_parts)})"
-    header = f"* {sig} — {desc}" if desc else f"* {sig}"
-    return header
+        return _format_tool_signature_from_json(key, compact=compact)
+    return _render_tool_signature(tool, compact=compact)
 
 
 def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | None) -> str:
@@ -192,12 +189,12 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         return ""
     lines = [
         "Output Protocol (Client-Side Tool Execution):",
-        "Write `<tool_call>` JSON blocks as PLAIN TEXT in your reply (no fences, one JSON object per block); my local client executes them and returns `[tool_result:...]` next turn:",
+        "Write plain-text `<tool_call>` JSON (no fences, 1 object/block); client runs it and returns `[tool_result:...]`:",
         "<tool_call>",
-        '{"name": "<tool_name>", "arguments": { ... }}',
+        '{"name": "<tool_name>", "arguments": {...}}',
         "</tool_call>",
-        "- Emit plain-text `<tool_call>` block(s) and stop for `[tool_result:...]` (never invent `[tool_result:...]`).",
-        "- Never call native function APIs or built-in Gemini tools/extensions (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`; client tools are not in the server registry).",
+        "- Stop for `[tool_result:...]` (never invent results); never call native/built-in tools (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`).",
+        "- When an available client tool can perform the task directly, emit `<tool_call>` instead of giving shell/code instructions for the user to run; never emit Gemini web UI XML widgets (`<Questionnaire>`, `<Steps>`, etc.).",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: Output at least one `<tool_call>` block from the list below in this reply.")
@@ -205,8 +202,9 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         target = tool_choice.split(":", 1)[1]
         lines.append(f"- Requirement: Output a `<tool_call>` block for `{target}` in this reply.")
     lines.append("Available tools:")
+    compact = len(tools) > _COMPACT_TOOLSET_THRESHOLD
     for tool in tools:
-        lines.append(_format_tool_signature(tool))
+        lines.append(_format_tool_signature(tool, compact=compact))
     return "\n".join(lines)
 
 
@@ -215,7 +213,7 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f'(Client parser active for tools: {names}. Write plain-text `<tool_call>{{"name":"<tool_name>","arguments":{{...}}}}</tool_call>` '
-        "(one object/block, no fences) and stop for `[tool_result:...]`; "
-        "do not call built-in Gemini tools/extensions.)"
+        f'(Client parser active for tools: {names}. Emit plain-text `<tool_call>{{"name":"<tool_name>","arguments":{{...}}}}</tool_call>` '
+        "(no fences) directly instead of user commands, stop for `[tool_result:...]`; "
+        "no built-in Gemini tools/extensions.)"
     )
