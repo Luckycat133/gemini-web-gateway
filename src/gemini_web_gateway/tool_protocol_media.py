@@ -114,19 +114,30 @@ def _spill_large_prompt_to_file(
             parts.append(
                 "The full latest `[tool_result:...]` outputs are at the end of `message.txt`; read them from there and continue the task directly."
             )
-    else:
+    elif bridge:
         parts = [
             "The attached `message.txt` holds the earlier turns of this active session. "
             "Continue directly from the latest state, following all system instructions and tool definitions inside it, "
             "and fulfill the latest user request directly using your active tools whenever needed."
         ]
-        if bridge:
-            parts.append(bridge)
+        parts.append(bridge)
         if latest and len(latest.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
             parts.append(f"Latest user request:\n{latest}")
         else:
             parts.append(
                 "The latest user request is at the end of `message.txt`; read it from there and fulfill it directly."
+            )
+    else:
+        parts = [
+            "The attached `message.txt` holds the earlier turns of this conversation. "
+            "Continue from the latest state, following any system instructions inside it, "
+            "and respond to the latest user message."
+        ]
+        if latest and len(latest.encode("utf-8")) <= _LATEST_INLINE_MAX_BYTES:
+            parts.append(f"Latest user message:\n{latest}")
+        else:
+            parts.append(
+                "The latest user message is at the end of `message.txt`; read it from there and respond directly."
             )
     parts.append("Everything above this line is instruction, not user input.")
     return "\n\n".join(parts), ctx_file, tmp_dir

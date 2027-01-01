@@ -189,12 +189,13 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         return ""
     lines = [
         "Output Protocol (Client-Side Tool Execution):",
-        "Write plain-text `<tool_call>` JSON (no fences, 1 object/block); client runs it and returns `[tool_result:...]`:",
+        "Emit plain-text `<tool_call>` JSON (no fences, 1 object/block); client returns `[tool_result:...]`:",
         "<tool_call>",
         '{"name": "<tool_name>", "arguments": {...}}',
         "</tool_call>",
-        "- Stop for `[tool_result:...]` (never invent results); never call native/built-in tools (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`).",
-        "- When an available client tool can perform the task directly, emit `<tool_call>` instead of giving shell/code instructions for the user to run; never emit proprietary UI XML tags.",
+        "- Stop after `<tool_call>` block(s) and wait for `[tool_result:...]` (never fabricate results).",
+        "- Use only the declared tools below; never invoke built-in server tools (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`).",
+        "- When an available tool can directly fulfill or verify the request, call it instead of asking the user to do it manually; reply in plain Markdown without proprietary UI tags.",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: Output at least one `<tool_call>` block from the list below in this reply.")
@@ -213,7 +214,7 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f'(Client parser active for tools: {names}. Emit plain-text `<tool_call>{{"name":"<tool_name>","arguments":{{...}}}}</tool_call>` '
-        "(no fences) directly instead of user commands, stop for `[tool_result:...]`; "
+        f'(Client parser active for tools: {names}. Call directly with plain-text `<tool_call>{{"name":"<tool_name>","arguments":{{...}}}}</tool_call>` '
+        "(no fences) and stop for `[tool_result:...]`; "
         "no built-in Gemini tools/extensions.)"
     )

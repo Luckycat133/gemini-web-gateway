@@ -94,19 +94,82 @@ def test_large_toolset_switches_to_compact_one_line_signatures_with_capped_desc(
     assert "mcp_tool_00" in tool_sigs and "mcp_tool_64" in tool_sigs
 
 
-def test_tools_instructions_include_action_first_and_no_web_widgets_rule() -> None:
-    tools = _make_sample_tools(2)
-    rendered = _format_tools_instructions(tools, None)
-
-    expected_rule = (
-        "- When an available client tool can perform the task directly, emit `<tool_call>` instead of giving "
-        "shell/code instructions for the user to run; never emit proprietary UI XML tags."
+def test_tools_instructions_are_english_domain_neutral_and_tag_agnostic() -> None:
+    non_coding_tools, _ = _extract_tools(
+        {
+            "tools": [
+                {
+                    "name": "calendar_list",
+                    "description": "List upcoming calendar events.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"date": {"type": "string", "description": "ISO date"}},
+                        "required": ["date"],
+                    },
+                },
+                {
+                    "name": "send_email",
+                    "description": "Send an email message to a recipient.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "to": {"type": "string"},
+                            "subject": {"type": "string"},
+                            "body": {"type": "string"},
+                        },
+                        "required": ["to", "subject", "body"],
+                    },
+                },
+            ]
+        }
     )
-    assert expected_rule in rendered
-    assert "<Questionnaire>" not in rendered
-    assert "<Steps>" not in rendered
+    rendered = _format_tools_instructions(non_coding_tools, None)
+    header_only = rendered.split("Available tools:", 1)[0]
 
-    reminder = _format_sticky_tool_reminder({"Bash", "Read"})
-    assert "directly instead of user commands" in reminder
-    assert "<tool_call>" in reminder
+    assert "Output Protocol (Client-Side Tool Execution):" in header_only
+    assert len(header_only) < 650
+    assert (
+        "- When an available tool can directly fulfill or verify the request, call it instead of asking the user "
+        "to do it manually; reply in plain Markdown without proprietary UI tags."
+    ) in rendered
+    assert "calendar_list(date: string)" in rendered
+    assert "send_email(" in rendered
+
+    # Zero coding/CLI bias and zero hardcoded widget tag names.
+    lower_header = header_only.lower()
+    for forbidden in ("shell/code", "user commands", "<questionnaire>", "<steps>"):
+        assert forbidden not in lower_header
+
+    reminder = _format_sticky_tool_reminder({"calendar_list", "send_email"})
+    assert "Client parser active for tools: calendar_list, send_email." in reminder
+    assert "Call directly with plain-text `<tool_call>" in reminder
     assert "built-in Gemini tools/extensions" in reminder
+    assert "user commands" not in reminder.lower()
+    assert "shell" not in reminder.lower()
+    assert len(reminder) < 260
+
+
+def test_pure_chat_has_zero_wrapper_and_neutral_context_spill(monkeypatch: Any) -> None:
+    import shutil
+
+    from gemini_web_gateway.tool_protocol import _PreparedMessage, _serialize_fresh_prompt
+    from gemini_web_gateway.tool_protocol_media import _spill_large_prompt_to_file
+
+    # Pure 1-on-1 chat with no system prompt and no tools injects zero wrapper text.
+    msg = _PreparedMessage(role="user", fingerprint="fp1", text="Summarize the Roman Republic in 3 bullets.")
+    assert _serialize_fresh_prompt("", [msg]) == "Summarize the Roman Republic in 3 bullets."
+
+    # Pure 1-on-1 chat spilled to message.txt must NOT mention tools or tool definitions.
+    monkeypatch.setenv("GEMINI_API_CONTEXT_FILE_BYTES", "120")
+    large_chat = ("Earlier conversation turn.\n" * 20) + "\nWhat should I read next?"
+    wrapper, ctx_path, ctx_tmp = _spill_large_prompt_to_file(large_chat, "What should I read next?")
+    try:
+        assert ctx_path is not None and ctx_path.is_file()
+        assert "message.txt" in wrapper
+        assert "What should I read next?" in wrapper
+        assert "tool definitions" not in wrapper.lower()
+        assert "active tools" not in wrapper.lower()
+        assert "tool" not in wrapper.lower()
+    finally:
+        if ctx_tmp is not None:
+            shutil.rmtree(ctx_tmp, ignore_errors=True)
