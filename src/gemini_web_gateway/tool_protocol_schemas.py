@@ -194,7 +194,7 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
         '{"name": "<tool_name>", "arguments": {...}}',
         "</tool_call>",
         "- Stop for `[tool_result:...]` (never invent results); never call native/built-in tools (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`).",
-        "- When an available client tool can perform the task directly, emit `<tool_call>` instead of giving shell/code instructions for the user to run; never emit Gemini web UI XML widgets (`<Questionnaire>`, `<Steps>`, etc.).",
+        "- When an available client tool can perform the task directly, emit `<tool_call>` instead of giving shell/code instructions for the user to run; never emit proprietary UI XML tags.",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: Output at least one `<tool_call>` block from the list below in this reply.")

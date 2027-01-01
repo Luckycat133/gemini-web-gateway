@@ -93,11 +93,17 @@ def test_questionnaire_streaming_chunk_splits_and_html_unescape() -> None:
 
 
 def test_questionnaire_self_closing_and_title_only_form_step() -> None:
+    # Attributed self-closing empty widget is stripped cleanly by structural rule.
     flt_empty = _StreamTagFilter(set())
-    empty_visible = _collect_text(flt_empty, ["前文。\n\n<Questionnaire/>\n\n后文。"])
-    assert "<Questionnaire" not in empty_visible
+    empty_visible = _collect_text(flt_empty, ['前文。\n\n<ActionWidget id="empty"/>\n\n后文。'])
+    assert "<ActionWidget" not in empty_visible
     assert "前文。" in empty_visible
     assert "后文。" in empty_visible
+
+    # Bare unattributed <Questionnaire/> is NOT special-cased by tag name.
+    flt_bare = _StreamTagFilter(set())
+    bare_raw = "前文。\n\n<Questionnaire/>\n\n后文。"
+    assert _collect_text(flt_bare, [bare_raw]) == bare_raw
 
     flt_title_only = _StreamTagFilter(set())
     title_only_raw = '<Questionnaire><FormStep title="仅标题"/></Questionnaire>'

@@ -145,16 +145,16 @@ _TOOL_AMNESIA_ZH_RE = re.compile(
 _TOOL_AMNESIA_MULTILINGUAL_RE = re.compile(
     r"(?:"
     # Japanese (ja)
-    r"(?:ローカル(?:ファイル|システム|ディレクトリ|フォルダ|環境|リポジトリ|ワークスペース)|ファイルシステム|端末|ターミナル|シェル|コマンド|ツール)(?:への)?(?:直接的な)?(?:アクセス|読み込み|編集|書き込み|実行)(?:権限|手段|機能)?(?:が|は)?(?:ありません|できない|できません|不可|不可能です)|"
+    r"(?:ローカル(?:ファイル|システム|ディレクトリ|フォルダ|環境|リポジトリ|ワークスペース)|ファイルシステム|端末|ターミナル|シェル|コマンド|ツール)(?:への|の)?(?:直接的な)?(?:アクセス|読み込み|編集|書き込み|実行)(?:権限|手段|機能)?(?:が|は)?(?:ありません|できない|できません|不可|不可能です)|"
     r"(?:ファイル|読み書き|編集|シェル|コマンド|実行)(?:ツール|機能)?(?:が|は)?(?:利用できませ?ん|使えませ?ん|有効ではありませ?ん|提供されていませ?ん)|"
     # Korean (ko)
-    r"(?:로컬\s*(?:파일|시스템|디렉터리|폴더|환경|저장소|워크스페이스)|파일\s*시스템|터미널|셸|명령어|도구)(?:에\s*(?:대한)?\s*)?(?:직접적인\s*)?(?:접근|읽기|편집|쓰기|실행)(?:\s*권한)?(?:이|가|은|는)?\s*(?:없습니다|할\s*수\s*없습니다|불가합니다)|"
-    r"(?:파일|읽기|쓰기|편집|셸|명령|실행)\s*(?:도구|기능)(?:이|가|은|는)?\s*(?:사용할\s*수\s*없습니다|제공되지\s*않습니다|비활성화되어\s*있습니다)|"
+    r"(?:로컬\s*(?:파일|시스템|디렉터리|폴더|환경|저장소|워크스페이스)|파일\s*시스템|터미널|셸|명령어|도구)(?:(?:에\s*(?:대한)?)?\s*)?(?:직접적인\s*)?(?:접근|읽기|편집|쓰기|실행)(?:\s*권한)?(?:이|가|은|는)?\s*(?:없습니다|할\s*수\s*없습니다|불가합니다)|"
+    r"(?:파일|읽기|쓰기|편집|셸|명령|실행)\s*(?:도구|기능)(?:이|가|은|는|을|를)?\s*(?:사용할\s*수\s*없습니다|제공되지\s*않습니다|비활성화되어\s*있습니다)|"
     # Spanish (es)
     r"\bno\s+(?:tengo|dispongo\s+de|hay)\s+(?:acceso\s+(?:directo\s+)?a|herramientas?\s+(?:para|de))\s+(?:los\s+)?(?:archivos?\s+locales?|sistema\s+de\s+archivos?|terminal|shell|comandos?|herramientas?)\b|"
     r"\bno\s+puedo\s+(?:acceder|leer|editar|escribir|ejecutar)\s+(?:a\s+)?(?:los\s+)?(?:archivos?\s+locales?|sistema\s+de\s+archivos?|terminal|shell|comandos?)\b|"
     # French (fr)
-    r"\bje\s+(?:n['’]ai\s+(?:pas|aucun)\s+(?:accès\s+(?:direct\s+)?(?:à|aux)|outil(?:s)?\s+(?:pour|de))|ne\s+peux\s+pas\s+(?:accéder|lire|modifier|écrire|exécuter))\s+(?:aux\s+)?(?:fichiers?\s+locaux?|système\s+de\s+fichiers?|terminal|shell|commandes?|outils?)\b|"
+    r"\bje\s+(?:n['’]ai\s+(?:pas|aucun)\s+(?:accès\s+(?:direct\s+)?(?:à|aux)|outil(?:s)?\s+(?:pour|de))|ne\s+peux\s+pas\s+(?:accéder|lire|modifier|écrire|exécuter))\s+(?:(?:aux|les|des|de|le|la)\s+)?(?:fichiers?\s+locaux?|système\s+de\s+fichiers?|terminal|shell|commandes?|outils?)\b|"
     # German (de)
     r"\bich\s+(?:habe\s+keinen?\s+(?:direkten\s+)?(?:zugriff\s+auf\s+(?:lokale\s+dateien|das\s+dateisystem|das\s+terminal|lokale\s+tools?)|zugang\s+zu)|kann\s+(?:nicht|keine)\s+(?:lokalen?\s+)?(?:dateien?|dateisystem|terminal|shell|befehle?|werkzeuge?)\s+(?:lesen|bearbeiten|schreiben|ausführen|zugreifen))\b"
     r")",
@@ -227,13 +227,29 @@ _ORPHAN_CLOSE_TAG_PREFIX_RE = re.compile(r"\A\s*(?:</tool_call>|\[/tool_call\])\
 _ORPHAN_CLOSE_TAG_SUFFIX_RE = re.compile(r"\s*(?:</tool_call>|\[/tool_call\])\s*\Z", re.IGNORECASE)
 
 _CAP_SHELL_RE = re.compile(
-    r"(?:\b(?:shell|bash|terminal|git|command|exec(?:ution)?)\b|终端|命令行|命令执行)", re.IGNORECASE
+    r"(?:"
+    r"\b(?:shell|bash|terminal|git|command|exec(?:ution)?|comandos?|ejecutar|ejecuci[oó]n|commandes?|ex[eé]cuter|ex[eé]cution|befehle?|ausf[uü]hren|ausf[uü]hrung)\b"
+    r"|终端|命令行|命令执行"
+    r"|端末|ターミナル|シェル|コマンド|実行"
+    r"|터미널|셸|명령어?|실행"
+    r")",
+    re.IGNORECASE,
 )
 _CAP_WRITE_RE = re.compile(
-    r"(?:\b(?:edit(?:ing)?|writ(?:e|ing)|file[- ]?write|mutate|modify|patch|create|delete)\b|修改|编辑|写入)",
+    r"(?:"
+    r"\b(?:edit(?:ing)?|writ(?:e|ing)|file[- ]?write|mutate|modify|patch|create|delete|editar|escribir|modificar|crear|eliminar|modifier|[eé]crire|cr[eé]er|supprimer|bearbeiten|schreiben|[aä]ndern|erstellen|l[oö]schen)\b"
+    r"|修改|编辑|写入"
+    r"|編集|書き込み|変更|作成|削除"
+    r"|편집|쓰기|수정|생성|삭제"
+    r")",
     re.IGNORECASE,
 )
 _CAP_READ_OR_FS_RE = re.compile(
-    r"(?:\b(?:file[- ]?system|filesystem|read(?:ing)?|open|view|inspect|access|any\s+tools?)\b|文件系统|文件读写|读取|查看|访问)",
+    r"(?:"
+    r"\b(?:file[- ]?system|filesystem|read(?:ing)?|open|view|inspect|access|any\s+tools?|sistema\s+de\s+archivos?|leer|syst[eè]me\s+de\s+fichiers?|lire|dateisystem|lesen)\b"
+    r"|文件系统|文件读写|读取|查看|访问"
+    r"|ファイルシステム|読み込み|閲覧"
+    r"|파일\s*시스템|읽기|조회"
+    r")",
     re.IGNORECASE,
 )

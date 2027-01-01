@@ -380,7 +380,7 @@ class _StreamWidgetConsumerMixin:
         open_attrs = _extract_attrs(raw_attrs)
 
         if self_closing:
-            if not open_attrs and tag_name.lower() != "questionnaire":
+            if not open_attrs:
                 return 0, ""
             rendered = render_widget_markdown(tag_name, open_attrs, "")
             return self._skip_surrounding_blank_lines(open_end), rendered
@@ -389,7 +389,7 @@ class _StreamWidgetConsumerMixin:
         if close_start >= 0:
             inner = self._buf[open_end:close_start]
             has_child = _NESTED_PASCAL_TAG_RE.search(inner) is not None
-            if not open_attrs and not has_child and tag_name.lower() != "questionnaire":
+            if not open_attrs and not has_child:
                 return 0, ""
             rendered = render_widget_markdown(tag_name, open_attrs, inner)
             return self._skip_surrounding_blank_lines(close_end), rendered
@@ -405,7 +405,7 @@ class _StreamWidgetConsumerMixin:
             return None, ""
 
         # Truncated at final=True: only degrade when opening tag was followed by a nested PascalCase child.
-        if has_nested_child and ("\n" in after_open or after_open.lstrip(" \t").startswith("<")):
+        if has_nested_child and (open_attrs or after_open.lstrip().startswith("<")):
             rendered = render_widget_markdown(tag_name, open_attrs, after_open)
             return len(self._buf), rendered
         return 0, ""

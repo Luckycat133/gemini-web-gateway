@@ -139,3 +139,102 @@ def test_streaming_mid_tag_splits_and_truncated_finalize_for_generic_widgets() -
     stray_flt = _StreamTagFilter(set())
     stray_raw = "<Notice> 仅一行提示没有闭合标签"
     assert _collect_text(stray_flt, [stray_raw]) == stray_raw
+
+
+def test_multilingual_generic_widgets_degrade_universally_without_language_hardcoding() -> None:
+    cases = [
+        # Japanese
+        (
+            "以下の手順を確認してください：\n\n"
+            "<ActionPlan>\n"
+            '  <PlanStep title="環境の確認" subtitle="ローカル端末">\n'
+            "    `uv sync` を実行してください。\n"
+            "  </PlanStep>\n"
+            '  <PlanStep title="デプロイ先の選択">\n'
+            '    <Choice label="本番環境"/>\n'
+            '    <Choice value="staging">ステージング環境</Choice>\n'
+            '    <InputBox placeholder="その他の要望"/>\n'
+            "  </PlanStep>\n"
+            "</ActionPlan>",
+            "以下の手順を確認してください：\n\n"
+            "1. **環境の確認** — ローカル端末\n"
+            "   `uv sync` を実行してください。\n\n"
+            "2. **デプロイ先の選択**\n"
+            "   - 本番環境\n"
+            "   - ステージング環境\n"
+            "   - _その他の要望_",
+        ),
+        # Korean
+        (
+            "<WorkflowGuide>\n"
+            '  <GuideStep title="의존성 설치" subtitle="터미널">\n'
+            "    `pytest -q`로 검증하세요.\n"
+            "  </GuideStep>\n"
+            "</WorkflowGuide>",
+            "1. **의존성 설치** — 터미널\n   `pytest -q`로 검증하세요.",
+        ),
+        # Spanish (with accented characters)
+        (
+            '<DecisionPanel title="Selección de arquitectura" subtitle="Evaluación rápida">\n'
+            '  <Option label="Opción rápida">Menor latencia</Option>\n'
+            '  <Option value="segura">Mayor aislamiento</Option>\n'
+            "</DecisionPanel>",
+            "**Selección de arquitectura** — Evaluación rápida\n"
+            "- **Opción rápida**: Menor latencia\n"
+            "- Mayor aislamiento",
+        ),
+        # Arabic (RTL text)
+        (
+            "<SetupWizard>\n"
+            '  <WizardStep title="إعداد البيئة" subtitle="الخطوة الأولى">\n'
+            "    تحقق من إعدادات الشبكة قبل المتابعة.\n"
+            "  </WizardStep>\n"
+            "</SetupWizard>",
+            "1. **إعداد البيئة** — الخطوة الأولى\n   تحقق من إعدادات الشبكة قبل المتابعة.",
+        ),
+    ]
+    for raw, expected in cases:
+        flt = _StreamTagFilter({"Read"})
+        chunks = [raw[i : i + 13] for i in range(0, len(raw), 13)]
+        visible = _collect_text(flt, chunks)
+        assert visible == expected
+
+
+def test_multilingual_capability_gating_avoids_shell_false_positives_in_readonly_sessions() -> None:
+    from gemini_web_gateway.refusal_detector import _is_tool_amnesia_refusal
+
+    read_only = {"Read", "Grep", "Glob"}
+    with_shell = {"Read", "Grep", "Bash"}
+    with_write = {"Read", "Grep", "Edit"}
+
+    shell_only_samples = [
+        "シェルツールが利用できません。",
+        "셸 도구를 사용할 수 없습니다.",
+        "No puedo ejecutar comandos.",
+        "Je ne peux pas exécuter les commandes.",
+        "Ich kann keine Befehle ausführen.",
+    ]
+    for sample in shell_only_samples:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools=read_only) is False, sample
+        assert _is_tool_amnesia_refusal(sample, allowed_tools=with_shell) is True, sample
+
+    write_only_samples = [
+        "編集ツールが利用できません。",
+        "편집 도구는 제공되지 않습니다.",
+        "No puedo editar los archivos locales.",
+        "Je ne peux pas modifier les fichiers locaux.",
+        "Ich kann keine lokalen Dateien bearbeiten.",
+    ]
+    for sample in write_only_samples:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools=read_only) is False, sample
+        assert _is_tool_amnesia_refusal(sample, allowed_tools=with_write) is True, sample
+
+    read_fs_samples = [
+        "ローカルファイルの読み込みができません。",
+        "파일 시스템 읽기 권한이 없습니다.",
+        "No puedo leer los archivos locales.",
+        "Je ne peux pas lire les fichiers locaux.",
+        "Ich kann keine lokalen Dateien lesen.",
+    ]
+    for sample in read_fs_samples:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools=read_only) is True, sample

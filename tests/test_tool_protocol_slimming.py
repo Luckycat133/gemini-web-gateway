@@ -100,10 +100,11 @@ def test_tools_instructions_include_action_first_and_no_web_widgets_rule() -> No
 
     expected_rule = (
         "- When an available client tool can perform the task directly, emit `<tool_call>` instead of giving "
-        "shell/code instructions for the user to run; never emit Gemini web UI XML widgets (`<Questionnaire>`, "
-        "`<Steps>`, etc.)."
+        "shell/code instructions for the user to run; never emit proprietary UI XML tags."
     )
     assert expected_rule in rendered
+    assert "<Questionnaire>" not in rendered
+    assert "<Steps>" not in rendered
 
     reminder = _format_sticky_tool_reminder({"Bash", "Read"})
     assert "directly instead of user commands" in reminder
