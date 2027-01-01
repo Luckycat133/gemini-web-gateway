@@ -58,7 +58,7 @@ def test_questionnaire_multi_step_renders_markdown_with_surrounding_paragraphs()
 def test_questionnaire_without_blank_lines_still_inserts_paragraph_breaks() -> None:
     flt = _StreamTagFilter(set())
     raw = (
-        "请先选择："
+        "请先选择：\n"
         '<Questionnaire><FormStep title="偏好"><Option value="redis">Redis</Option></FormStep></Questionnaire>'
         "选好后我再给出方案。"
     )

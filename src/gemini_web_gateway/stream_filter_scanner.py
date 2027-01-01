@@ -11,9 +11,13 @@ from .stream_filter_blocks import (
     _StreamBlockConsumersMixin,
 )
 from .stream_filter_tools import _ToolCallParserMixin
+from .stream_filter_widgets import (
+    _StreamWidgetConsumerMixin,
+    is_possible_pascal_widget_prefix,
+)
 
 
-class _StreamTagFilter(_StreamBlockConsumersMixin, _ToolCallParserMixin):
+class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _ToolCallParserMixin):
     """Incrementally strip <FollowUp .../> UI tags and parse <tool_call>...</tool_call> blocks."""
 
     def __init__(self, allowed_tools: set[str]) -> None:
@@ -216,38 +220,44 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _ToolCallParserMixin):
                     self._buf = self._buf[consumed:]
                     continue
             if not self._in_code_fence:
-                q_consumed, q_markdown = self._consume_questionnaire(final=final)
-                if q_consumed is None:
-                    break
-                if q_consumed > 0:
-                    if q_markdown:
-                        if self._has_emitted_text:
-                            sep = self._pending_ws if self._pending_ws.startswith("\n\n") else "\n\n"
-                            self._pending_ws = ""
-                            self._after_rendered_block = False
-                            self._emit_text_events(f"{sep}{q_markdown}", out)
-                        else:
-                            self._pending_ws = ""
-                            self._after_rendered_block = False
-                            self._emit_text_events(q_markdown, out)
-                        self._line_buf = ""
-                        self._pending_ws = "\n\n"
-                        self._last_was_stripped_tag = True
-                        self._after_rendered_block = True
-                    else:
-                        self._pending_ws = ""
-                        self._last_was_stripped_tag = True
-                        self._after_rendered_block = False
-                    self._buf = self._buf[q_consumed:]
-                    continue
                 ui_consumed = self._try_consume_ui_widget(lower, final=final)
                 if ui_consumed is None:
                     break
                 if ui_consumed > 0:
+                    if "\n" in self._buf[:ui_consumed] or "\r" in self._buf[:ui_consumed]:
+                        self._line_buf = ""
                     self._pending_ws = ""
                     self._last_was_stripped_tag = True
+                    self._after_rendered_block = False
                     self._buf = self._buf[ui_consumed:]
                     continue
+                if self._is_at_line_start():
+                    w_consumed, w_markdown = self._consume_pascal_widget(final=final)
+                    if w_consumed is None:
+                        break
+                    if w_consumed > 0:
+                        if w_markdown:
+                            if self._has_emitted_text:
+                                sep = self._pending_ws if self._pending_ws.startswith("\n\n") else "\n\n"
+                                self._pending_ws = ""
+                                self._after_rendered_block = False
+                                self._emit_text_events(f"{sep}{w_markdown}", out)
+                            else:
+                                self._pending_ws = ""
+                                self._after_rendered_block = False
+                                self._emit_text_events(w_markdown, out)
+                            self._line_buf = ""
+                            self._pending_ws = "\n\n"
+                            self._last_was_stripped_tag = True
+                            self._after_rendered_block = True
+                        else:
+                            if "\n" in self._buf[:w_consumed] or "\r" in self._buf[:w_consumed]:
+                                self._line_buf = ""
+                            self._pending_ws = ""
+                            self._last_was_stripped_tag = True
+                            self._after_rendered_block = False
+                        self._buf = self._buf[w_consumed:]
+                        continue
 
             if (
                 self._allowed_tools
@@ -360,15 +370,23 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _ToolCallParserMixin):
                 break
         return 0
 
+    def _is_at_line_start(self) -> bool:
+        """Return True when the next character in _buf starts a line (after BOF or newline + spaces/tabs)."""
+        return not self._line_buf.strip(" \t")
+
     def _is_possible_tag_prefix(self, lower: str) -> bool:
         ui_prefixes = (
             []
             if self._in_code_fence
-            else ["<followup", "<elicitationsgroup", "<templatewidget", "<image", "<questionnaire"]
+            else ["<followup", "<elicitationsgroup", "<templatewidget", "<image"]
         )
         prefixes = (
             [*ui_prefixes, "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]", "<stop_after_tool_use>"]
             if self._allowed_tools
             else ui_prefixes
         )
-        return any(target.startswith(lower) for target in prefixes)
+        if any(target.startswith(lower) for target in prefixes):
+            return True
+        if not self._in_code_fence and self._is_at_line_start():
+            return is_possible_pascal_widget_prefix(self._buf)
+        return False

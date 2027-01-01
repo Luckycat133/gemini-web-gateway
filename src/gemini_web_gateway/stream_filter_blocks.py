@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import json
 import re
 from typing import TYPE_CHECKING, Any
@@ -182,92 +181,6 @@ class _StreamBlockConsumersMixin:
 
     def _consume_followup(self, *, final: bool) -> int | None:
         return self._consume_ui_widget_tag("followup", final=final)
-
-    _ATTR_SEG = r'(?:[^>"\']|"[^"]*"|\'[^\']*\')*?'
-    _ATTR_RE = re.compile(r"([A-Za-z_:][A-Za-z0-9_.:-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
-    _INNER_TAG_RE = re.compile(r"<[^>]+>")
-    _FORM_STEP_RE = re.compile(
-        rf"<FormStep\b({_ATTR_SEG})(?:/>|>(.*?)(?:</FormStep>|(?=<FormStep\b)|$))",
-        re.IGNORECASE | re.DOTALL,
-    )
-    _OPTION_RE = re.compile(
-        rf"<(ChipOption|ListOption|Option)\b({_ATTR_SEG})(?:/>|>(?:((?:(?!<(?:ChipOption|ListOption|Option|FormStep)\b).)*?)</\1>|))",
-        re.IGNORECASE | re.DOTALL,
-    )
-    _CUSTOM_INPUT_RE = re.compile(rf"<CustomInput\b({_ATTR_SEG})/?>", re.IGNORECASE)
-
-    def _consume_questionnaire(self, *, final: bool) -> tuple[int | None, str]:
-        lower = self._buf.lower()
-        prefix = "<questionnaire"
-        if not lower.startswith(prefix):
-            return 0, ""
-        after_name = self._buf[len(prefix) : len(prefix) + 1]
-        if not after_name:
-            return (0, "") if final else (None, "")
-        if not (after_name.isspace() or after_name in {"/", ">"}):
-            return 0, ""
-        open_end, self_closing = self._find_open_tag_end(self._buf)
-        if open_end is None:
-            return (len(self._buf), "") if final else (None, "")
-        if self_closing:
-            consumed = self._skip_surrounding_blank_lines(open_end)
-            return consumed, ""
-        close_tag = "</questionnaire>"
-        close_idx = lower.find(close_tag, open_end)
-        if close_idx < 0:
-            if not final:
-                return None, ""
-            inner = self._buf[open_end:]
-            rendered = self._render_questionnaire_markdown(inner)
-            return len(self._buf), rendered
-        inner = self._buf[open_end:close_idx]
-        rendered = self._render_questionnaire_markdown(inner)
-        consumed = self._skip_surrounding_blank_lines(close_idx + len(close_tag))
-        return consumed, rendered
-
-    @classmethod
-    def _extract_attrs(cls, raw_attrs: str) -> dict[str, str]:
-        attrs: dict[str, str] = {}
-        for match in cls._ATTR_RE.finditer(raw_attrs):
-            key = match.group(1).lower()
-            val = match.group(2) if match.group(2) is not None else (match.group(3) or "")
-            attrs[key] = html.unescape(val).strip()
-        return attrs
-
-    @classmethod
-    def _render_questionnaire_markdown(cls, inner: str) -> str:
-        if not inner or not inner.strip():
-            return ""
-        steps = list(cls._FORM_STEP_RE.finditer(inner))
-        if not steps:
-            return ""
-        rendered_steps: list[str] = []
-        step_num = 0
-        for step_match in steps:
-            attrs = cls._extract_attrs(step_match.group(1) or "")
-            title = attrs.get("title", "")
-            body = step_match.group(2) or ""
-            bullets: list[str] = []
-            for opt_match in cls._OPTION_RE.finditer(body):
-                opt_attrs = cls._extract_attrs(opt_match.group(2) or "")
-                inner_text = html.unescape(cls._INNER_TAG_RE.sub("", opt_match.group(3) or "")).strip()
-                label = opt_attrs.get("label") or opt_attrs.get("title") or inner_text or opt_attrs.get("value") or ""
-                if label:
-                    bullets.append(f"   - {label}")
-            for inp_match in cls._CUSTOM_INPUT_RE.finditer(body):
-                inp_attrs = cls._extract_attrs(inp_match.group(1) or "")
-                placeholder = inp_attrs.get("placeholder") or inp_attrs.get("label") or ""
-                if placeholder:
-                    bullets.append(f"   - _{placeholder}_")
-            if not title and not bullets:
-                continue
-            step_num += 1
-            header = f"{step_num}. **{title}**" if title else f"{step_num}."
-            if bullets:
-                rendered_steps.append(header + "\n" + "\n".join(bullets))
-            else:
-                rendered_steps.append(header)
-        return "\n\n".join(rendered_steps)
 
     @staticmethod
     def _find_next_tool_call_open(lower_buf: str, start: int) -> int:
