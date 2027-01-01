@@ -350,7 +350,20 @@ def test_six_live_captured_zh_refusals_and_web_capability_gating() -> None:
     assert _is_tool_amnesia_refusal(web_only_2, allowed_tools={"Read", "Edit"}) is False
     assert _is_tool_amnesia_refusal(web_only_2, allowed_tools={"WebFetch", "Read"}) is True
     assert _is_tool_amnesia_refusal(web_only_2, allowed_tools={"Bash"}) is True
+    assert _is_tool_amnesia_refusal(combined_web_term, allowed_tools={"Read", "Edit"}) is False
     assert _is_tool_amnesia_refusal(combined_web_term, allowed_tools={"WebSearch", "Bash"}) is True
+
+    # Third-party-subject technical prose MUST NOT false-positive as tool amnesia.
+    third_party_prose = [
+        "浏览器沙箱无法直接访问本地文件系统。",
+        "离线容器无法联网访问外部服务。",
+        "该脚本无法读取本地路径下的图片。",
+        "普通用户无法执行本地命令。",
+        "你可以通过配置让服务避免无法访问本地文件的问题。",
+    ]
+    full_tools = {"Read", "Edit", "Bash", "WebSearch", "WebFetch"}
+    for prose in third_party_prose:
+        assert _is_tool_amnesia_refusal(prose, allowed_tools=full_tools) is False, prose
 
 
 def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links() -> None:
@@ -366,7 +379,7 @@ def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links()
         "}}</tool_call>\n"
         '<tool_call>{"name": "Write", "arguments": {'
         '"file_path": "/tmp/README.md", '
-        '"content": "See [README](https://github.com/a/b) and [Docs](https://example.com/docs)."'
+        '"content": "See [README](https://github.com/a/b), [Visit https://example.com](https://example.com/docs), and [Check https://a.com](https://b.com) now."'
         "}}</tool_call>"
     )
     events = flt.feed(raw) + flt.finalize()
@@ -377,5 +390,9 @@ def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links()
     assert tool_calls[0]["input"]["nested"] == "https://ab"
     assert tool_calls[0]["input"]["mirrors"] == ["https://example.com/x/"]
     assert tool_calls[1]["input"]["command"] == 'curl "https://github.com/a/b"'
-    # Human Markdown links in Write content MUST remain completely intact.
-    assert tool_calls[2]["input"]["content"] == "See [README](https://github.com/a/b) and [Docs](https://example.com/docs)."
+    # Human Markdown links (including labels ending with a URL) MUST remain completely intact.
+    assert tool_calls[2]["input"]["content"] == (
+        "See [README](https://github.com/a/b), "
+        "[Visit https://example.com](https://example.com/docs), "
+        "and [Check https://a.com](https://b.com) now."
+    )

@@ -37,13 +37,22 @@ class _ToolCallParserMixin:
     _URL_LABEL_LINK_RE = _URL_LABEL_LINK_RE
 
     @classmethod
+    def _unwrap_link_match(cls, text: str, match: re.Match[str], url_group: int) -> str:
+        raw = match.group(0)
+        if not raw.startswith("["):
+            prefix = text[: match.start()]
+            if prefix.rfind("[") > prefix.rfind("]"):
+                return raw
+        return match.group(url_group)
+
+    @classmethod
     def _unwrap_self_links(cls, value: Any) -> Any:
         """Undo Gemini Web auto-linkification `[https://...](https://...)` inside tool-call arguments."""
         if isinstance(value, str):
             prev = value
             while True:
-                updated = cls._SELF_LINK_RE.sub(r"\1", prev)
-                updated = cls._URL_LABEL_LINK_RE.sub(r"\2", updated)
+                updated = cls._SELF_LINK_RE.sub(lambda m, s=prev: cls._unwrap_link_match(s, m, 1), prev)
+                updated = cls._URL_LABEL_LINK_RE.sub(lambda m, s=updated: cls._unwrap_link_match(s, m, 2), updated)
                 if updated == prev:
                     return updated
                 prev = updated

@@ -100,6 +100,12 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
     mentions_shell = bool(_CAP_SHELL_RE.search(snippet))
     mentions_write = bool(_CAP_WRITE_RE.search(snippet))
     mentions_read_or_fs = bool(_CAP_READ_OR_FS_RE.search(snippet))
+    if mentions_shell and mentions_read_or_fs and not re.search(
+        r"(?:\b(?:file[- ]?system|filesystem|files?|read(?:ing)?|open|view|inspect|any\s+tools?)\b|文件|路径|图片|读取|查看|代码|目录|仓库)",
+        snippet,
+        re.IGNORECASE,
+    ):
+        mentions_read_or_fs = False
     if mentions_read_or_fs and not mentions_web:
         return True
     if not mentions_shell and not mentions_write and not mentions_web:
