@@ -390,6 +390,7 @@ async def run_locked_stream_execution(
                     retry_delay, is_disconnected=is_disconnected
                 )
             if retry_fresh:
+                sticky_hit, cached_tokens = False, 0
                 prompt_text, attach_msgs, existing_meta, prev_cid = fresh_prompt, messages, None, None
 
         _cid, recorded, done_payload = await finalize_execution_stream(

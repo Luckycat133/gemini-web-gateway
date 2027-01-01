@@ -22,6 +22,8 @@ from gemini_web_core.services.quota import fetch_initialized_quota_summary
 from .concurrency import _ConcurrencyLimiter
 
 _DEFAULT_QUOTA_CACHE_TTL_SECONDS = 60.0
+_QUOTA_ERROR_BACKOFF_BASE_SECONDS = 15.0
+_QUOTA_ERROR_BACKOFF_MAX_SECONDS = 120.0
 
 
 def _rg_mod() -> Any:
@@ -92,9 +94,14 @@ def build_quota_handler(
     quota_cached_data: Any = None
     quota_cached_at: float | None = None
     quota_cached_account: str | None = None
+    quota_err_failures = 0
+    quota_err_backoff_until = 0.0
+    quota_err_account: str | None = None
+    quota_err_last_msg: str | None = None
 
     async def quota(request: Request) -> JSONResponse:
         nonlocal quota_cached_data, quota_cached_at, quota_cached_account
+        nonlocal quota_err_failures, quota_err_backoff_until, quota_err_account, quota_err_last_msg
         get_client_fn = http_api_attr("get_gemini_client", _rg_attr("get_gemini_client", get_gemini_client))
         init_client_fn = http_api_attr("initialize_client", _rg_attr("initialize_client", initialize_client))
         fetch_quota_fn = http_api_attr(
@@ -139,6 +146,22 @@ def build_quota_handler(
                 status_code=503,
             )
 
+        def _error_backoff_response() -> JSONResponse:
+            cached = _matching_cached_data()
+            if cached is not None:
+                return JSONResponse(
+                    {"ok": True, "data": cached, "error": None, "cached": True, "stale": True},
+                    status_code=200,
+                )
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "data": None,
+                    "error": quota_err_last_msg or "Upstream quota probe backing off after transient error.",
+                },
+                status_code=503,
+            )
+
         if is_rl_fn(limiter, get_client_fn, init_client_fn):
             return _shielded_response()
 
@@ -150,6 +173,8 @@ def build_quota_handler(
                     {"ok": True, "data": cached_now, "error": None, "cached": True},
                     status_code=200,
                 )
+        if not force_refresh and ttl > 0 and quota_err_account == account_key and now < quota_err_backoff_until:
+            return _error_backoff_response()
 
         async with quota_lock:
             account_key = acct_fn()
@@ -163,6 +188,8 @@ def build_quota_handler(
                         {"ok": True, "data": cached_locked, "error": None, "cached": True},
                         status_code=200,
                     )
+            if not force_refresh and ttl > 0 and quota_err_account == account_key and now < quota_err_backoff_until:
+                return _error_backoff_response()
 
             accepts_wait_on_cooldown = False
             with suppress(TypeError, ValueError):
@@ -182,6 +209,10 @@ def build_quota_handler(
                 quota_cached_data = res.data
                 quota_cached_at = time.monotonic()
                 quota_cached_account = acct_fn()
+                quota_err_failures = 0
+                quota_err_backoff_until = 0.0
+                quota_err_account = None
+                quota_err_last_msg = None
                 rg = _rg_mod()
                 if rg is not None:
                     rg._latest_quota_snapshot = res.data
@@ -206,8 +237,21 @@ def build_quota_handler(
                     status_code=200,
                 )
 
+            err_msg = res.error.message if res.error else None
+            if ttl > 0:
+                if quota_err_account != account_key:
+                    quota_err_failures = 0
+                quota_err_failures += 1
+                quota_err_account = account_key
+                quota_err_last_msg = err_msg
+                delay = min(
+                    _QUOTA_ERROR_BACKOFF_MAX_SECONDS,
+                    _QUOTA_ERROR_BACKOFF_BASE_SECONDS * (2 ** (quota_err_failures - 1)),
+                )
+                quota_err_backoff_until = time.monotonic() + delay
+
             return JSONResponse(
-                {"ok": False, "data": res.data, "error": res.error.message if res.error else None},
+                {"ok": False, "data": res.data, "error": err_msg},
                 status_code=503,
             )
 

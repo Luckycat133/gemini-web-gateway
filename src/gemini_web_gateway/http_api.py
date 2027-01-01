@@ -31,6 +31,7 @@ from gemini_web_core.constants import (
     is_generation_failure_reply as is_generation_failure_reply,
     is_research_refusal_reply as is_research_refusal_reply,
 )
+from gemini_web_core.domain import CleanupState
 from gemini_web_core.infrastructure.account_identity import (
     current_account_key as current_account_key,
 )
@@ -196,9 +197,55 @@ logger = logging.getLogger(__name__)
 
 
 def _format_exc(exc: BaseException) -> str:
-    detail = str(exc).strip()
+    detail = " ".join(str(exc).split())[:240]
     name = type(exc).__name__
     return f"{name}: {detail}" if detail else name
+
+
+def _reap_orphaned_active_pins(
+    store: StickyChatStore,
+    *,
+    cleanup_manager: Any = None,
+    schedule_fn: Any = None,
+) -> int:
+    """Release orphaned `http_api:active` retained pins left behind by prior gateway restarts."""
+    if cleanup_manager is None:
+        with suppress(Exception):
+            from gemini_web_core import client_wrapper
+
+            cleanup_manager = getattr(client_wrapper, "_cleanup_manager", None)
+    list_obs = getattr(cleanup_manager, "list_cleanup_observations", None)
+    if not callable(list_obs):
+        return 0
+    try:
+        observations = list_obs()
+    except Exception:
+        return 0
+    if not isinstance(observations, dict):
+        return 0
+    sched = schedule_fn or schedule_remote_chat_cleanup
+    reaped = 0
+    for obs in observations.values():
+        cid = getattr(obs, "upstream_chat_id", None)
+        if (
+            getattr(obs, "state", None) == CleanupState.RETAINED
+            and getattr(obs, "source", None) == "http_api:active"
+            and isinstance(cid, str)
+            and cid
+            and not store._cid_protected(cid)
+        ):
+            with suppress(Exception):
+                sched(
+                    cid,
+                    retain_chat=False,
+                    delete_after_seconds=0,
+                    source="http_api:startup_reap",
+                    reschedule_pending=True,
+                )
+                reaped += 1
+    if reaped:
+        logger.info("Reaped %d orphaned http_api:active retained chat pin(s) on startup.", reaped)
+    return reaped
 
 
 def _get_client_manager() -> object | None:
@@ -252,6 +299,8 @@ def create_app() -> Starlette:
         try:
             await initialize_client()
             with suppress(Exception):
+                await asyncio.to_thread(_reap_orphaned_active_pins, store)
+            with suppress(Exception):
                 await cleanup_due_remote_chats()
             logger.info("Gemini Web client warmup complete.")
         except asyncio.CancelledError:
@@ -274,10 +323,14 @@ def create_app() -> Starlette:
         await asyncio.wait_for(_call_cleanup_due_remote_chats(allow_init=False), timeout=45.0)
 
     async def _sweep_loop(interval: float) -> None:
+        cleanup_failures = 0
+        cleanup_skip_ticks = 0
         await asyncio.sleep(min(5.0, interval))
         try:
             await _cleanup_if_due()
         except Exception as exc:  # noqa: BLE001
+            cleanup_failures += 1
+            cleanup_skip_ticks = 1
             logger.warning("Initial cleanup sweep failed: %s", _format_exc(exc))
         while True:
             await asyncio.sleep(interval)
@@ -286,9 +339,24 @@ def create_app() -> Starlette:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Sticky store prune failed: %s", _format_exc(exc))
             try:
-                await _cleanup_if_due()
+                await asyncio.to_thread(_prune_stale_media, media_dir)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Cleanup sweep failed: %s", _format_exc(exc))
+                logger.warning("Stale media prune failed: %s", _format_exc(exc))
+            if cleanup_skip_ticks > 0:
+                cleanup_skip_ticks -= 1
+            else:
+                try:
+                    await _cleanup_if_due()
+                    cleanup_failures = 0
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_failures += 1
+                    cleanup_skip_ticks = min(8, 2 ** min(cleanup_failures - 1, 3))
+                    logger.warning(
+                        "Cleanup sweep failed (failures=%d next_skip_ticks=%d): %s",
+                        cleanup_failures,
+                        cleanup_skip_ticks,
+                        _format_exc(exc),
+                    )
             if not os.environ.get("PYTEST_CURRENT_TEST"):
                 try:
                     from .cli import rotate_gateway_log_if_needed
@@ -303,6 +371,8 @@ def create_app() -> Starlette:
         sweep_task: asyncio.Task[None] | None = None
         approval_task: asyncio.Task[None] | None = None
         register_active_request_probe(lambda: (snap := limiter.snapshot())["active"] > 0 or snap["queued"] > 0)
+        with suppress(Exception):
+            await asyncio.to_thread(_prune_stale_media, media_dir)
         if os.environ.get("GEMINI_API_SKIP_WARMUP") != "1":
             warmup_task = asyncio.create_task(_warmup_client())
             if web_task_approvals_enabled():

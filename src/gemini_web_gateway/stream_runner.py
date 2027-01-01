@@ -141,6 +141,8 @@ async def _execute_gemini_stream(
     telemetry_state = {"recorded": False}
 
     async def run_stream_locked() -> AsyncGenerator[tuple[str, Any], None]:
+        effective_sticky_hit = sticky_hit
+        effective_cached_tokens = cached_tokens
         run = _StreamRunState(
             client=client,
             prev_cid=prev_cid,
@@ -197,11 +199,11 @@ async def _execute_gemini_stream(
                 thinking_level=thinking_level,
                 used_process_session=run.used_process_session,
                 used_temporary=run.used_temporary,
-                sticky_hit=sticky_hit,
+                sticky_hit=effective_sticky_hit,
                 tools_count=len(allowed_tools),
                 tool_calls=run.tool_calls,
                 total_input_tokens_est=total_input_tokens_est,
-                cached_tokens=cached_tokens,
+                cached_tokens=effective_cached_tokens,
                 started=run.started,
                 slot_acquired_at=run.slot_acquired_at,
                 exec_start_mono=run.exec_start_mono,
@@ -267,6 +269,8 @@ async def _execute_gemini_stream(
                         retry_delay, is_disconnected=is_disconnected
                     )
                 if retry_fresh:
+                    effective_sticky_hit = False
+                    effective_cached_tokens = 0
                     if run.fresh_prompt is None:
                         run.fresh_prompt = _serialize_fresh_prompt(effective_system, messages)
                     run.prompt_text = run.fresh_prompt
