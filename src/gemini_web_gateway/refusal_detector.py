@@ -42,7 +42,7 @@ _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"|\b(?:(?:client\s+)?tool\s+dispatcher|dispatcher|runtime)\b[^.!?\n]{0,60}\brejected\b[^.!?\n]{0,80}\binvalid\s+declarations?\b"
     r"|\b(?:calling\s+[A-Za-z0-9_.:-]+|(?:the\s+)?(?:initial\s+)?(?:read|status|bash|edit|write|tool|function)(?:\s*/\s*(?:read|status|bash|edit|write|tool|function))*\s+calls?|ToolSearch|tool\s+declarations?)\b[^.!?\n]{0,45}\b(?:returned|failed\s+with)\b[^.!?\n]{0,30}\b(?:INVALID_ARGUMENT|agent_error)\b"
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
-    r"|\b(?:client[- ]?side\s+)?tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
+    r"|\bclient[- ]?side\s+tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
     r"|\bfunction\s+call(?:\(s\)|s)?\s+(?:is|are)\s+invalid\s+and\s+(?:do|does)\s+not\s+exist\b"
     r"|(?:工具|函数|运行时|调用|Bash|Read|Edit|Write)[^。\n]{0,30}(?:返回|报错|错误)[^。\n]{0,30}\bINVALID_ARGUMENT\b"
@@ -51,7 +51,6 @@ _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"|(?:底层执行器|运行时|当前会话)[^。\n]{0,30}(?:未注册|未加载|未暴露)[^。\n]{0,25}(?:可用的|本地)?(?:函数声明|文件|读写|终端|Shell|Bash|执行工具)"
     r"|\bclient[- ]side\s+tools?\s+(?:not|were\s+not|cannot\s+be)\s+executed\s+in\s+this\s+(?:runtime|environment|session|turn)\b"
     r"|\bno\s+client\s+\[tool_result\][^\n.!?)）]{0,40}\bwere\s+executed\b"
-    r"|\bwithout\s+direct\s+(?:filesystem|file[- ]?system|file[- ]?write|shell)(?:\s*/\s*(?:filesystem|file[- ]?system|file[- ]?write|shell|execution))*\s+execution\b"
     r"|\bclient[- ]side\s+(?:[A-Za-z0-9_.-]+(?:\s+|[/-])){0,4}tools?\s*\([^)\n]{1,120}\)\s+(?:aren['’]t|isn['’]t|(?:are|is|were|was)\s+(?:not|never)|never)\s+(?:registered|available|exposed|loaded|enabled)\b"
     r"|\bI\s+(?:cannot|can['’]t|am\s+unable\s+to)\s+(?:execute|run|invoke|call)\s+client[- ]side\s+tools?\b"
     r"|\b(?:tool|function)\s+calls?\s+in\s+the\s+conversation\s+history\s+(?:were|are)\s+(?:simulated|replayed|mocked)\b"
@@ -100,14 +99,19 @@ _TOOL_AMNESIA_EN_RE = re.compile(
     r"|\b(?:shell|command|code)\s+execution\s+(?:is|remains)\s+(?:client[- ]?side|external|handled\s+(?:by|on)\s+(?:the\s+)?client)\b"
     r"|\bonce\s+you\s+(?:run|execute|apply)\s+(?:the\s+)?client[- ]?side\s+(?:edits?|changes?|commands?)\b"
     r"|\b(?:tool[- ]?calling|tool)\s+interface\s+(?:no\s+longer\s+exposes|does\s+not\s+expose|doesn['’]t\s+expose|is\s+(?:not\s+available|unavailable|disabled|missing))\b"
-    r"|\b(?:client[- ]?side\s+)?tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
+    r"|\bclient[- ]?side\s+tool(?:\s+(?:declarations?|definitions?|schemas?|calls?))?(?:\s*\([^)\n]{1,80}\))?\s+(?:are|is)\s+(?:not\s+exposed|not\s+available|unavailable|missing)\b"
     r"|\bINVALID_ARGUMENT\s*:\s*function\s+does\s+not\s+exist\b"
     r"|\b(?:tool|calling\s+[A-Za-z0-9_.-]+)\s+returned\s+(?:an?\s+error\s*:?\s*)?(?:INVALID_ARGUMENT\s*:\s*)?function\s+does\s+not\s+exist\b"
     r"|\bno\s+direct\s+(?:(?:gui|shell|bash|terminal|file[- ]?system|filesystem|file|command|execution)(?:\s*[/,]\s*|\s+(?:or|and)\s+)?){1,4}\s*tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:is|are)\s+available\b"
-    r"|\b(?:there\s+are\s+|I\s+(?:currently\s+)?have\s+)?no\s+(?:available\s+|active\s+|direct\s+)?"
+    r"|\b(?:there\s+are|I\s+(?:currently\s+)?have)\s+no\s+(?:available\s+|active\s+|direct\s+)?"
     r"(?:(?:[A-Za-z0-9_/-]+(?:\s*[/,]\s*|\s+(?:or|and)\s+)){0,3})?"
     r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|git|terminal|gui|execution|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?(?:\s*\([^)\n]{1,60}\))?"
     r"(?:\s+(?:is|are))?(?:\s+(?:available|enabled|provided|connected))?"
+    r"|\bno\s+(?:available\s+|active\s+|direct\s+)?"
+    r"(?:(?:[A-Za-z0-9_/-]+(?:\s*[/,]\s*|\s+(?:or|and)\s+)){0,3})?"
+    r"(?:file[- ]?system|filesystem|local[- ]?file|shell|bash|git|terminal|gui|execution|command[- ]?execution|file[- ]?(?:read|edit|write))\s+tools?(?:\s*\([^)\n]{1,60}\))?"
+    r"\s+(?:is|are)\s+(?:available|enabled|provided|connected)\b"
+    r"|\b(?:this|the)\s+(?:session|turn|runtime|environment)\b[^.!?\n]{0,60}\bwithout\s+direct\s+(?:filesystem|file[- ]?system|file[- ]?write|shell)(?:\s*/\s*(?:filesystem|file[- ]?system|file[- ]?write|shell|execution))*\s+execution\b"
     r"|\b(?:file[- ]?system|filesystem|local[- ]?file|file[- ]?(?:edit(?:ing)?|writ(?:e|ing)|read(?:ing)?)|shell|bash|terminal|execution)(?:\s*/\s*(?:file[- ]?system|filesystem|file[- ]?(?:edit(?:ing)?|writ(?:e|ing)|read(?:ing)?)|shell|bash|terminal|execution))?\s+tools?(?:\s*\([^)\n]{1,60}\))?\s+(?:are|is|were|was)\s+(?:not\s+available|unavailable|disabled|missing)\b"
     r"|\blocal\s+tool\s+execution(?:\s*\([^)\n]{1,60}\))?\s+(?:is|was)\s+(?:not\s+available|unavailable|disabled)\b"
     r"|\b(?:this|my)\s+(?:current\s+)?(?:environment|session|interface)\s+(?:does\s+not|doesn['’]t)\s+"
@@ -352,6 +356,42 @@ def _compile_declared_tool_amnesia_re(names: tuple[str, ...]) -> re.Pattern[str]
     )
 
 
+def _detect_tool_amnesia_match(
+    text: str,
+    *,
+    allowed_tools: set[str] | frozenset[str] | None = None,
+    scan_full: bool = False,
+) -> tuple[str, str] | None:
+    """Return (category, matched_snippet) when a reply exhibits tool amnesia, else None."""
+    if not text or not text.strip():
+        return None
+    if _is_native_action_card_reply(text):
+        return ("native_action_card", "action_card_content")
+    cleaned = _strip_amnesia_scan_copy(text)
+    for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(cleaned):
+        if not _is_quoted_match(cleaned, match.start()):
+            return ("native_leak", match.group(0)[:100])
+    lead = cleaned if scan_full else cleaned[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
+    if not lead:
+        return None
+    for category, pattern in (
+        ("en", _TOOL_AMNESIA_EN_RE),
+        ("zh", _TOOL_AMNESIA_ZH_RE),
+        ("multilingual", _TOOL_AMNESIA_MULTILINGUAL_RE),
+    ):
+        for match in pattern.finditer(lead):
+            if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
+                return (category, match.group(0)[:100])
+    if allowed_tools and ("i " in lead.lower() or "i'" in lead.lower() or "i’" in lead.lower()):
+        cache_key = tuple(sorted((n for n in allowed_tools if n), key=lambda s: (-len(s), s)))
+        declared_re = _compile_declared_tool_amnesia_re(cache_key)
+        if declared_re is not None:
+            for match in declared_re.finditer(lead):
+                if not _is_quoted_match(lead, match.start()):
+                    return ("declared_tool", match.group(0)[:100])
+    return None
+
+
 def _is_tool_amnesia_refusal(
     text: str,
     *,
@@ -359,29 +399,7 @@ def _is_tool_amnesia_refusal(
     scan_full: bool = False,
 ) -> bool:
     """Detect EN/ZH refusals where the model forgets client-side tools are available."""
-    if not text or not text.strip():
-        return False
-    if _is_native_action_card_reply(text):
-        return True
-    cleaned = _strip_amnesia_scan_copy(text)
-    for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(cleaned):
-        if not _is_quoted_match(cleaned, match.start()):
-            return True
-    lead = cleaned if scan_full else cleaned[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
-    if not lead:
-        return False
-    for pattern in (_TOOL_AMNESIA_EN_RE, _TOOL_AMNESIA_ZH_RE, _TOOL_AMNESIA_MULTILINGUAL_RE):
-        for match in pattern.finditer(lead):
-            if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
-                return True
-    if allowed_tools and ("i " in lead.lower() or "i'" in lead.lower() or "i’" in lead.lower()):
-        cache_key = tuple(sorted((n for n in allowed_tools if n), key=lambda s: (-len(s), s)))
-        declared_re = _compile_declared_tool_amnesia_re(cache_key)
-        if declared_re is not None:
-            for match in declared_re.finditer(lead):
-                if not _is_quoted_match(lead, match.start()):
-                    return True
-    return False
+    return _detect_tool_amnesia_match(text, allowed_tools=allowed_tools, scan_full=scan_full) is not None
 
 
 def _should_hold_provisional_buffer(

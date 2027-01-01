@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Set as AbstractSet
 from contextlib import nullcontext, suppress
 import inspect
@@ -389,6 +390,7 @@ async def consume_upstream_stream(
     reset_pre_emission_state_cb: Callable[[], None],
     handle_tag_events_cb: Callable[..., list[tuple[str, Any]]],
     is_tool_amnesia_refusal_fn: Callable[..., bool],
+    get_stream_flags_cb: Callable[[], tuple[bool, bool, str | None]] | None = None,
 ) -> AsyncIterator[tuple[str, Any]]:
     state: dict[str, Any] = {
         "final_response": None,
@@ -454,11 +456,19 @@ async def consume_upstream_stream(
                 if text_piece:
                     prev_tools = len(tool_calls)
                     for ev in handle_tag_events_cb(tag_filter.feed(text_piece), check_hold=True):
-                        if ev[0] == "tool_use":
+                        if ev[0] in ("text", "thinking", "tool_use"):
                             state["downstream_emitted"] = True
+                            state["provisional_mode"] = False
                         yield ev
+                    if get_stream_flags_cb is not None:
+                        p_mode, d_emit, post_err = get_stream_flags_cb()
+                        state["provisional_mode"] = p_mode
+                        state["downstream_emitted"] = d_emit
+                        if post_err is not None:
+                            state["post_emission_failure_reason"] = post_err
                     if len(tool_calls) > prev_tools:
                         state["downstream_emitted"] = True
+                        state["provisional_mode"] = False
                 if (
                     state["provisional_mode"]
                     and allowed_tools
@@ -484,10 +494,12 @@ async def consume_upstream_stream(
                 close_fn = getattr(upstream_iter, "aclose", None)
                 if callable(close_fn):
                     with suppress(Exception):
-                        await close_fn()
+                        await asyncio.wait_for(close_fn(), timeout=2.0)
     state["ps_last_text"] = ps_last_text
     state["ps_suppress_failures"] = ps_suppress_failures
     state["early_aborted_tool_amnesia"] = early_aborted_tool_amnesia
+    state["tag_filter"] = tag_filter
+    state["text_acc"] = text_acc
     yield ("__stream_state__", state)
 
 
@@ -524,7 +536,7 @@ async def evaluate_post_stream_sticky_state(
             post_emission_failure_reason,
         )
         await discard_chat_fn(active_chat, final_response)
-        return [], [], prev_cid, existing_meta
+        return [], [], None, None
     if use_ps:
         limiter.note_process_session_success(model)
         if model in serialized_ps_models and not os.environ.get("PYTEST_CURRENT_TEST"):

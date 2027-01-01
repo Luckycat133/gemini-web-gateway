@@ -201,9 +201,28 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_gateway_logging(log_level: str) -> None:
+    """Install timestamped stderr logging for gateway/core loggers if root has no handlers."""
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    level_name = str(log_level or "info").strip().upper()
+    level = getattr(logging, level_name, logging.INFO)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    root.addHandler(handler)
+    root.setLevel(level)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     _validate_port(args.port)
+    _configure_gateway_logging(args.log_level)
     rotate_gateway_log_if_needed()
     load_mcp_env_defaults()
     # Always run a fresh bootstrap + abuse_status check on long-lived gateway startup.

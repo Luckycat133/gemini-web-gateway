@@ -57,7 +57,7 @@ def _sticky_idle_ttl() -> float:
         parsed = float(raw)
     except ValueError:
         return _STICKY_IDLE_TTL_SECONDS
-    return parsed if parsed > 0 else _STICKY_IDLE_TTL_SECONDS
+    return parsed if math.isfinite(parsed) and parsed > 0 else _STICKY_IDLE_TTL_SECONDS
 
 
 def _sweep_interval() -> float:
@@ -67,6 +67,8 @@ def _sweep_interval() -> float:
     try:
         parsed = float(raw)
     except ValueError:
+        return _SWEEP_INTERVAL_SECONDS
+    if not math.isfinite(parsed):
         return _SWEEP_INTERVAL_SECONDS
     return parsed if parsed > 0 else 0.0
 

@@ -494,18 +494,26 @@ async def _execute_gemini_stream(
                                         reset_pre_emission_state_cb=_reset_pre_emission_state,
                                         handle_tag_events_cb=_handle_tag_events,
                                         is_tool_amnesia_refusal_fn=_is_tool_amnesia_refusal,
+                                        get_stream_flags_cb=lambda: (
+                                            provisional_mode,
+                                            downstream_emitted,
+                                            post_emission_failure_reason,
+                                        ),
                                     ):
                                         if ev_kind == "__stream_state__":
                                             stream_state = ev_payload
                                         else:
-                                            if ev_kind in ("thinking", "tool_use"):
+                                            if ev_kind in ("text", "thinking", "tool_use"):
                                                 downstream_emitted = True
+                                                provisional_mode = False
                                             yield (ev_kind, ev_payload)
                                     final_response = stream_state.get("final_response")
                                     provisional_mode = bool(stream_state.get("provisional_mode", provisional_mode))
                                     downstream_emitted = bool(stream_state.get("downstream_emitted", downstream_emitted))
                                     post_emission_failure_reason = stream_state.get("post_emission_failure_reason")
                                     early_aborted_tool_amnesia = bool(stream_state.get("early_aborted_tool_amnesia", False))
+                                    tag_filter = stream_state.get("tag_filter", tag_filter)
+                                    text_acc = stream_state.get("text_acc", text_acc)
                                     if not early_aborted_tool_amnesia:
                                         for ev in _handle_tag_events(tag_filter.finalize(), check_hold=False):
                                             yield ev
@@ -677,7 +685,7 @@ async def _execute_gemini_stream(
                                         retry_fresh = applied["retry_fresh"]
                     finally:
                         if ctx_temp_dir is not None:
-                            shutil.rmtree(ctx_temp_dir, ignore_errors=True)
+                            await asyncio.to_thread(shutil.rmtree, ctx_temp_dir, True)
 
                 if not retry_requested:
                     break

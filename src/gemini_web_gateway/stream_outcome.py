@@ -24,8 +24,8 @@ from .protocol import (
 )
 from .stream_filter import (
     _StreamTagFilter,
+    _detect_tool_amnesia_match,
     _is_retryable_canned_refusal,
-    _is_tool_amnesia_refusal,
     _is_transient_generation_failure,
     _is_truncated_unclosed_tool_call,
 )
@@ -83,6 +83,11 @@ def evaluate_completed_attempt_failure(
         and not downstream_emitted
         and _is_truncated_unclosed_tool_call(candidate_visible)
     )
+    amnesia_match = (
+        _detect_tool_amnesia_match(candidate_visible, allowed_tools=allowed_tools)
+        if bool(allowed_tools) and not tool_calls and not saved_images and not downstream_emitted
+        else None
+    )
     is_tool_amnesia = (
         bool(allowed_tools)
         and not tool_calls
@@ -91,7 +96,7 @@ def evaluate_completed_attempt_failure(
         and (
             require_tool_call
             or early_aborted_tool_amnesia
-            or _is_tool_amnesia_refusal(candidate_visible, allowed_tools=allowed_tools)
+            or amnesia_match is not None
         )
     )
     is_canned_refusal = _is_retryable_canned_refusal(candidate_visible) or is_tool_amnesia
@@ -177,14 +182,20 @@ def evaluate_completed_attempt_failure(
             retry_delay = float(limiter.note_canned_refusal(next_attempt))
         else:
             retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else (1.5 if next_attempt == 1 else 2.5)
+        matched_desc = (
+            f"{amnesia_match[0]}:{amnesia_match[1]!r}"
+            if amnesia_match is not None
+            else ("require_tool_call" if require_tool_call and refusal_kind == "tool_amnesia" else refusal_kind)
+        )
         logger.warning(
-            "Retrying %s fresh attempt=%d/%d backoff=%.1fs endpoint=%s model=%s reason=%r",
+            "Retrying %s fresh attempt=%d/%d backoff=%.1fs endpoint=%s model=%s matched=%s reason=%r",
             refusal_kind,
             next_attempt,
             max_refusal_retries,
             retry_delay,
             endpoint,
             model,
+            matched_desc,
             candidate_visible[:80].replace("\n", " "),
         )
         return CompletedFailureDecision(
