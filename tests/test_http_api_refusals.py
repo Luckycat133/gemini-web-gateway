@@ -397,7 +397,7 @@ def test_long_tool_amnesia_refusal_zh_exhaustion_no_cooldown_and_no_tools_passth
     monkeypatch.setattr(http_api, "delete_remote_chat", AsyncMock(return_value=True))
 
     with TestClient(http_api.create_app()) as tc:
-        # 1. With tools enabled: 3 consecutive ZH tool-amnesia refusals -> 502, no 120s cooldown.
+        # 1. With tools enabled: 4 consecutive ZH tool-amnesia refusals (1 + 3 retries) -> 502, no 120s cooldown.
         r_fail = tc.post(
             "/v1/messages",
             json={
@@ -408,7 +408,7 @@ def test_long_tool_amnesia_refusal_zh_exhaustion_no_cooldown_and_no_tools_passth
             },
         )
         assert r_fail.status_code == 502
-        assert attempts == 3
+        assert attempts == 4
         assert limiter.is_process_session_cooling_down("neon") is False
 
         # 2. Without tools: same >160-char EN refusal is legitimate and must pass through as 200 OK (1 attempt).

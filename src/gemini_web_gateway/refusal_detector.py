@@ -122,8 +122,13 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
         for t in lower_tools
         for k in ("webfetch", "websearch", "search", "fetch", "curl", "browser", "http")
     )
+    has_read = has_shell or any(
+        k in t
+        for t in lower_tools
+        for k in ("read", "glob", "grep", "find", "view", "cat", "file", "fs", "list_dir", "list_files")
+    )
     if mentions_read_or_fs and mentions_web:
-        return has_web
+        return has_web or ("本地核对" in snippet and has_read)
     permitted = False
     if mentions_shell:
         permitted = permitted or has_shell

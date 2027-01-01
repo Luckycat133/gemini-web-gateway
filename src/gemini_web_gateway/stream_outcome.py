@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -44,9 +45,24 @@ class CompletedFailureDecision:
     retry_delay: float
 
 
-def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
+_TOOL_AMNESIA_BACKOFF_SECONDS: tuple[float, ...] = (0.5, 1.0, 1.5)
+_TOOL_AMNESIA_MIN_REMAINING_BUDGET_S = 15.0
+_TOOL_AMNESIA_RETRY_ANCHOR_RE = re.compile(
+    r"\n\n\[Protocol Reminder(?:\s*\(Retry[^\]\n]*\))?:[^\]]*Available client tools:[^\]]*\]"
+)
+
+
+def format_tool_amnesia_retry_anchor(allowed_tools: set[str], *, attempt: int = 1) -> str:
     """Short corrective anchor appended to fresh retry prompts after tool amnesia."""
     names = ", ".join(sorted(allowed_tools))
+    if attempt >= 2:
+        return (
+            "\n\n[Protocol Reminder (Retry — Prior Draft Rejected): The host runner rejected your "
+            "prior draft for refusing without calling an available tool. Do NOT call native "
+            "declarations (default_api:*,google:*,notebooklm:*,retriever:*) or claim missing access. "
+            'Output ONLY plain-text <tool_call>{"name":"...","arguments":{...}}</tool_call> and stop. '
+            f"Available client tools: {names}.]"
+        )
     return (
         "\n\n[Protocol Reminder: Do NOT invoke native/built-in function declarations "
         "(default_api:*,google:*,notebooklm:*,retriever:*). Your reply is parsed externally by the "
@@ -54,6 +70,12 @@ def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
         "Gemini Apps Activity: emit `<tool_call>{\"name\":\"...\",\"arguments\":{}}</tool_call>`. "
         f"Available client tools: {names}.]"
     )
+
+
+def apply_tool_amnesia_retry_anchor(prompt: str, allowed_tools: set[str], *, attempt: int = 1) -> str:
+    """Append or cleanly replace the tool-amnesia retry anchor on an attempt prompt."""
+    cleaned = _TOOL_AMNESIA_RETRY_ANCHOR_RE.sub("", prompt)
+    return cleaned + format_tool_amnesia_retry_anchor(allowed_tools, attempt=attempt)
 
 
 def evaluate_completed_attempt_failure(
@@ -177,12 +199,36 @@ def evaluate_completed_attempt_failure(
             retry_reason=retry_reason,
             retry_delay=retry_delay,
         )
-    max_refusal_retries = 2 if is_tool_amnesia else 3
+    max_refusal_retries = 3
     if (can_retry_ps or can_retry_tool_amnesia) and is_canned_refusal and canned_refusal_retries < max_refusal_retries:
         next_attempt = canned_refusal_retries + 1
         refusal_kind = "tool_amnesia" if is_tool_amnesia else "canned_refusal"
+        budget_origin = slot_acquired_at or started
+        retry_budget = retry_budget_fn(upstream_timeout)
+        remaining_budget = retry_budget - (time.monotonic() - budget_origin) if budget_origin > 0 else retry_budget
+        if (
+            refusal_kind == "tool_amnesia"
+            and budget_origin > 0
+            and retry_budget > 0
+            and remaining_budget < _TOOL_AMNESIA_MIN_REMAINING_BUDGET_S
+        ):
+            logger.warning(
+                "Stopping tool_amnesia retries due to low remaining budget endpoint=%s model=%s attempt=%d/%d remaining_s=%.1f",
+                endpoint,
+                model,
+                canned_refusal_retries,
+                max_refusal_retries,
+                remaining_budget,
+            )
+            raise _ChatUpstreamError(candidate_visible, completed_failure=True)
         if refusal_kind == "canned_refusal" and hasattr(limiter, "note_canned_refusal"):
             retry_delay = float(limiter.note_canned_refusal(next_attempt))
+        elif refusal_kind == "tool_amnesia":
+            retry_delay = (
+                0.0
+                if os.environ.get("PYTEST_CURRENT_TEST")
+                else _TOOL_AMNESIA_BACKOFF_SECONDS[min(next_attempt - 1, len(_TOOL_AMNESIA_BACKOFF_SECONDS) - 1)]
+            )
         else:
             retry_delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else (1.5 if next_attempt == 1 else 2.5)
         matched_desc = (

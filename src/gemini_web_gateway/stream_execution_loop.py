@@ -39,13 +39,14 @@ from .stream_filter import (
     _is_transient_generation_failure,
 )
 from .stream_helpers import (
+    apply_tool_amnesia_retry_anchor,
     build_upstream_stream,
     collect_cleanup_targets,
-    format_tool_amnesia_retry_anchor,
     prepare_attempt_prompt_and_attachments,
     record_and_log_outcome,
     update_ps_last_text,
 )
+from .stream_runner_consume import _has_unquoted_tool_call_marker
 from .telemetry import GatewayTelemetry, RequestRecord
 import time
 
@@ -78,6 +79,7 @@ async def prepare_execution_attempt_inputs(
     attach_msgs: list[Any],
     last_retry_reason: str | None,
     resolve_hook: Callable[[str, Any], Any],
+    retry_attempt: int = 1,
 ) -> tuple[str, list[Any], bool, Path | None]:
     """Materialize attempt prompt/attachments and append tool-amnesia anchor when retrying."""
     attempt_prompt, file_paths, used_spilled_file, ctx_temp_dir = await prepare_attempt_prompt_and_attachments(
@@ -93,9 +95,7 @@ async def prepare_execution_attempt_inputs(
         materialize_fn=resolve_hook("_materialize_attachments", _materialize_attachments),
     )
     if last_retry_reason == "tool_amnesia" and allowed_tools:
-        anchor = format_tool_amnesia_retry_anchor(allowed_tools)
-        if anchor not in attempt_prompt:
-            attempt_prompt += anchor
+        attempt_prompt = apply_tool_amnesia_retry_anchor(attempt_prompt, allowed_tools, attempt=retry_attempt)
     return attempt_prompt, file_paths, used_spilled_file, ctx_temp_dir
 
 
@@ -273,11 +273,9 @@ async def consume_execution_chunks(
                     and allow_early_abort
                     and not attempt_state.tag_filter.has_pending_tool_call()
                 ):
-                    raw_lower = attempt_state.text_acc.text.lower()
                     provisional_text = "".join(attempt_state.visible_text_parts)
                     if (
-                        "<tool_call" not in raw_lower
-                        and "[tool_call" not in raw_lower
+                        not _has_unquoted_tool_call_marker(attempt_state.text_acc.text)
                         and _is_tool_amnesia_refusal(provisional_text, allowed_tools=allowed_tools)
                     ):
                         early_aborted_tool_amnesia = True

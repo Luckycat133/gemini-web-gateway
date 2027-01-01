@@ -186,6 +186,7 @@ async def run_locked_stream_execution(
                             temp_dir=temp_dir,
                             attach_msgs=attach_msgs,
                             last_retry_reason=exec_state.last_retry_reason,
+                            retry_attempt=exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count,
                             resolve_hook=resolve_hook,
                         )
                     )
@@ -242,7 +243,7 @@ async def run_locked_stream_execution(
                             try:
                                 allow_early_abort = (
                                     exec_state.canned_refusal_retries + exec_state.tool_amnesia_retry_count
-                                ) < 2
+                                ) < 3
                                 early_aborted_tool_amnesia = False
                                 async for ev_kind, ev_payload in consume_execution_chunks(
                                     upstream_iter=upstream_iter,

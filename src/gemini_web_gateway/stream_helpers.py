@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .stream_outcome import (
     CompletedFailureDecision,
+    apply_tool_amnesia_retry_anchor,
     build_assistant_blocks,
     build_done_payload,
     collect_cleanup_targets,
@@ -26,6 +27,7 @@ from .stream_prompt_prep import (
 
 __all__ = [
     "CompletedFailureDecision",
+    "apply_tool_amnesia_retry_anchor",
     "build_assistant_blocks",
     "build_done_payload",
     "build_upstream_stream",

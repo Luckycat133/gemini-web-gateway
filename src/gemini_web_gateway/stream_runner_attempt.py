@@ -31,9 +31,9 @@ from .stream_filter import (
     _is_tool_amnesia_refusal,
 )
 from .stream_helpers import (
+    apply_tool_amnesia_retry_anchor,
     build_upstream_stream,
     evaluate_completed_attempt_failure,
-    format_tool_amnesia_retry_anchor,
     prepare_attempt_prompt_and_attachments,
 )
 from .stream_runner_events import (
@@ -184,9 +184,9 @@ async def execute_single_stream_attempt(
                 attach_msgs=run.attach_msgs,
             )
             if run.last_retry_reason == "tool_amnesia" and allowed_tools:
-                anchor = format_tool_amnesia_retry_anchor(allowed_tools)
-                if anchor not in attempt_prompt:
-                    attempt_prompt += anchor
+                attempt_prompt = apply_tool_amnesia_retry_anchor(
+                    attempt_prompt, allowed_tools, attempt=run.canned_refusal_retries
+                )
 
             async with store.acquire_cid_lock(run.prev_cid, is_disconnected=is_disconnected):
                 store.require_verified_previous_turn(cleanup_lease.owner, run.prev_cid)

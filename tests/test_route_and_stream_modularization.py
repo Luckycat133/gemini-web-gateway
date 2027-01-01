@@ -471,7 +471,7 @@ def test_refusal_retry_budget_combines_canned_and_tool_amnesia() -> None:
 
     src = inspect.getsource(stream_execution.run_locked_stream_execution)
     compact = re.sub(r"\s+", "", src)
-    assert "(exec_state.canned_refusal_retries+exec_state.tool_amnesia_retry_count)<2" in compact
+    assert "(exec_state.canned_refusal_retries+exec_state.tool_amnesia_retry_count)<3" in compact
     assert (
         "canned_refusal_retries=exec_state.canned_refusal_retries+exec_state.tool_amnesia_retry_count,"
         in compact

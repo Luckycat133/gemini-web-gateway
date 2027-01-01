@@ -282,6 +282,7 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
             if (
                 self._allowed_tools
                 and not self._in_code_fence
+                and not self._is_in_inline_code()
                 and (lower.startswith("</tool_call>") or lower.startswith("[/tool_call]"))
             ):
                 if self._last_was_stripped_tag:
@@ -290,14 +291,19 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
                     self._buf = self._buf[max(1, consumed) :]
                     continue
 
-            if self._allowed_tools and not self._in_code_fence and lower.startswith("<stop_after_tool_use>"):
+            if (
+                self._allowed_tools
+                and not self._in_code_fence
+                and not self._is_in_inline_code()
+                and lower.startswith("<stop_after_tool_use>")
+            ):
                 if self._last_was_stripped_tag:
                     consumed = self._skip_surrounding_blank_lines(len("<stop_after_tool_use>"))
                     self._pending_ws = ""
                     self._buf = self._buf[max(1, consumed) :]
                     continue
 
-            if self._allowed_tools and not self._in_code_fence and self._buf.startswith("{"):
+            if self._allowed_tools and not self._in_code_fence and not self._is_in_inline_code() and self._buf.startswith("{"):
                 consumed, parsed_events = self._consume_orphan_tool_call(final=final)
                 if consumed is None:
                     break
@@ -313,6 +319,7 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
             if (
                 self._allowed_tools
                 and not self._in_code_fence
+                and not self._is_in_inline_code()
                 and (lower.startswith("<tool_call") or lower.startswith("[tool_call"))
             ):
                 is_bracket = lower.startswith("[")
@@ -394,6 +401,23 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
         """Return True when the next character in _buf starts a line (after BOF or newline + spaces/tabs)."""
         return not self._line_buf.strip(" \t")
 
+    def _is_in_inline_code(self) -> bool:
+        """Return True when the current line prefix has an unclosed inline backtick code span."""
+        if "`" not in self._line_buf:
+            return False
+        i, n, open_ticks = 0, len(self._line_buf), 0
+        while i < n:
+            if self._line_buf[i] == "`":
+                j = i
+                while j < n and self._line_buf[j] == "`":
+                    j += 1
+                run = j - i
+                open_ticks = run if open_ticks == 0 else (0 if run == open_ticks else open_ticks)
+                i = j
+            else:
+                i += 1
+        return open_ticks > 0
+
     def _is_possible_tag_prefix(self, lower: str) -> bool:
         ui_prefixes = (
             []
@@ -402,7 +426,7 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
         )
         prefixes = (
             [*ui_prefixes, "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]", "<stop_after_tool_use>"]
-            if self._allowed_tools
+            if self._allowed_tools and not self._is_in_inline_code()
             else ui_prefixes
         )
         if any(target.startswith(lower) for target in prefixes):

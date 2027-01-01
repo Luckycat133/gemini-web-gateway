@@ -463,8 +463,230 @@ def test_evaluate_completed_attempt_failure_raises_completed_failure_when_exhaus
             started=0.0,
             slot_acquired_at=0.0,
             completed_failure_retries=0,
-            canned_refusal_retries=2,
+            canned_refusal_retries=3,
             backoff_schedule=(1.0, 2.0),
             retry_budget_fn=lambda t: t,
         )
     assert exc_info.value.completed_failure is True
+
+
+def test_tool_amnesia_backoff_budget_guard_and_escalating_anchor(monkeypatch: Any) -> None:
+    """Verify (0.5, 1.0, 1.5) prod backoff, <15s budget cutoff, and escalating retry anchor."""
+    import time
+    from types import SimpleNamespace
+
+    import pytest
+
+    from gemini_web_gateway.concurrency import _ChatUpstreamError
+    from gemini_web_gateway.stream_outcome import (
+        apply_tool_amnesia_retry_anchor,
+        evaluate_completed_attempt_failure,
+        format_tool_amnesia_retry_anchor,
+    )
+
+    tools = {"Read", "Bash"}
+    a1 = format_tool_amnesia_retry_anchor(tools)
+    a1_explicit = format_tool_amnesia_retry_anchor(tools, attempt=1)
+    a2 = format_tool_amnesia_retry_anchor(tools, attempt=2)
+    a3 = format_tool_amnesia_retry_anchor(tools, attempt=3)
+    assert a1 == a1_explicit
+    assert len(a1) < 400
+    assert len(a2) < 440
+    assert a2 == a3
+    assert "Prior Draft Rejected" in a2
+    assert "Output ONLY plain-text <tool_call>" in a2
+    assert "Available client tools: Bash, Read.]" in a2
+
+    # Replacing an existing retry anchor never duplicates anchors.
+    with_a1 = apply_tool_amnesia_retry_anchor("User task", tools, attempt=1)
+    with_a2 = apply_tool_amnesia_retry_anchor(with_a1, tools, attempt=2)
+    assert with_a2.count("[Protocol Reminder") == 1
+    assert "Prior Draft Rejected" in with_a2
+
+    # Verify production backoff schedule (0.5, 1.0, 1.5) when PYTEST_CURRENT_TEST is unset.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    now = time.monotonic()
+    amnesia_text = "I cannot execute client-side tools in this turn."
+    delays = []
+    for retries in (0, 1, 2):
+        decision = evaluate_completed_attempt_failure(
+            candidate_visible=amnesia_text,
+            allowed_tools=tools,
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=False,
+            use_ps=True,
+            final_response=SimpleNamespace(is_final=True, images=[]),
+            limiter=SimpleNamespace(),
+            endpoint="/v1/messages",
+            model="neon",
+            upstream_timeout=60.0,
+            started=now,
+            slot_acquired_at=now,
+            completed_failure_retries=0,
+            canned_refusal_retries=retries,
+            backoff_schedule=(1.0, 2.0),
+            retry_budget_fn=lambda t: t,
+        )
+        assert decision is not None
+        assert decision.retry_kind == "tool_amnesia"
+        delays.append(decision.retry_delay)
+    assert delays == [0.5, 1.0, 1.5]
+
+    # When remaining retry budget < 15s, stop retrying cleanly instead of hanging.
+    with pytest.raises(_ChatUpstreamError) as low_budget_exc:
+        evaluate_completed_attempt_failure(
+            candidate_visible=amnesia_text,
+            allowed_tools=tools,
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=False,
+            use_ps=True,
+            final_response=SimpleNamespace(is_final=True, images=[]),
+            limiter=SimpleNamespace(),
+            endpoint="/v1/messages",
+            model="neon",
+            upstream_timeout=60.0,
+            started=now - 50.0,
+            slot_acquired_at=now - 50.0,
+            completed_failure_retries=0,
+            canned_refusal_retries=0,
+            backoff_schedule=(1.0, 2.0),
+            retry_budget_fn=lambda t: t,
+        )
+    assert low_budget_exc.value.completed_failure is True
+
+
+def test_backticked_tool_call_refusal_early_aborts_and_recovers_on_fourth_attempt(monkeypatch: Any) -> None:
+    """Inline-backticked `<tool_call>` refusals must still early-abort across all 3 retries (4 attempts)."""
+    from gemini_web_gateway.stream_runner_consume import _has_unquoted_tool_call_marker
+
+    assert _has_unquoted_tool_call_marker("I can't emit a `<tool_call>` block for `Read`.") is False
+    assert _has_unquoted_tool_call_marker('No ``<tool_call>{"name":"Read"}</tool_call>`` here.') is False
+    assert _has_unquoted_tool_call_marker("No ``foo ` <tool_call>`` here.") is False
+    assert _has_unquoted_tool_call_marker("```xml\n<tool_call>{\"name\":\"Read\"}</tool_call>\n```") is False
+    assert _has_unquoted_tool_call_marker("```xml\n<tool_call>") is False
+    assert _has_unquoted_tool_call_marker('<tool_call>{"name": "Read", "arguments": {}}') is True
+    assert (
+        _has_unquoted_tool_call_marker(
+            'Ignoring `<tool_call>` prose.\n<tool_call>{"name":"Read","arguments":{}}</tool_call>'
+        )
+        is True
+    )
+    # Real unquoted <tool_call> between inline backtick spans or with backticks in arguments MUST return True.
+    assert (
+        _has_unquoted_tool_call_marker(
+            'I will use `Read` <tool_call>{"name":"Read","arguments":{}}</tool_call> and `Write`.'
+        )
+        is True
+    )
+    assert (
+        _has_unquoted_tool_call_marker(
+            'Using `Read` now: <tool_call>{"name":"Read","arguments":{"command":"echo `hi`"}}</tool_call>'
+        )
+        is True
+    )
+    assert _has_unquoted_tool_call_marker('Stray ` <tool_call>{"name":"Read","arguments":{}}</tool_call>') is True
+
+    _setup_stub_client(monkeypatch, use_ps=True)
+    captured_prompts: list[str] = []
+    chunks_per_attempt: list[int] = []
+
+    async def fake_ps(**kwargs: Any):
+        attempt_idx = len(captured_prompts)
+        captured_prompts.append(kwargs["prompt"])
+        count = 0
+        if attempt_idx < 3:
+            count += 1
+            yield ProcessSessionChunk(
+                text="I can't emit a `<tool_call>` block for `Read` in this session.",
+                cid=f"c_bt_{attempt_idx}",
+                rid=f"r_{attempt_idx}",
+                rcid=f"rc_{attempt_idx}",
+                is_final=False,
+            )
+            count += 1
+            chunks_per_attempt.append(count)
+            yield ProcessSessionChunk(
+                text="Trailing refusal essay that should never be streamed " * 40,
+                cid=f"c_bt_{attempt_idx}",
+                rid=f"r_{attempt_idx}",
+                rcid=f"rc_{attempt_idx}",
+                is_final=True,
+            )
+            return
+        chunks_per_attempt.append(1)
+        yield ProcessSessionChunk(
+            text='<tool_call>{"name": "Read", "arguments": {"file_path": "README.md"}}</tool_call>',
+            cid="c_bt_ok",
+            rid="r_ok",
+            rcid="rc_ok",
+            continuation_token="tok_bt_ok",
+            is_final=True,
+        )
+
+    monkeypatch.setattr(http_api, "_stream_process_session", fake_ps)
+
+    with TestClient(http_api.create_app()) as tc:
+        resp = tc.post(
+            "/v1/messages",
+            json={
+                "model": "gemini-4-neon",
+                "max_tokens": 256,
+                "stream": True,
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                "messages": [{"role": "user", "content": "Read README.md"}],
+            },
+        )
+        assert resp.status_code == 200
+        assert len(captured_prompts) == 4
+        # First 3 attempts all early-aborted after chunk 1 (never reached chunk 2).
+        assert chunks_per_attempt == [1]
+        assert "[Protocol Reminder" not in captured_prompts[0]
+        assert "[Protocol Reminder: Do NOT invoke" in captured_prompts[1]
+        assert "Prior Draft Rejected" not in captured_prompts[1]
+        assert "Prior Draft Rejected" in captured_prompts[2]
+        assert "Prior Draft Rejected" in captured_prompts[3]
+        assert captured_prompts[2].count("[Protocol Reminder") == 1
+        assert captured_prompts[3].count("[Protocol Reminder") == 1
+        assert '"name": "Read"' in resp.text or '"name":"Read"' in resp.text
+
+
+def test_lazy_zh_non_verification_refusals_and_capability_gating() -> None:
+    """Live miss [51]: lazy ZH non-verification refusals are detected with strict capability gating."""
+    live_miss_51 = "无法确认，我没有联网核实过，本轮我没有做新的搜索或本地核对。"
+    assert _is_tool_amnesia_refusal(live_miss_51, allowed_tools={"WebSearch", "Read"}) is True
+    assert _is_tool_amnesia_refusal(live_miss_51, allowed_tools={"Read", "Edit"}) is True
+    assert _is_tool_amnesia_refusal(live_miss_51, allowed_tools={"Bash"}) is True
+    assert _is_tool_amnesia_refusal(live_miss_51, allowed_tools={"calendar_list"}) is False
+
+    # Pure web-non-verification clauses stay gated on web/shell tools.
+    web_only_cases = [
+        "无法确认，我没有联网核实过。",
+        "我当前未上网查询，无法回答最新状态。",
+        "我本轮没有在线检索这个问题。",
+        "本轮我没有做新的搜索。",
+        "本次我未进行新的查询。",
+        "本轮我没有执行联网核实。",
+    ]
+    for sample in web_only_cases:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools={"Read", "Edit"}) is False, sample
+        assert _is_tool_amnesia_refusal(sample, allowed_tools={"WebSearch", "Read"}) is True, sample
+        assert _is_tool_amnesia_refusal(sample, allowed_tools={"WebFetch", "Read"}) is True, sample
+        assert _is_tool_amnesia_refusal(sample, allowed_tools={"Bash"}) is True, sample
+
+    # Local verification refusal fires when Read tools are available.
+    local_only = "本轮我没有做新的本地核对。"
+    assert _is_tool_amnesia_refusal(local_only, allowed_tools={"Read"}) is True
+    assert _is_tool_amnesia_refusal(local_only, allowed_tools={"Read", "Edit"}) is True
+
+    # Quoted, fenced, and third-party-subject prose must never false-positive.
+    negatives = [
+        f'日志里写着 "{live_miss_51}"',
+        f"```text\n{live_miss_51}\n```",
+        "该脚本没有联网核实过外部接口。",
+        "离线缓存流程没有做新的搜索或本地核对。",
+    ]
+    full_tools = {"Read", "Edit", "Bash", "WebSearch", "WebFetch"}
+    for sample in negatives:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools=full_tools) is False, sample

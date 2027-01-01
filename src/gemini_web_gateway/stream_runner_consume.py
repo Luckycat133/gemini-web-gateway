@@ -8,6 +8,7 @@ from contextlib import nullcontext, suppress
 import inspect
 import logging
 import os
+import re
 from typing import Any
 
 from gemini_web_core.services.cleanup_scope import observe_cleanup_frames
@@ -21,6 +22,65 @@ from .stream_filter import (
     _is_transient_generation_failure,
 )
 from .stream_helpers import update_ps_last_text
+
+_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_UNCLOSED_FENCE_RE = re.compile(r"```.*\Z", re.DOTALL)
+
+
+def _strip_inline_code_spans(text: str) -> str:
+    """Remove properly paired single-line inline backtick spans from left to right."""
+    if "`" not in text:
+        return text
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] != "`":
+            next_tick = text.find("`", i)
+            if next_tick < 0:
+                out.append(text[i:])
+                break
+            out.append(text[i:next_tick])
+            i = next_tick
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        tick_len = j - i
+        line_end = text.find("\n", j)
+        search_end = n if line_end < 0 else line_end
+        k, closed_at = j, -1
+        while k < search_end:
+            pos = text.find("`", k, search_end)
+            if pos < 0:
+                break
+            end_run = pos
+            while end_run < search_end and text[end_run] == "`":
+                end_run += 1
+            if end_run - pos == tick_len:
+                closed_at = end_run
+                break
+            k = end_run
+        if closed_at >= 0:
+            out.append(" ")
+            i = closed_at
+        else:
+            out.append(text[i:j])
+            i = j
+    return "".join(out)
+
+
+def _has_unquoted_tool_call_marker(text: str) -> bool:
+    """Return True when text contains an unquoted, unfenced <tool_call / [tool_call marker."""
+    if not text:
+        return False
+    lower = text.lower()
+    if "<tool_call" not in lower and "[tool_call" not in lower:
+        return False
+    cleaned = _FENCED_BLOCK_RE.sub(" ", text)
+    cleaned = _UNCLOSED_FENCE_RE.sub(" ", cleaned)
+    cleaned = _strip_inline_code_spans(cleaned)
+    cleaned_lower = cleaned.lower()
+    return "<tool_call" in cleaned_lower or "[tool_call" in cleaned_lower
 
 
 async def consume_upstream_stream(
@@ -143,14 +203,12 @@ async def consume_upstream_stream(
                     and allowed_tools
                     and not tool_calls
                     and not state["downstream_emitted"]
-                    and canned_refusal_retries < 2
+                    and canned_refusal_retries < 3
                     and not tag_filter.has_pending_tool_call()
                 ):
-                    raw_lower = text_acc.text.lower()
                     provisional_text = "".join(visible_text_parts)
                     if (
-                        "<tool_call" not in raw_lower
-                        and "[tool_call" not in raw_lower
+                        not _has_unquoted_tool_call_marker(text_acc.text)
                         and is_tool_amnesia_refusal_fn(
                             provisional_text,
                             allowed_tools=allowed_tools,

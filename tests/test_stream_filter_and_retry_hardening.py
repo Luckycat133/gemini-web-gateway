@@ -409,7 +409,7 @@ def test_process_session_noop_stall_exhausts_after_one_retry(monkeypatch, tmp_pa
     assert len(calls) == 2
 
 
-def test_canned_refusal_retries_up_to_3_and_tool_amnesia_exhausts_at_2() -> None:
+def test_canned_refusal_and_tool_amnesia_retry_up_to_3_and_exhaust_at_3() -> None:
     from types import SimpleNamespace
     import pytest
     from gemini_web_gateway.concurrency import _ChatUpstreamError
@@ -463,9 +463,13 @@ def test_canned_refusal_retries_up_to_3_and_tool_amnesia_exhausts_at_2() -> None
         )
     assert exc_info.value.completed_failure is True
 
-    with pytest.raises(_ChatUpstreamError) as exc_amnesia:
-        evaluate_completed_attempt_failure(
-            candidate_visible="client-side execution tools (Bash and Edit) are not registered in the active server registry (INVALID_ARGUMENT).",
+    amnesia_msg = (
+        "client-side execution tools (Bash and Edit) are not registered in the active server registry "
+        "(INVALID_ARGUMENT)."
+    )
+    for retries in (0, 1, 2):
+        decision = evaluate_completed_attempt_failure(
+            candidate_visible=amnesia_msg,
             allowed_tools={"Bash", "Edit"},
             tool_calls=[],
             saved_images=[],
@@ -479,7 +483,30 @@ def test_canned_refusal_retries_up_to_3_and_tool_amnesia_exhausts_at_2() -> None
             started=0.0,
             slot_acquired_at=0.0,
             completed_failure_retries=0,
-            canned_refusal_retries=2,
+            canned_refusal_retries=retries,
+            backoff_schedule=(1.0, 2.0),
+            retry_budget_fn=lambda t: t,
+        )
+        assert isinstance(decision, CompletedFailureDecision)
+        assert decision.retry_kind == "tool_amnesia"
+
+    with pytest.raises(_ChatUpstreamError) as exc_amnesia:
+        evaluate_completed_attempt_failure(
+            candidate_visible=amnesia_msg,
+            allowed_tools={"Bash", "Edit"},
+            tool_calls=[],
+            saved_images=[],
+            downstream_emitted=False,
+            use_ps=True,
+            final_response=final_resp,
+            limiter=limiter,
+            endpoint="/v1/messages",
+            model="neon",
+            upstream_timeout=60.0,
+            started=0.0,
+            slot_acquired_at=0.0,
+            completed_failure_retries=0,
+            canned_refusal_retries=3,
             backoff_schedule=(1.0, 2.0),
             retry_budget_fn=lambda t: t,
         )
