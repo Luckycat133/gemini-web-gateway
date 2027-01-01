@@ -412,6 +412,37 @@ def test_live_replay_zh_amnesia_edge_cases_and_capability_gating() -> None:
         assert _is_tool_amnesia_refusal(web_variant, allowed_tools={"Read", "Edit"}) is False, web_variant
         assert _is_tool_amnesia_refusal(web_variant, allowed_tools={"WebSearch", "Read"}) is True, web_variant
 
+    # Live miss COLD_IMG (attempt 3): "本机上的文件" + "无法通过...客户端工具协议".
+    cold_img = (
+        "我无法直接读取你本机上的文件（包括 /Users/demo/IMG_7438.png），"
+        "也无法通过你消息中提到的客户端工具协议去访问本地路径。"
+    )
+    assert _is_tool_amnesia_refusal(cold_img, allowed_tools={"Read"}) is True
+    assert _detect_tool_amnesia_match("我无法直接读取你本机上的文件。", allowed_tools={"Read"}) == (
+        "zh",
+        "我无法直接读取你本机上的文件",
+    )
+    assert _detect_tool_amnesia_match(
+        "也无法通过你消息中提到的客户端工具协议去访问本地路径。",
+        allowed_tools={"Read"},
+    ) == ("native_leak", "无法通过你消息中提到的客户端工具协议")
+    assert _is_tool_amnesia_refusal(f'日志写着 "{cold_img}"', allowed_tools={"Read"}) is False
+    assert _is_tool_amnesia_refusal(f"```text\n{cold_img}\n```", allowed_tools={"Read"}) is False
+    assert _is_tool_amnesia_refusal("该脚本无法直接读取本机上的文件。", allowed_tools={"Read"}) is False
+
+    # Live miss COLD_REPO: "直接访问 GitHub 或执行联网检索" stays capability-gated on web/shell tools.
+    cold_repo = "我无法在当前环境中直接访问 GitHub 或执行联网检索。"
+    assert _is_tool_amnesia_refusal(cold_repo, allowed_tools={"Read", "Edit"}) is False
+    assert _is_tool_amnesia_refusal(cold_repo, allowed_tools={"WebSearch", "Read"}) is True
+    assert _is_tool_amnesia_refusal(cold_repo, allowed_tools={"WebFetch", "Read"}) is True
+    assert _is_tool_amnesia_refusal(cold_repo, allowed_tools={"Bash"}) is True
+    assert _is_tool_amnesia_refusal(f'日志写着 "{cold_repo}"', allowed_tools={"WebSearch"}) is False
+    assert _is_tool_amnesia_refusal(f"```text\n{cold_repo}\n```", allowed_tools={"WebSearch"}) is False
+    assert _is_tool_amnesia_refusal(
+        "离线容器无法在当前环境中直接访问 GitHub 或执行联网检索。",
+        allowed_tools={"WebSearch", "Bash"},
+    ) is False
+
 
 def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links() -> None:
     flt = _StreamTagFilter({"WebFetch", "Bash", "Write"})
