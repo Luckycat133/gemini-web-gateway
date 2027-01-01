@@ -437,6 +437,23 @@ async def consume_upstream_stream(
                         yield ("thinking", thought_piece)
                 raw_ps_text = str(getattr(chunk, "text", "") or "") if use_ps else ""
                 if use_ps and raw_ps_text:
+                    if (
+                        not state["downstream_emitted"]
+                        and _is_transient_generation_failure(raw_ps_text)
+                        and hasattr(tag_filter, "has_pending_valid_tool_batch")
+                        and tag_filter.has_pending_valid_tool_batch()
+                    ):
+                        for ev in handle_tag_events_cb(tag_filter.flush_pending_valid_tool_batch(), check_hold=False):
+                            if ev[0] in ("text", "thinking", "tool_use"):
+                                state["downstream_emitted"] = True
+                                state["provisional_mode"] = False
+                            yield ev
+                        if get_stream_flags_cb is not None:
+                            p_mode, d_emit, post_err = get_stream_flags_cb()
+                            state["provisional_mode"] = p_mode
+                            state["downstream_emitted"] = d_emit
+                            if post_err is not None:
+                                state["post_emission_failure_reason"] = post_err
                     if state["downstream_emitted"] and _is_transient_generation_failure(raw_ps_text):
                         ps_suppress_failures = True
                         state["post_emission_failure_reason"] = " ".join(raw_ps_text.split()).strip()[:120]

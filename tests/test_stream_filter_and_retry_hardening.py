@@ -510,23 +510,27 @@ def test_malformed_multi_tool_call_batch_all_or_nothing_and_retry_guards() -> No
     fenced = "```xml\n" + batch + "\n```"
     flt_fenced = _StreamTagFilter({"Read"})
     ev_fenced = flt_fenced.feed(fenced) + flt_fenced.finalize()
-    assert [k for k, _ in ev_fenced] == ["text"]
+    assert ev_fenced and all(k == "text" for k, _ in ev_fenced)
+    assert "".join(v for _, v in ev_fenced) == fenced
 
     quoted = 'Example: "<tool_call>{\"name\":\"Read\",\"arguments\":{bad}}</tool_call>"'
     flt_quoted = _StreamTagFilter({"Read"})
     ev_quoted = flt_quoted.feed(quoted) + flt_quoted.finalize()
-    assert [k for k, _ in ev_quoted] == ["text"]
+    assert ev_quoted and all(k == "text" for k, _ in ev_quoted)
+    assert "".join(v for _, v in ev_quoted) == quoted
 
     prose = "Mentioning <tool_call> in prose does not fail."
     flt_prose = _StreamTagFilter({"Read"})
     ev_prose = flt_prose.feed(prose) + flt_prose.finalize()
-    assert [k for k, _ in ev_prose] == ["text"]
+    assert ev_prose and all(k == "text" for k, _ in ev_prose)
+    assert "".join(v for _, v in ev_prose) == prose
 
     # Disallowed tool name inside <tool_call> is not executed:
     disallowed = '<tool_call>{"name":"Bash","arguments":{"command":"id"}}</tool_call>'
     flt_dis = _StreamTagFilter({"Read"})
     ev_dis = flt_dis.feed(disallowed) + flt_dis.finalize()
-    assert [k for k, _ in ev_dis] == ["text"]
+    assert ev_dis and all(k == "text" for k, _ in ev_dis)
+    assert "".join(v for _, v in ev_dis) == disallowed
 
     # Retry decision for malformed batch before emission, and no retry once downstream_emitted is True:
     limiter = SimpleNamespace(is_process_session_cooling_down=lambda _m: False)

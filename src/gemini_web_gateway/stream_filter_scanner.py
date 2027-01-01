@@ -173,9 +173,28 @@ class _StreamTagFilter(_ToolCallParserMixin):
             self._emit_text_events(self._buf, events)
             self._buf = ""
         if self._pending_ws and not self._last_was_stripped_tag:
-            events.append(("text", self._pending_ws))
+            if events and events[-1][0] == "text":
+                events[-1] = ("text", f"{events[-1][1]}{self._pending_ws}")
+            else:
+                events.append(("text", self._pending_ws))
         self._pending_ws = ""
         return events
+
+    def has_pending_valid_tool_batch(self) -> bool:
+        """Return True when valid tool_use calls are buffered awaiting end-of-batch confirmation."""
+        if not self._pending_batch_events:
+            return False
+        raw = "".join(self._pending_batch_raw)
+        return not self._has_closed_malformed_tool_call_batch(raw)
+
+    def flush_pending_valid_tool_batch(self) -> list[tuple[str, Any]]:
+        """Flush buffered valid tool_use events when a stream errors or hits trailing failure frames."""
+        if not self.has_pending_valid_tool_batch():
+            return []
+        flushed = list(self._pending_batch_events)
+        self._pending_batch_events.clear()
+        self._pending_batch_raw.clear()
+        return flushed
 
     def _emit_text_events(self, text: str, out: list[tuple[str, Any]]) -> None:
         if not text:
@@ -192,7 +211,10 @@ class _StreamTagFilter(_ToolCallParserMixin):
                 out.extend(self._pending_batch_events)
                 self._pending_batch_events.clear()
                 self._pending_batch_raw.clear()
-            out.append(("text", stripped))
+            if out and out[-1][0] == "text":
+                out[-1] = ("text", f"{out[-1][1]}{stripped}")
+            else:
+                out.append(("text", stripped))
             self._last_was_stripped_tag = False
             if stripped.strip():
                 self._has_emitted_text = True
@@ -354,7 +376,11 @@ class _StreamTagFilter(_ToolCallParserMixin):
                 if not final and self._is_possible_orphan_json_prefix(self._buf):
                     break
 
-            if self._allowed_tools and (lower.startswith("<tool_call") or lower.startswith("[tool_call")):
+            if (
+                self._allowed_tools
+                and not self._in_code_fence
+                and (lower.startswith("<tool_call") or lower.startswith("[tool_call"))
+            ):
                 is_bracket = lower.startswith("[")
                 close_delim = "]" if is_bracket else ">"
                 after_name = self._buf[10:11]

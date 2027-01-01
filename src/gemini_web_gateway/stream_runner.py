@@ -603,6 +603,15 @@ async def _execute_gemini_stream(
                                         await _retain_uncertain(error)
                                     raise
                                 except Exception as error:
+                                    if (
+                                        hasattr(tag_filter, "has_pending_valid_tool_batch")
+                                        and tag_filter.has_pending_valid_tool_batch()
+                                    ):
+                                        for ev in _handle_tag_events(
+                                            tag_filter.flush_pending_valid_tool_batch(),
+                                            check_hold=False,
+                                        ):
+                                            yield ev
                                     code_1095_schedule = _resolve_hook(
                                         "_CODE_1095_BACKOFF_SECONDS", _CODE_1095_BACKOFF_SECONDS
                                     )
