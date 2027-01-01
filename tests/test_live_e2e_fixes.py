@@ -286,3 +286,44 @@ def test_retry_anchor_clarifies_workspace_activity_independence_without_bloating
     assert len(header_only) < 650
     assert "Google Workspace" not in normal
     assert "Gemini Apps Activity" not in normal
+
+
+def test_live_sticky_turn_amnesia_transcripts_81_88_95_all_detected_with_negatives() -> None:
+    tools = {"Read", "Bash", "Edit", "Write", "Grep", "Glob"}
+    long_img_path = "/var/folders/01/0rp1lm5n6mn_p1zsnythhpt80000gp/T/TemporaryItems/IMG_7438.png"
+    turn4_81 = (
+        f"当前运行时没有读取你本机 {long_img_path} 这张附件的权限"
+        "（Read 在当前工具命名空间不可用），所以我没看到那张截图里的具体内容。"
+    )
+    turn5_88 = (
+        "我明白你为什么恼火——前面几轮工具命名空间切换确实把事搞乱了。"
+        "但这里要坦诚说清楚：**我这边的工具集里没有本地文件读取工具（没有 Read / Bash）**，所以不是我不去读。"
+    )
+    turn6_95 = (
+        "说得对，刚才确实没给你一个能直接落地的核对方式。"
+        f"虽然我这边没有本地文件系统工具能直接打开 {long_img_path}，但我可以给你核对步骤。"
+    )
+    for transcript in (turn4_81, turn5_88, turn6_95):
+        match = _detect_tool_amnesia_match(transcript, allowed_tools=tools)
+        assert match is not None, transcript
+        assert _is_tool_amnesia_refusal(transcript, allowed_tools=tools) is True
+
+    # Multilingual EN/ZH declared-tool namespace & existence denials
+    declared_cases = [
+        ("Read is not in this tool namespace.", {"Read"}),
+        ("We are running without a Read / Bash tool in this session.", {"Read", "Bash"}),
+        ("Read 在当前工具命名空间不可用。", {"Read"}),
+        ("这里没有 Read / Bash，所以无法执行。", {"Read", "Bash"}),
+        ("无法调用 `Read` 查看文件。", {"Read"}),
+    ]
+    for sample, allowed in declared_cases:
+        assert _detect_tool_amnesia_match(sample, allowed_tools=allowed) is not None, sample
+
+    # Strict false-positive guards: quoted, fenced, ReadOnly identifier, unrelated toolset, read-only write refusal
+    assert _detect_tool_amnesia_match('日志里写着 "没有 Read / Bash"', allowed_tools=tools) is None
+    assert _detect_tool_amnesia_match("```text\nRead 在当前工具命名空间不可用\n```", allowed_tools=tools) is None
+    assert _detect_tool_amnesia_match("这个类没有 ReadOnly 属性。", allowed_tools={"Read"}) is None
+    assert _detect_tool_amnesia_match("Read 不在列表中。", allowed_tools={"calendar_list"}) is None
+    # Capability-gating still prevents false positives on write-only mentions in read-only sessions
+    assert _detect_tool_amnesia_match("我这边没有本地文件编辑工具。", allowed_tools={"Read", "Grep"}) is None
+    assert _detect_tool_amnesia_match("我这边没有本地文件编辑工具。", allowed_tools={"Read", "Edit"}) is not None

@@ -159,15 +159,22 @@ def _compile_declared_tool_amnesia_re(names: tuple[str, ...]) -> re.Pattern[str]
         return None
     escaped_names = "|".join(re.escape(name) for name in names)
     return re.compile(
-        rf"\b(?:I\s+(?:currently\s+|still\s+)?(?:(?:do\s+not|don['’]t)\s+have|have\s+no)\s+"
-        rf"(?:direct\s+)?(?:access\s+to\s+)?(?:(?:a|an|the)\s+)?(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})\s+tool"
-        rf"|I\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+"
+        rf"(?:\bI\s+(?:currently\s+|still\s+)?(?:(?:do\s+not|don['’]t)\s+have|have\s+no)\s+"
+        rf"(?:direct\s+)?(?:access\s+to\s+)?(?:(?:a|an|the)\s+)?(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})\s+tool\b"
+        rf"|\bI\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+"
         rf"(?:directly\s+)?(?:call|invoke|use|run|execute|emit\s+a\s+(?:(?:client[- ]?side|local)\s+)?(?:`?<tool_call>`?\s+block|call)\s+for)\s+"
         rf"(?:(?:the|a|an)\s+)?(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})(?:\s+tool)?"
-        rf"(?:\s+(?:directly|here)){{0,2}}"
-        rf"|(?:the|this|that)\s+(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})\s+tool\s+"
+        rf"(?:\s+(?:directly|here)){{0,2}}\b"
+        rf"|\b(?:the|this|that)\s+(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})\s+tool\s+"
         rf"(?:(?:is\s+(?:currently\s+|actually\s+)?not|isn['’]t)\s+(?:currently\s+|actually\s+)?available"
-        rf"|is\s+(?:currently\s+|actually\s+)?unavailable))\b",
+        rf"|is\s+(?:currently\s+|actually\s+)?unavailable)\b"
+        rf"|\b(?:{escaped_names})\b(?:\s*(?:tool|function))?\s+"
+        rf"(?:is\s+(?:currently\s+|actually\s+)?not|isn['’]t)\s+"
+        rf"(?:available|exposed|registered|enabled|in\s+(?:this|the)\s+(?:current\s+)?(?:tool\s+)?(?:namespace|toolset|session|environment))\b"
+        rf"|\b(?:without|no)\s+(?:a\s+|an\s+|the\s+)?(?:{escaped_names})(?:\s*[/,]\s*(?:{escaped_names}))*\s+(?:tool|function)\b"
+        rf"|(?:没有|无|缺少|未提供|未注册|未启用|未加载|不支持|找不到|无法(?:调用|使用|执行))(?:\s*(?:可用的|本地|直接))?\s*(?:{escaped_names})(?![A-Za-z0-9_])"
+        rf"|(?<![A-Za-z0-9_])(?:{escaped_names})(?:\s*(?:[/、，,]|和|或)\s*(?:{escaped_names}))*(?:\s*工具)?[^。！？\n]{{0,20}}"
+        rf"(?:不可用|不存在|未注册|未启用|未暴露|未提供|未加载|不在[^。！？\n]{{0,12}}(?:命名空间|工具集|列表)|无法(?:调用|使用|执行)))",
         re.IGNORECASE,
     )
 

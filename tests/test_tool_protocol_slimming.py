@@ -127,10 +127,11 @@ def test_tools_instructions_are_english_domain_neutral_and_tag_agnostic() -> Non
     header_only = rendered.split("Available tools:", 1)[0]
 
     assert "Output Protocol (Client-Side Tool Execution):" in header_only
+    assert "NOT registered server-side" in header_only
     assert len(header_only) < 650
     assert (
-        "- When an available tool can directly fulfill or verify the request, call it instead of asking the user "
-        "to do it manually; reply in plain Markdown without proprietary UI tags."
+        "- When an available tool can fulfill or verify the request, call it instead of asking the user; "
+        "reply in plain Markdown without proprietary UI tags."
     ) in rendered
     assert "calendar_list(date: string)" in rendered
     assert "send_email(" in rendered
@@ -141,8 +142,8 @@ def test_tools_instructions_are_english_domain_neutral_and_tag_agnostic() -> Non
         assert forbidden not in lower_header
 
     reminder = _format_sticky_tool_reminder({"calendar_list", "send_email"})
-    assert "Client parser active for tools: calendar_list, send_email." in reminder
-    assert "Call directly with plain-text `<tool_call>" in reminder
+    assert "[Client Tools Active: calendar_list, send_email (client-run, not server-side)." in reminder
+    assert "emit plain-text `<tool_call>" in reminder
     assert "built-in Gemini tools/extensions" in reminder
     assert "user commands" not in reminder.lower()
     assert "shell" not in reminder.lower()
