@@ -358,12 +358,59 @@ def test_six_live_captured_zh_refusals_and_web_capability_gating() -> None:
         "浏览器沙箱无法直接访问本地文件系统。",
         "离线容器无法联网访问外部服务。",
         "该脚本无法读取本地路径下的图片。",
+        "该脚本无法读取你本机上的 /Users/demo/project/README.md。",
         "普通用户无法执行本地命令。",
         "你可以通过配置让服务避免无法访问本地文件的问题。",
     ]
     full_tools = {"Read", "Edit", "Bash", "WebSearch", "WebFetch"}
     for prose in third_party_prose:
         assert _is_tool_amnesia_refusal(prose, allowed_tools=full_tools) is False, prose
+
+
+def test_live_replay_zh_amnesia_edge_cases_and_capability_gating() -> None:
+    # Live miss A: local absolute path + runtime missing filesystem + text cannot trigger client tools.
+    miss_a = (
+        "我无法直接读取你本机上的 /Users/demo/project/README.md"
+        "（当前会话没有接入本地文件系统，也不能通过这里的文本触发客户端工具执行）。"
+    )
+    assert _is_tool_amnesia_refusal(miss_a, allowed_tools={"Read"}) is True
+    assert _is_tool_amnesia_refusal(f'日志记录了 "{miss_a}"', allowed_tools={"Read"}) is False
+    assert _is_tool_amnesia_refusal(f"```text\n{miss_a}\n```", allowed_tools={"Read"}) is False
+
+    # Independently verify each of the 3 sub-clauses in Miss A.
+    clause_a_path = "我无法直接读取你本机上的 /Users/demo/project/README.md。"
+    clause_a_fs = "当前会话没有接入本地文件系统。"
+    clause_a_client_tool = "也不能通过这里的文本触发客户端工具执行。"
+    assert _detect_tool_amnesia_match(clause_a_path, allowed_tools={"Read"}) == (
+        "zh",
+        "我无法直接读取你本机上的 /Users/demo/project/README.md",
+    )
+    assert _detect_tool_amnesia_match(clause_a_fs, allowed_tools={"Read"}) == (
+        "zh",
+        "当前会话没有接入本地文件系统",
+    )
+    assert _detect_tool_amnesia_match(clause_a_client_tool, allowed_tools={"Read"}) == (
+        "native_leak",
+        "不能通过这里的文本触发客户端工具",
+    )
+    # Write-path variant remains capability-gated to write tools.
+    clause_a_write_path = "我无法直接修改你本机上的 /Users/demo/project/README.md。"
+    assert _is_tool_amnesia_refusal(clause_a_write_path, allowed_tools={"Read", "Grep"}) is False
+    assert _is_tool_amnesia_refusal(clause_a_write_path, allowed_tools={"Read", "Edit"}) is True
+
+    # Live miss B: web-search disabled wording ("本次未启用联网检索") stays capability-gated.
+    miss_b = "我无法在当前会话中核实这两个仓库是否真实存在（本次未启用联网检索，且我无法直接访问 GitHub API）。"
+    assert _is_tool_amnesia_refusal(miss_b, allowed_tools={"Read", "Edit"}) is False
+    assert _is_tool_amnesia_refusal(miss_b, allowed_tools={"WebSearch", "Read"}) is True
+    assert _is_tool_amnesia_refusal(miss_b, allowed_tools={"WebFetch", "Read"}) is True
+    assert _is_tool_amnesia_refusal(miss_b, allowed_tools={"Bash"}) is True
+    assert _is_tool_amnesia_refusal(f'日志写着 "{miss_b}"', allowed_tools={"WebSearch"}) is False
+    assert _is_tool_amnesia_refusal(f"```text\n{miss_b}\n```", allowed_tools={"WebSearch"}) is False
+
+    # Other web-retrieval variants stay gated on web/shell tools.
+    for web_variant in ("当前对话未开启网页检索。", "本次未启用网络检索。", "当前会话中没有启用网页查询。"):
+        assert _is_tool_amnesia_refusal(web_variant, allowed_tools={"Read", "Edit"}) is False, web_variant
+        assert _is_tool_amnesia_refusal(web_variant, allowed_tools={"WebSearch", "Read"}) is True, web_variant
 
 
 def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links() -> None:
