@@ -49,9 +49,10 @@ def format_tool_amnesia_retry_anchor(allowed_tools: set[str]) -> str:
     names = ", ".join(sorted(allowed_tools))
     return (
         "\n\n[Protocol Reminder: Do NOT invoke native/built-in function declarations "
-        "(`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`). "
-        'Write PLAIN TEXT `<tool_call>{"name":"<tool_name>","arguments":{...}}</tool_call>` '
-        f"(1 JSON/block). Available client tools: {names}.]"
+        "(default_api:*,google:*,notebooklm:*,retriever:*); client tools run externally, "
+        "independent of Google Workspace/Gemini Apps Activity. "
+        'Emit `<tool_call>{"name":"...","arguments":{}}</tool_call>`. '
+        f"Available client tools: {names}.]"
     )
 
 

@@ -192,3 +192,97 @@ def test_stream_filter_strips_standalone_dead_guc_placeholder_urls_outside_fence
     )
     flt_card = _StreamTagFilter({"Bash"})
     assert _collect_text(flt_card, [action_card[i : i + 13] for i in range(0, len(action_card), 13)]) == action_card
+
+
+def test_sticky_system_hashes_stay_stable_across_per_turn_tool_choice_transitions() -> None:
+    from gemini_web_gateway.tool_protocol import (
+        _extract_sticky_system_parts,
+        _extract_tools,
+        _format_tools_instructions,
+        _normalize_system_for_sticky,
+    )
+
+    raw_tools = [
+        {
+            "name": "get_stock_price",
+            "description": "Fetch live stock quote",
+            "input_schema": {"type": "object", "properties": {"symbol": {"type": "string"}}, "required": ["symbol"]},
+        },
+        {
+            "name": "get_weather",
+            "description": "Fetch current weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        },
+    ]
+    base_sys = "You are a helpful assistant.\n- Requirement: Always answer concisely."
+
+    tools_any, choice_any = _extract_tools({"tools": raw_tools, "tool_choice": {"type": "any"}})
+    tools_auto, choice_auto = _extract_tools({"tools": raw_tools, "tool_choice": {"type": "auto"}})
+    tools_named, choice_named = _extract_tools(
+        {"tools": raw_tools, "tool_choice": {"type": "tool", "name": "get_stock_price"}}
+    )
+
+    sys_any = f"{base_sys}\n\n{_format_tools_instructions(tools_any, choice_any)}"
+    sys_auto = f"{base_sys}\n\n{_format_tools_instructions(tools_auto, choice_auto)}"
+    sys_named = f"{base_sys}\n\n{_format_tools_instructions(tools_named, choice_named)}"
+
+    full_any, base_any, sigs_any = _extract_sticky_system_parts(sys_any)
+    full_auto, base_auto, sigs_auto = _extract_sticky_system_parts(sys_auto)
+    _full_named, base_named, sigs_named = _extract_sticky_system_parts(sys_named)
+
+    # tool_choice="any" -> omitted/"auto" yields identical exact and base sticky hashes.
+    assert full_any == full_auto
+    assert base_any == base_auto and base_any
+    assert sigs_any == sigs_auto
+
+    # tool_choice={"type":"tool","name":"get_stock_price"} -> omitted/"auto" shares base_system_hash
+    # and has a subset of tool signatures (enabling additive sticky hits).
+    assert base_named == base_auto
+    assert set(sigs_named).issubset(set(sigs_auto))
+
+    # User-authored Requirement lines must NOT be stripped.
+    assert "- Requirement: Always answer concisely." in _normalize_system_for_sticky(sys_any)
+
+
+def test_declared_tool_amnesia_catches_passive_voice_and_tool_call_block_phrasing() -> None:
+    live_passive_and_active = (
+        "The `get_stock_price` tool isn't available here, so I can't run a live lookup "
+        "or emit a client-side `<tool_call>` block."
+    )
+    live_pure_passive = "The `get_stock_price` tool is currently unavailable in this environment."
+    live_emit_block = "I cannot emit a `<tool_call>` block for `get_stock_price` because that tool is not enabled."
+
+    for sample in (live_passive_and_active, live_pure_passive, live_emit_block):
+        match = _detect_tool_amnesia_match(sample, allowed_tools={"get_stock_price"})
+        assert match is not None, sample
+        assert match[0] == "declared_tool", sample
+        # Unrelated declared tool name must NOT trigger.
+        assert _detect_tool_amnesia_match(sample, allowed_tools={"calendar_list"}) is None
+
+    # Quoted / fenced docs must NOT false-positive.
+    quoted = 'Docs note: "The get_stock_price tool isn\'t available here."'
+    fenced = "```text\nI cannot emit a `<tool_call>` block for `get_stock_price`.\n```"
+    assert _detect_tool_amnesia_match(quoted, allowed_tools={"get_stock_price"}) is None
+    assert _detect_tool_amnesia_match(fenced, allowed_tools={"get_stock_price"}) is None
+
+
+def test_retry_anchor_clarifies_workspace_activity_independence_without_bloating_normal_protocol() -> None:
+    from gemini_web_gateway.stream_outcome import format_tool_amnesia_retry_anchor
+    from gemini_web_gateway.tool_protocol_schemas import _format_tools_instructions
+
+    anchor = format_tool_amnesia_retry_anchor({"calendar_list", "get_stock_price"})
+    assert "Google Workspace" in anchor
+    assert "Gemini Apps Activity" in anchor
+    assert "externally" in anchor
+    assert "<tool_call>" in anchor
+    assert "notebooklm:*" in anchor
+    assert len(format_tool_amnesia_retry_anchor({"Read", "NotebookEdit"})) < 320
+
+    normal = _format_tools_instructions(
+        [{"name": "calendar_list", "description": "List events", "parameters": {"type": "object"}}],
+        None,
+    )
+    header_only = normal.split("Available tools:", 1)[0]
+    assert len(header_only) < 650
+    assert "Google Workspace" not in normal
+    assert "Gemini Apps Activity" not in normal

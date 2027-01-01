@@ -162,9 +162,12 @@ def _compile_declared_tool_amnesia_re(names: tuple[str, ...]) -> re.Pattern[str]
         rf"\b(?:I\s+(?:currently\s+|still\s+)?(?:(?:do\s+not|don['’]t)\s+have|have\s+no)\s+"
         rf"(?:direct\s+)?(?:access\s+to\s+)?(?:(?:a|an|the)\s+)?(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})\s+tool"
         rf"|I\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+"
-        rf"(?:directly\s+)?(?:call|invoke|use|run|execute|emit\s+a\s+call\s+for)\s+"
+        rf"(?:directly\s+)?(?:call|invoke|use|run|execute|emit\s+a\s+(?:(?:client[- ]?side|local)\s+)?(?:`?<tool_call>`?\s+block|call)\s+for)\s+"
         rf"(?:(?:the|a|an)\s+)?(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})(?:\s+tool)?"
-        rf"(?:\s+(?:directly|here)){{0,2}})\b",
+        rf"(?:\s+(?:directly|here)){{0,2}}"
+        rf"|(?:the|this|that)\s+(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})\s+tool\s+"
+        rf"(?:(?:is\s+(?:currently\s+|actually\s+)?not|isn['’]t)\s+(?:currently\s+|actually\s+)?available"
+        rf"|is\s+(?:currently\s+|actually\s+)?unavailable))\b",
         re.IGNORECASE,
     )
 
@@ -199,7 +202,8 @@ def _detect_tool_amnesia_match(
         for match in pattern.finditer(lead):
             if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
                 return (category, match.group(0)[:100])
-    if allowed_tools and ("i " in lead.lower() or "i'" in lead.lower() or "i’" in lead.lower()):
+    lead_lower = lead.lower()
+    if allowed_tools and any(n.lower() in lead_lower for n in allowed_tools if n):
         cache_key = tuple(sorted((n for n in allowed_tools if n), key=lambda s: (-len(s), s)))
         declared_re = _compile_declared_tool_amnesia_re(cache_key)
         if declared_re is not None:

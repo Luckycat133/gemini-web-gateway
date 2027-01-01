@@ -52,7 +52,10 @@ logger = logging.getLogger(__name__)
 
 _BILLING_HEADER_LINE_RE = re.compile(r"^x-anthropic-billing-header\s*:", re.IGNORECASE)
 _VOLATILE_STICKY_SYSTEM_LINE_RE = re.compile(
-    r"^(?:x-anthropic-billing-header\s*:|`?claude-mem`?(?:\s+(?:has\s+paused|observer\s+outage|reported\s+an?\s+observer\s+outage)|[^\n]*failed\s+\d+\s+times\s+in\s+a\s+row)|[^\n]*observer[^\n]*failed\s+\d+\s+times\s+in\s+a\s+row)",
+    r"^(?:x-anthropic-billing-header\s*:"
+    r"|`?claude-mem`?(?:\s+(?:has\s+paused|observer\s+outage|reported\s+an?\s+observer\s+outage)|[^\n]*failed\s+\d+\s+times\s+in\s+a\s+row)"
+    r"|[^\n]*observer[^\n]*failed\s+\d+\s+times\s+in\s+a\s+row"
+    r"|-\s+Requirement:\s+Output\s+(?:at\s+least\s+one|a)\s+`<tool_call>`\s+block\b.*in\s+this\s+reply\.?$)",
     re.IGNORECASE,
 )
 
@@ -132,7 +135,11 @@ def _normalize_system_for_sticky(text: str) -> str:
     if not text:
         return ""
     lower = text.lower()
-    if "x-anthropic-billing-header" not in lower and "claude-mem" not in lower:
+    if (
+        "x-anthropic-billing-header" not in lower
+        and "claude-mem" not in lower
+        and "- requirement: output " not in lower
+    ):
         return text.strip()
     kept = [line for line in text.splitlines() if not _VOLATILE_STICKY_SYSTEM_LINE_RE.match(line.strip())]
     return "\n".join(kept).strip()
