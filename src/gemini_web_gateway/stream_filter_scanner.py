@@ -2,25 +2,19 @@
 
 from __future__ import annotations
 
-import json
-import re
 from typing import Any
-import uuid
 
+from .stream_filter_blocks import (
+    _NATIVE_CALL_PREFIX_RE as _NATIVE_CALL_PREFIX_RE,
+    _ORPHAN_NAME_PREFIX_RE as _ORPHAN_NAME_PREFIX_RE,
+    _ORPHAN_NAME_VALUE_RE as _ORPHAN_NAME_VALUE_RE,
+    _StreamBlockConsumersMixin,
+)
 from .stream_filter_tools import _ToolCallParserMixin
 
-_ORPHAN_NAME_VALUE_RE = re.compile(r'\A\{\s*"name"\s*:\s*"([^"\\]+)"')
-_ORPHAN_NAME_PREFIX_RE = re.compile(r'\A\{\s*(?:"(?:n(?:a(?:m(?:e(?:"(?:\s*:\s*(?:"[^"\\]*")?)?)?)?)?)?)?)?\Z')
-_NATIVE_CALL_PREFIX_RE = re.compile(r"\Acall:default_api:([A-Za-z0-9_.:-]+)\s*(?=\{)")
 
-
-class _StreamTagFilter(_ToolCallParserMixin):
+class _StreamTagFilter(_StreamBlockConsumersMixin, _ToolCallParserMixin):
     """Incrementally strip <FollowUp .../> UI tags and parse <tool_call>...</tool_call> blocks."""
-
-    _ORPHAN_JSON_MAX_BUFFER_CHARS = 262_144
-    _ORPHAN_NAME_VALUE_RE = _ORPHAN_NAME_VALUE_RE
-    _ORPHAN_NAME_PREFIX_RE = _ORPHAN_NAME_PREFIX_RE
-    _NATIVE_CALL_PREFIX_RE = _NATIVE_CALL_PREFIX_RE
 
     def __init__(self, allowed_tools: set[str]) -> None:
         self._allowed_tools = allowed_tools
@@ -79,107 +73,6 @@ class _StreamTagFilter(_ToolCallParserMixin):
                 return True
         return len(lower) >= 2 and any(tag.startswith(lower) for tag in ("<tool_call", "[tool_call"))
 
-    def _consume_native_dsl_tool_call(self, *, final: bool) -> tuple[int | None, list[tuple[str, Any]]]:
-        """Recover leaked Gemini native `call:default_api:<allowed_tool>{...}` tool calls."""
-        if not self._allowed_tools or self._in_code_fence or not self._buf.startswith("call:default_api:"):
-            return 0, []
-        match = self._NATIVE_CALL_PREFIX_RE.match(self._buf)
-        if match is None:
-            if not final and len(self._buf) < 96 and "\n" not in self._buf:
-                return None, []
-            return 0, []
-        tool_name = match.group(1).strip()
-        if tool_name not in self._allowed_tools:
-            return 0, []
-        decoder = json.JSONDecoder()
-        try:
-            args, end_idx = decoder.raw_decode(self._buf, match.end())
-        except json.JSONDecodeError:
-            if not final and len(self._buf) <= self._ORPHAN_JSON_MAX_BUFFER_CHARS:
-                return None, []
-            return 0, []
-        if not isinstance(args, dict):
-            return 0, []
-        return (
-            self._skip_surrounding_blank_lines(end_idx),
-            [
-                (
-                    "tool_use",
-                    {
-                        "id": f"toolu_{uuid.uuid4().hex[:24]}",
-                        "name": tool_name,
-                        "input": self._unwrap_self_links(args),
-                    },
-                )
-            ],
-        )
-
-    def _consume_fenced_json_tool_call(self, *, final: bool) -> tuple[int | None, list[tuple[str, Any]]]:
-        """Recover standalone ```json {"name":"<allowed_tool>", ...} ``` calls without hijacking prose code blocks."""
-        if not self._allowed_tools or self._in_code_fence or self._has_emitted_text or not self._buf.startswith("```"):
-            return 0, []
-        nl = self._buf.find("\n")
-        if nl < 0:
-            return (None, []) if (not final and len(self._buf) < 16) else (0, [])
-        header = self._buf[:nl].strip().lower()
-        if header not in {"```", "```json"}:
-            return 0, []
-        body = self._buf[nl + 1 :]
-        body_stripped = body.lstrip(" \t\r\n")
-        if not body_stripped:
-            return (None, []) if (not final and len(self._buf) < 64) else (0, [])
-        if not body_stripped.startswith("{"):
-            return 0, []
-        name_match = self._ORPHAN_NAME_VALUE_RE.match(body_stripped)
-        if name_match is None:
-            if not final and len(body_stripped) < 96 and self._ORPHAN_NAME_PREFIX_RE.match(body_stripped):
-                return None, []
-            return 0, []
-        if name_match.group(1).strip() not in self._allowed_tools:
-            return 0, []
-        close_idx = self._buf.find("\n```", nl)
-        if close_idx < 0:
-            if not final and len(self._buf) <= self._ORPHAN_JSON_MAX_BUFFER_CHARS:
-                return None, []
-            return 0, []
-        after_fence = close_idx + 4
-        while after_fence < len(self._buf) and self._buf[after_fence] in {"`", " ", "\t"}:
-            after_fence += 1
-        inner = self._buf[nl + 1 : close_idx].strip()
-        try:
-            loaded = json.loads(inner)
-        except json.JSONDecodeError:
-            return 0, []
-        if not isinstance(loaded, dict):
-            return 0, []
-        parsed = self._parse_tool_call_json(inner)
-        if parsed is None:
-            return 0, []
-        return self._skip_surrounding_blank_lines(after_fence), [("tool_use", parsed)]
-
-    def finalize(self) -> list[tuple[str, Any]]:
-        events = self._drain(final=True)
-        if self._pending_batch_events or self._pending_batch_raw:
-            pending_events = list(self._pending_batch_events)
-            pending_raw = "".join(self._pending_batch_raw) + self._buf
-            self._buf = ""
-            self._pending_batch_events.clear()
-            self._pending_batch_raw.clear()
-            if not self._has_emitted_text and not self._in_code_fence and self._has_closed_malformed_tool_call_batch(pending_raw):
-                events.append(("text", pending_raw))
-            else:
-                events.extend(pending_events)
-        if self._buf:
-            self._emit_text_events(self._buf, events)
-            self._buf = ""
-        if self._pending_ws and not self._last_was_stripped_tag:
-            if events and events[-1][0] == "text":
-                events[-1] = ("text", f"{events[-1][1]}{self._pending_ws}")
-            else:
-                events.append(("text", self._pending_ws))
-        self._pending_ws = ""
-        return events
-
     def has_pending_valid_tool_batch(self) -> bool:
         """Return True when valid tool_use calls are buffered awaiting end-of-batch confirmation."""
         if not self._pending_batch_events:
@@ -195,6 +88,33 @@ class _StreamTagFilter(_ToolCallParserMixin):
         self._pending_batch_events.clear()
         self._pending_batch_raw.clear()
         return flushed
+
+    def finalize(self) -> list[tuple[str, Any]]:
+        events = self._drain(final=True)
+        if self._pending_batch_events or self._pending_batch_raw:
+            pending_events = list(self._pending_batch_events)
+            pending_raw = "".join(self._pending_batch_raw) + self._buf
+            self._buf = ""
+            self._pending_batch_events.clear()
+            self._pending_batch_raw.clear()
+            if (
+                not self._has_emitted_text
+                and not self._in_code_fence
+                and self._has_closed_malformed_tool_call_batch(pending_raw)
+            ):
+                events.append(("text", pending_raw))
+            else:
+                events.extend(pending_events)
+        if self._buf:
+            self._emit_text_events(self._buf, events)
+            self._buf = ""
+        if self._pending_ws and not self._last_was_stripped_tag:
+            if events and events[-1][0] == "text":
+                events[-1] = ("text", f"{events[-1][1]}{self._pending_ws}")
+            else:
+                events.append(("text", self._pending_ws))
+        self._pending_ws = ""
+        return events
 
     def _emit_text_events(self, text: str, out: list[tuple[str, Any]]) -> None:
         if not text:
@@ -287,63 +207,14 @@ class _StreamTagFilter(_ToolCallParserMixin):
                     self._buf = self._buf[consumed:]
                     continue
             if not self._in_code_fence:
-                if lower.startswith("<followup"):
-                    after_name = self._buf[9:10]
-                    if not after_name:
-                        if not final:
-                            break
-                    elif after_name.isspace() or after_name in {"/", ">"}:
-                        consumed = self._consume_ui_widget_tag("followup", final=final)
-                        if consumed is None:
-                            break
-                        self._pending_ws = ""
-                        self._last_was_stripped_tag = True
-                        self._buf = self._buf[max(1, consumed) :]
-                        continue
-                elif lower.startswith("<elicitationsgroup"):
-                    after_name = self._buf[18:19]
-                    if not after_name:
-                        if not final:
-                            break
-                    elif after_name.isspace() or after_name in {"/", ">"}:
-                        consumed = self._consume_ui_widget_tag("elicitationsgroup", final=final)
-                        if consumed is None:
-                            break
-                        self._pending_ws = ""
-                        self._last_was_stripped_tag = True
-                        self._buf = self._buf[max(1, consumed) :]
-                        continue
-                elif lower.startswith("<templatewidget"):
-                    after_name = self._buf[15:16]
-                    if not after_name:
-                        if not final:
-                            break
-                    elif after_name.isspace() or after_name in {"/", ">"}:
-                        consumed = self._consume_ui_widget_tag("templatewidget", final=final)
-                        if consumed is None:
-                            break
-                        self._pending_ws = ""
-                        self._last_was_stripped_tag = True
-                        self._buf = self._buf[max(1, consumed) :]
-                        continue
-                elif lower.startswith("<image"):
-                    after_name = self._buf[6:7]
-                    if not after_name:
-                        if not final:
-                            break
-                    elif after_name.isspace() or after_name in {"/", ">"}:
-                        consumed = self._consume_ui_widget_tag(
-                            "image",
-                            final=final,
-                            require_open_substring="image_agent_tag_",
-                        )
-                        if consumed is None:
-                            break
-                        if consumed > 0:
-                            self._pending_ws = ""
-                            self._last_was_stripped_tag = True
-                            self._buf = self._buf[consumed:]
-                            continue
+                ui_consumed = self._try_consume_ui_widget(lower, final=final)
+                if ui_consumed is None:
+                    break
+                if ui_consumed > 0:
+                    self._pending_ws = ""
+                    self._last_was_stripped_tag = True
+                    self._buf = self._buf[ui_consumed:]
+                    continue
 
             if (
                 self._allowed_tools
@@ -432,6 +303,30 @@ class _StreamTagFilter(_ToolCallParserMixin):
             self._buf = self._buf[1:]
         return out
 
+    def _try_consume_ui_widget(self, lower: str, *, final: bool) -> int | None:
+        """Consume a Gemini UI widget tag at the start of _buf; returns None if incomplete, 0 if none."""
+        for prefix, tag_name, require_sub in (
+            ("<followup", "followup", None),
+            ("<elicitationsgroup", "elicitationsgroup", None),
+            ("<templatewidget", "templatewidget", None),
+            ("<image", "image", "image_agent_tag_"),
+        ):
+            if lower.startswith(prefix):
+                after_name = self._buf[len(prefix) : len(prefix) + 1]
+                if not after_name:
+                    return None if not final else 0
+                if after_name.isspace() or after_name in {"/", ">"}:
+                    consumed = self._consume_ui_widget_tag(
+                        tag_name,
+                        final=final,
+                        require_open_substring=require_sub,
+                    )
+                    if consumed is None:
+                        return None
+                    return max(1, consumed) if require_sub is None else consumed
+                break
+        return 0
+
     def _is_possible_tag_prefix(self, lower: str) -> bool:
         ui_prefixes = [] if self._in_code_fence else ["<followup", "<elicitationsgroup", "<templatewidget", "<image"]
         prefixes = (
@@ -440,188 +335,3 @@ class _StreamTagFilter(_ToolCallParserMixin):
             else ui_prefixes
         )
         return any(target.startswith(lower) for target in prefixes)
-
-    def _is_possible_orphan_json_prefix(self, buf: str) -> bool:
-        if len(buf) >= 96:
-            return False
-        if self._ORPHAN_NAME_PREFIX_RE.match(buf):
-            return True
-        if self._ORPHAN_NAME_VALUE_RE.match(buf):
-            return True
-        return False
-
-    def _consume_orphan_tool_call(self, *, final: bool) -> tuple[int | None, list[tuple[str, Any]]]:
-        """Recover `{"name": "<allowed_tool>", ...}\n</tool_call>` when opening `<tool_call>` was omitted."""
-        if not self._allowed_tools or self._in_code_fence or not self._buf.startswith("{"):
-            return 0, []
-        name_match = self._ORPHAN_NAME_VALUE_RE.match(self._buf)
-        if name_match is None:
-            if not final and len(self._buf) < 96 and (
-                self._ORPHAN_NAME_PREFIX_RE.match(self._buf)
-                or re.match(r'\A\{\s*"name"\s*:\s*"[^"\\]*\Z', self._buf)
-            ):
-                return None, []
-            return 0, []
-        tool_name = name_match.group(1).strip()
-        if tool_name not in self._allowed_tools:
-            return 0, []
-
-        lower_buf = self._buf.lower()
-        close_idx, close_len = self._find_next_tool_call_close(lower_buf, name_match.end())
-        next_open = self._find_next_tool_call_open(lower_buf, name_match.end())
-        if close_idx < 0:
-            if final or next_open >= 0 or len(self._buf) > self._ORPHAN_JSON_MAX_BUFFER_CHARS:
-                return 0, []
-            if "\n```" in self._buf or "\n~~~" in self._buf:
-                return 0, []
-            return None, []
-        if 0 <= next_open < close_idx:
-            return 0, []
-        parsed = self._parse_tool_call_json(self._buf[:close_idx])
-        if parsed is None:
-            return 0, []
-        return self._skip_surrounding_blank_lines(close_idx + close_len), [("tool_use", parsed)]
-
-    def _consume_ui_widget_tag(
-        self,
-        tag_name: str,
-        *,
-        final: bool,
-        require_open_substring: str | None = None,
-    ) -> int | None:
-        name_len = len(tag_name) + 1  # "<" + tag_name
-        after_name = self._buf[name_len : name_len + 1]
-        if not after_name:
-            return 0 if final else None
-        if not (after_name.isspace() or after_name in {"/", ">"}):
-            return None if not final else 0
-
-        open_end, self_closing = self._find_open_tag_end(self._buf)
-        if open_end is None:
-            if require_open_substring is not None and final:
-                return 0
-            return len(self._buf) if final else None
-        if require_open_substring is not None and require_open_substring not in self._buf[:open_end].lower():
-            return 0
-        if self_closing:
-            return self._skip_surrounding_blank_lines(open_end)
-
-        close_tag = f"</{tag_name}>"
-        close_idx = self._buf.lower().find(close_tag, open_end)
-        if close_idx < 0:
-            return len(self._buf) if final else None
-        return self._skip_surrounding_blank_lines(close_idx + len(close_tag))
-
-    def _consume_followup(self, *, final: bool) -> int | None:
-        return self._consume_ui_widget_tag("followup", final=final)
-
-    @staticmethod
-    def _find_next_tool_call_open(lower_buf: str, start: int) -> int:
-        best = -1
-        for needle, close_ch in (("<tool_call", ">"), ("[tool_call", "]")):
-            pos = start
-            while True:
-                idx = lower_buf.find(needle, pos)
-                if idx < 0:
-                    break
-                after = lower_buf[idx + 10 : idx + 11]
-                if not after or after.isspace() or after == close_ch:
-                    if best < 0 or idx < best:
-                        best = idx
-                    break
-                pos = idx + 10
-        return best
-
-    @staticmethod
-    def _find_next_tool_call_close(lower_buf: str, start: int) -> tuple[int, int]:
-        best_idx = -1
-        best_len = 0
-        for tag in ("</tool_call>", "[/tool_call]"):
-            idx = lower_buf.find(tag, start)
-            if idx >= 0 and (best_idx < 0 or idx < best_idx):
-                best_idx = idx
-                best_len = len(tag)
-        return best_idx, best_len
-
-    def _consume_tool_call(self, *, final: bool, is_bracket: bool = False) -> tuple[int | None, list[tuple[str, Any]]]:
-        close_delim = "]" if is_bracket else ">"
-        after_name = self._buf[10:11]
-        if not after_name:
-            return (0, []) if final else (None, [])
-        if not (after_name.isspace() or after_name == close_delim):
-            open_tok = "[tool_call" if is_bracket else "<tool_call"
-            return (0, [("text", open_tok)]) if final else (0, [("text", self._buf[0])])
-
-        open_end, _ = self._find_open_tag_end(self._buf, close_char=close_delim)
-        if open_end is None:
-            if final:
-                raw = self._buf
-                return len(raw), [("text", raw)]
-            return None, []
-
-        lower_buf = self._buf.lower()
-        search_from = open_end
-        first_close_idx = -1
-        first_close_len = len("</tool_call>")
-        while True:
-            close_idx, close_len = self._find_next_tool_call_close(lower_buf, search_from)
-            if close_idx < 0:
-                if final:
-                    next_open = self._find_next_tool_call_open(lower_buf, open_end)
-                    if next_open >= 0 and (first_close_idx < 0 or next_open < first_close_idx):
-                        parsed_before = self._parse_tool_calls(self._buf[open_end:next_open])
-                        if parsed_before:
-                            return next_open, [("tool_use", c) for c in parsed_before]
-                        return next_open, [("text", self._buf[:next_open])]
-                    if first_close_idx >= 0:
-                        end_idx = first_close_idx + first_close_len
-                        return end_idx, [("text", self._buf[:end_idx])]
-                    parsed_eof = self._parse_tool_calls(self._buf[open_end:])
-                    if parsed_eof:
-                        return len(self._buf), [("tool_use", c) for c in parsed_eof]
-                    raw = self._buf
-                    return len(raw), [("text", raw)]
-                return None, []
-            if first_close_idx < 0:
-                first_close_idx = close_idx
-                first_close_len = close_len
-            end_idx = close_idx + close_len
-            parsed_calls = self._parse_tool_calls(self._buf[open_end:close_idx])
-            if parsed_calls:
-                return self._skip_surrounding_blank_lines(end_idx), [("tool_use", c) for c in parsed_calls]
-            # If the model forgot </tool_call> on the first call and started another <tool_call>/[tool_call]
-            # before this closing tag, try parsing up to the next open tag so neither call is lost.
-            next_open = self._find_next_tool_call_open(lower_buf, open_end)
-            if 0 <= next_open < close_idx:
-                parsed_before = self._parse_tool_calls(self._buf[open_end:next_open])
-                if parsed_before:
-                    return next_open, [("tool_use", c) for c in parsed_before]
-            search_from = end_idx
-
-    def _skip_surrounding_blank_lines(self, pos: int) -> int:
-        while pos < len(self._buf) and self._buf[pos] in {"\r", "\n"}:
-            pos += 1
-        return pos
-
-    @staticmethod
-    def _find_open_tag_end(text: str, *, close_char: str = ">") -> tuple[int | None, bool]:
-        in_quote: str | None = None
-        escaped = False
-        for i in range(1, len(text)):
-            ch = text[i]
-            if escaped:
-                escaped = False
-                continue
-            if ch == "\\" and in_quote is not None:
-                escaped = True
-                continue
-            if ch in {'"', "'"}:
-                if in_quote is None:
-                    in_quote = ch
-                elif in_quote == ch:
-                    in_quote = None
-                continue
-            if ch == close_char and in_quote is None:
-                self_closing = i > 0 and text[i - 1] == "/"
-                return i + 1, self_closing
-        return None, False

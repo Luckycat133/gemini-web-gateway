@@ -9,6 +9,7 @@ import time
 from typing import Any, Protocol, TypedDict
 
 from .concurrency import _api_error_response_parts
+from .protocol import _estimate_tokens
 from .telemetry import GatewayTelemetry, RequestRecord
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ class RequestRecordFactory(Protocol):
         wait_ms: int,
         elapsed_ms: int,
         status: str,
+        ttft_ms: int | None = None,
         error_type: str | None = None,
         error_code: str | None = None,
         retry_count: int = 0,
@@ -142,8 +144,8 @@ def log_request_outcome(
 def record_stream_telemetry(
     *,
     telemetry: TelemetryRecorder | GatewayTelemetry | None,
-    telemetry_state: StreamTelemetryState,
-    request_record_cls: RequestRecordFactory,
+    telemetry_state: Any,
+    request_record_cls: Any,
     ticket_id: str,
     endpoint: str,
     model: str,
@@ -162,7 +164,9 @@ def record_stream_telemetry(
     last_retry_reason: str | None,
     tool_amnesia_retries: int,
     canned_refusal_retries: int,
+    ttft_ms: int | None = None,
     full_visible: str = "",
+    full_thinking: str = "",
     error: BaseException | None = None,
     cancelled: bool = False,
 ) -> tuple[int, int, str]:
@@ -197,6 +201,7 @@ def record_stream_telemetry(
             wait_ms=max(0, wait_ms),
             elapsed_ms=max(0, elapsed_ms),
             status="error",
+            ttft_ms=ttft_ms,
             error_type="client_cancelled",
             error_code="499",
             retry_count=retry_count,
@@ -222,14 +227,21 @@ def record_stream_telemetry(
             wait_ms=max(0, wait_ms),
             elapsed_ms=max(0, elapsed_ms),
             status="error",
+            ttft_ms=ttft_ms,
             error_type=err_type or type(error).__name__,
             error_code=str(status_code),
             retry_count=retry_count,
             retry_reason=last_retry_reason,
         )
     else:
-        out_tokens_est = estimate_tokens(full_visible) + sum(
-            estimate_tokens(json.dumps(call.get("input", {}), ensure_ascii=False)) for call in tool_calls
+        out_tokens_est = (
+            estimate_tokens(full_visible)
+            + estimate_tokens(full_thinking)
+            + sum(
+                estimate_tokens(str(call.get("name", "")))
+                + estimate_tokens(json.dumps(call.get("input", {}), ensure_ascii=False))
+                for call in tool_calls
+            )
         )
         record = request_record_cls(
             id=ticket_id,
@@ -248,6 +260,7 @@ def record_stream_telemetry(
             wait_ms=max(0, wait_ms),
             elapsed_ms=max(0, elapsed_ms),
             status="ok",
+            ttft_ms=ttft_ms,
             retry_count=retry_count,
             retry_reason=last_retry_reason,
         )
@@ -257,3 +270,81 @@ def record_stream_telemetry(
         canned_refusal_retries=canned_refusal_retries,
     )
     return max(0, wait_ms), max(0, elapsed_ms), transport_label
+
+
+def record_and_log_outcome(
+    *,
+    telemetry: Any,
+    telemetry_state: dict[str, bool],
+    request_record_cls: Any,
+    ticket_id: str,
+    endpoint: str,
+    model: str,
+    thinking_level: str,
+    used_process_session: bool,
+    used_temporary: bool,
+    sticky_hit: bool,
+    tools_count: int,
+    tool_calls: list[dict[str, Any]],
+    total_input_tokens_est: int,
+    cached_tokens: int,
+    started: float,
+    slot_acquired_at: float | None,
+    retry_count: int,
+    last_retry_reason: str | None,
+    tool_amnesia_retries: int,
+    canned_refusal_retries: int,
+    slow_wait_ms: int,
+    slow_elapsed_ms: int,
+    ttft_ms: int | None = None,
+    full_visible: str = "",
+    full_thinking: str = "",
+    error: BaseException | None = None,
+    cancelled: bool = False,
+) -> None:
+    """Record terminal telemetry and emit structured request + slow-request logs."""
+    wait_ms, elapsed_ms, transport_label = record_stream_telemetry(
+        telemetry=telemetry,
+        telemetry_state=telemetry_state,
+        request_record_cls=request_record_cls,
+        ticket_id=ticket_id,
+        endpoint=endpoint,
+        model=model,
+        thinking_level=thinking_level,
+        used_process_session=used_process_session,
+        used_temporary=used_temporary,
+        sticky_hit=sticky_hit,
+        tools_count=tools_count,
+        tool_calls=tool_calls,
+        total_input_tokens_est=total_input_tokens_est,
+        cached_tokens=cached_tokens,
+        estimate_tokens=_estimate_tokens,
+        started=started,
+        slot_acquired_at=slot_acquired_at,
+        retry_count=retry_count,
+        last_retry_reason=last_retry_reason,
+        tool_amnesia_retries=tool_amnesia_retries,
+        canned_refusal_retries=canned_refusal_retries,
+        ttft_ms=ttft_ms,
+        full_visible=full_visible,
+        full_thinking=full_thinking,
+        error=error,
+        cancelled=cancelled,
+    )
+    log_request_outcome(
+        endpoint=endpoint,
+        model=model,
+        thinking_level=thinking_level,
+        transport_label=transport_label,
+        used_temporary=used_temporary,
+        sticky_hit=sticky_hit,
+        tools_count=tools_count,
+        tool_calls_count=len(tool_calls),
+        wait_ms=wait_ms,
+        elapsed_ms=elapsed_ms,
+        slow_wait_ms=slow_wait_ms,
+        slow_elapsed_ms=slow_elapsed_ms,
+        status="ok",
+        error=error,
+        cancelled=cancelled,
+    )
