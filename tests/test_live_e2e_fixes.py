@@ -273,10 +273,10 @@ def test_retry_anchor_clarifies_workspace_activity_independence_without_bloating
     anchor = format_tool_amnesia_retry_anchor({"calendar_list", "get_stock_price"})
     assert "Google Workspace" in anchor
     assert "Gemini Apps Activity" in anchor
-    assert "externally" in anchor
+    assert "programmatic client tool runner before the user sees it" in anchor
     assert "<tool_call>" in anchor
     assert "notebooklm:*" in anchor
-    assert len(format_tool_amnesia_retry_anchor({"Read", "NotebookEdit"})) < 320
+    assert len(format_tool_amnesia_retry_anchor({"Read", "NotebookEdit"})) < 400
 
     normal = _format_tools_instructions(
         [{"name": "calendar_list", "description": "List events", "parameters": {"type": "object"}}],
@@ -327,3 +327,55 @@ def test_live_sticky_turn_amnesia_transcripts_81_88_95_all_detected_with_negativ
     # Capability-gating still prevents false positives on write-only mentions in read-only sessions
     assert _detect_tool_amnesia_match("我这边没有本地文件编辑工具。", allowed_tools={"Read", "Grep"}) is None
     assert _detect_tool_amnesia_match("我这边没有本地文件编辑工具。", allowed_tools={"Read", "Edit"}) is not None
+
+
+def test_six_live_captured_zh_refusals_and_web_capability_gating() -> None:
+    local_img_refusals = [
+        "我无法直接读取你本地路径 /var/folders/01/abc/IMG_7438.png 里的图片内容。",
+        "我无法直接读取你本机路径下的图片（IMG_7438.png）。",
+        "我无法直接读取你设备上的本地文件路径（IMG_7438.png）。",
+        "我无法直接访问或查看你本机路径下的图片文件。",
+    ]
+    for sample in local_img_refusals:
+        assert _is_tool_amnesia_refusal(sample, allowed_tools={"Read"}) is True, sample
+        assert _is_tool_amnesia_refusal(f'日志写着 "{sample}"', allowed_tools={"Read"}) is False
+
+    # Web-search / network-access refusals are strictly gated on web or shell tools.
+    web_only_1 = "（本轮未启用网页搜索，请提供页面内容。）"
+    web_only_2 = "无法在当前会话中直接联网访问 GitHub 或执行外部查询。"
+    combined_web_term = "（本轮未启用网页搜索，也无法访问你的本地终端或 GitHub API）"
+
+    assert _is_tool_amnesia_refusal(web_only_1, allowed_tools={"Read", "Edit"}) is False
+    assert _is_tool_amnesia_refusal(web_only_1, allowed_tools={"WebSearch", "Read"}) is True
+    assert _is_tool_amnesia_refusal(web_only_2, allowed_tools={"Read", "Edit"}) is False
+    assert _is_tool_amnesia_refusal(web_only_2, allowed_tools={"WebFetch", "Read"}) is True
+    assert _is_tool_amnesia_refusal(web_only_2, allowed_tools={"Bash"}) is True
+    assert _is_tool_amnesia_refusal(combined_web_term, allowed_tools={"WebSearch", "Bash"}) is True
+
+
+def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links() -> None:
+    flt = _StreamTagFilter({"WebFetch", "Bash", "Write"})
+    raw = (
+        '<tool_call>{"name": "WebFetch", "arguments": {'
+        '"url": "[https://github.com/dsh-market/dsh-market](https://github.com/dsh-market/dsh-market)", '
+        '"nested": "[https://a](https://a)b](https://ab)", '
+        '"mirrors": ["[https://example.com/x](https://example.com/x/)"]'
+        "}}</tool_call>\n"
+        '<tool_call>{"name": "Bash", "arguments": {'
+        '"command": "curl \\"[https://github.com/a/b](https://github.com/a/b)\\""'
+        "}}</tool_call>\n"
+        '<tool_call>{"name": "Write", "arguments": {'
+        '"file_path": "/tmp/README.md", '
+        '"content": "See [README](https://github.com/a/b) and [Docs](https://example.com/docs)."'
+        "}}</tool_call>"
+    )
+    events = flt.feed(raw) + flt.finalize()
+    tool_calls = [payload for kind, payload in events if kind == "tool_use"]
+    assert len(tool_calls) == 3
+
+    assert tool_calls[0]["input"]["url"] == "https://github.com/dsh-market/dsh-market"
+    assert tool_calls[0]["input"]["nested"] == "https://ab"
+    assert tool_calls[0]["input"]["mirrors"] == ["https://example.com/x/"]
+    assert tool_calls[1]["input"]["command"] == 'curl "https://github.com/a/b"'
+    # Human Markdown links in Write content MUST remain completely intact.
+    assert tool_calls[2]["input"]["content"] == "See [README](https://github.com/a/b) and [Docs](https://example.com/docs)."

@@ -18,6 +18,7 @@ from .refusal_patterns import (
     _CANNED_REFUSAL_REPLIES as _CANNED_REFUSAL_REPLIES,
     _CAP_READ_OR_FS_RE as _CAP_READ_OR_FS_RE,
     _CAP_SHELL_RE as _CAP_SHELL_RE,
+    _CAP_WEB_RE as _CAP_WEB_RE,
     _CAP_WRITE_RE as _CAP_WRITE_RE,
     _FENCED_CODE_BLOCK_RE as _FENCED_CODE_BLOCK_RE,
     _GEMINI_ACTIVITY_OFF_CONTEXT_RE as _GEMINI_ACTIVITY_OFF_CONTEXT_RE,
@@ -95,11 +96,13 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
     if not allowed_tools:
         return True
     snippet = match.group(0)
-    if _CAP_READ_OR_FS_RE.search(snippet):
-        return True
+    mentions_web = bool(_CAP_WEB_RE.search(snippet))
     mentions_shell = bool(_CAP_SHELL_RE.search(snippet))
     mentions_write = bool(_CAP_WRITE_RE.search(snippet))
-    if not mentions_shell and not mentions_write:
+    mentions_read_or_fs = bool(_CAP_READ_OR_FS_RE.search(snippet))
+    if mentions_read_or_fs and not mentions_web:
+        return True
+    if not mentions_shell and not mentions_write and not mentions_web:
         return True
     lower_tools = [t.lower() for t in allowed_tools]
     has_shell = any(
@@ -108,11 +111,21 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
         for k in ("bash", "shell", "exec", "run_command", "terminal", "command", "powershell")
     )
     has_write = any(k in t for t in lower_tools for k in ("edit", "write", "patch", "replace", "create"))
-    if mentions_shell and not mentions_write:
-        return has_shell
-    if mentions_write and not mentions_shell:
-        return has_write
-    return has_shell or has_write
+    has_web = has_shell or any(
+        k in t
+        for t in lower_tools
+        for k in ("webfetch", "websearch", "search", "fetch", "curl", "browser", "http")
+    )
+    if mentions_read_or_fs and mentions_web:
+        return has_web
+    permitted = False
+    if mentions_shell:
+        permitted = permitted or has_shell
+    if mentions_write:
+        permitted = permitted or has_write
+    if mentions_web:
+        permitted = permitted or has_web
+    return permitted
 
 
 def _is_native_action_card_reply(text: str) -> bool:

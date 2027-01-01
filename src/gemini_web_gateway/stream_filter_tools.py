@@ -19,6 +19,7 @@ _XML_PARAM_RE = re.compile(
 )
 _CITE_MARKER_RE = re.compile(r"\[cite:\s*[0-9,\s]+\]")
 _SELF_LINK_RE = re.compile(r"\[?((?:https?://)[^\]\s\"']+?)\]\(\1\)")
+_URL_LABEL_LINK_RE = re.compile(r"\[?((?:https?://)[^\]\s\"']+?)\]\(((?:https?://)[^\)\s\"']+?)\)")
 _VALID_SIMPLE_JSON_ESCAPES = frozenset({'"', "\\", "/", "b", "f", "n", "r", "t"})
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
@@ -33,14 +34,16 @@ class _ToolCallParserMixin:
     _XML_PARAM_RE = _XML_PARAM_RE
     _CITE_MARKER_RE = _CITE_MARKER_RE
     _SELF_LINK_RE = _SELF_LINK_RE
+    _URL_LABEL_LINK_RE = _URL_LABEL_LINK_RE
 
     @classmethod
     def _unwrap_self_links(cls, value: Any) -> Any:
-        """Undo Gemini Web auto-linkification `[url](url)` inside tool-call arguments."""
+        """Undo Gemini Web auto-linkification `[https://...](https://...)` inside tool-call arguments."""
         if isinstance(value, str):
             prev = value
             while True:
                 updated = cls._SELF_LINK_RE.sub(r"\1", prev)
+                updated = cls._URL_LABEL_LINK_RE.sub(r"\2", updated)
                 if updated == prev:
                     return updated
                 prev = updated
@@ -245,7 +248,7 @@ class _ToolCallParserMixin:
         return {
             "id": f"toolu_{uuid.uuid4().hex[:24]}",
             "name": name,
-            "input": args,
+            "input": self._unwrap_self_links(args),
         }
 
     @classmethod

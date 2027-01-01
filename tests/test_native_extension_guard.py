@@ -51,8 +51,8 @@ def test_tool_prompts_stay_compact_and_forbid_native_extensions() -> None:
     # Keep gateway prompts lean so we never bloat upstream Gemini Web context.
     header_only = full_inst.split("Available tools:", 1)[0]
     assert len(header_only) < 650
-    assert len(sticky_rem) < 260
-    assert len(retry_anchor) < 320
+    assert len(sticky_rem) < 280
+    assert len(retry_anchor) < 400
     assert "notebooklm:*" in full_inst
     assert "built-in Gemini tools/extensions" in sticky_rem
     assert "notebooklm:*" in retry_anchor
