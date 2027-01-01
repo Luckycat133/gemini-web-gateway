@@ -234,7 +234,8 @@ def reset_pre_emission_state(
     tool_calls.clear()
     emitted_blocks.clear()
     kept = [ev for ev in provisional_events if ev[0] == "thinking"]
-    return text_acc, tag_filter, kept
+    provisional_events[:] = kept
+    return text_acc, tag_filter, provisional_events
 
 
 def handle_tag_events_batch(

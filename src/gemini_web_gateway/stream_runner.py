@@ -331,8 +331,8 @@ async def _execute_gemini_stream(
                     return flushed
 
                 def _reset_pre_emission_state() -> None:
-                    nonlocal text_acc, tag_filter, provisional_events
-                    text_acc, tag_filter, provisional_events = reset_pre_emission_state(
+                    nonlocal text_acc, tag_filter
+                    text_acc, tag_filter, _ = reset_pre_emission_state(
                         allowed_tools=allowed_tools,
                         visible_text_parts=visible_text_parts,
                         tool_calls=tool_calls,

@@ -27,6 +27,7 @@ from gemini_web_gateway.stream_runner_events import (
     consume_upstream_stream,
     evaluate_post_stream_sticky_state,
     handle_tag_events_batch,
+    reset_pre_emission_state,
 )
 from gemini_web_gateway.stream_runner_helpers import handle_attempt_exception
 
@@ -263,3 +264,27 @@ def test_configure_gateway_logging_installs_timestamped_handler(monkeypatch: pyt
     # Idempotent if root already has handlers
     cli._configure_gateway_logging("debug")
     assert len(fake_root.handlers) == 1
+
+
+def test_reset_pre_emission_state_mutates_provisional_events_in_place() -> None:
+    """In-place mutation keeps consume_upstream_stream's provisional_events reference in sync."""
+    provisional_events: list[tuple[str, object]] = [
+        ("thinking", "initial thought"),
+        ("text", "stale draft text"),
+    ]
+    visible_text_parts = ["stale draft text"]
+    tool_calls = [{"id": "c1", "name": "Bash", "input": {}}]
+    emitted_blocks = [{"type": "text", "text": "stale draft text"}]
+
+    _text_acc, _tag_filter, returned = reset_pre_emission_state(
+        allowed_tools={"Bash"},
+        visible_text_parts=visible_text_parts,
+        tool_calls=tool_calls,
+        emitted_blocks=emitted_blocks,
+        provisional_events=provisional_events,
+    )
+    assert returned is provisional_events
+    assert provisional_events == [("thinking", "initial thought")]
+    assert visible_text_parts == []
+    assert tool_calls == []
+    assert emitted_blocks == []
