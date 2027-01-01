@@ -292,3 +292,100 @@ def test_default_db_paths_prefer_state_root_over_legacy_dsh_subdir(monkeypatch, 
         "the state-root ledger is checked first; the legacy dsh/ copy only adds "
         "data that was never migrated out of it, not duplicate reads of itself."
     )
+
+
+def test_snapshot_reads_wal_db_without_shm_and_local_path_artifacts(tmp_path) -> None:
+    """Idle WAL DBs without -shm and live operation_artifacts.local_path schema must both work."""
+    now = time.time()
+    ops_db = tmp_path / "operations_wal.sqlite3"
+    conn = sqlite3.connect(ops_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """CREATE TABLE operations (
+                operation_id TEXT PRIMARY KEY,
+                operation TEXT,
+                state TEXT,
+                phase TEXT,
+                requested_model TEXT,
+                effective_backend TEXT,
+                error_code TEXT,
+                artifact_state TEXT,
+                created_at REAL,
+                updated_at REAL
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE operation_artifacts (
+                operation_id TEXT,
+                artifact_id TEXT,
+                kind TEXT,
+                mime_type TEXT,
+                local_path TEXT,
+                size_bytes INTEGER,
+                sha256 TEXT
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("op_wal_1", "gemini_generate_image", "completed", "done", "neon", "web", None, "local", now - 5, now - 1),
+        )
+        conn.execute(
+            "INSERT INTO operation_artifacts VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("op_wal_1", "art_1", "image", "image/png", "/tmp/out/wal_img.png", 1234, "abc"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Simulate an idle WAL database whose -shm/-wal sidecars were cleaned up on close.
+    for suffix in ("-shm", "-wal"):
+        sidecar = tmp_path / f"operations_wal.sqlite3{suffix}"
+        if sidecar.exists():
+            sidecar.unlink()
+
+    # Make the directory read-only briefly? No need; even read-only URI fails on idle WAL without immutable=1.
+    snap = read_mcp_monitor_snapshot(
+        operation_db_paths=[ops_db],
+        cleanup_db_paths=[tmp_path / "missing_cleanup.sqlite3"],
+    )
+    assert snap["available"] is True
+    assert snap["operations_summary"]["completed"] == 1
+    assert snap["artifacts_total"] == 1
+    assert len(snap["recent_operations"]) == 1
+    assert snap["recent_operations"][0]["artifact_path"] == "/tmp/out/wal_img.png"
+    assert snap["recent_operations"][0]["artifact_mime"] == "image/png"
+
+
+def test_snapshot_reads_active_wal_db_with_uncheckpointed_writes(tmp_path) -> None:
+    """Active WAL DB with an open writer (uncheckpointed -wal) must be read without modifying it."""
+    now = time.time()
+    ops_db = tmp_path / "operations_active_wal.sqlite3"
+    writer = sqlite3.connect(ops_db)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            """CREATE TABLE operations (
+                operation_id TEXT PRIMARY KEY,
+                operation TEXT,
+                state TEXT,
+                created_at REAL,
+                updated_at REAL
+            )"""
+        )
+        writer.execute(
+            "INSERT INTO operations VALUES (?, ?, ?, ?, ?)",
+            ("op_live_wal", "gemini_run_task", "running", now - 2, now - 1),
+        )
+        writer.commit()
+
+        snap = read_mcp_monitor_snapshot(
+            operation_db_paths=[ops_db],
+            cleanup_db_paths=[tmp_path / "missing_cleanup.sqlite3"],
+        )
+        assert snap["available"] is True
+        assert snap["operations_summary"]["running"] == 1
+        assert snap["recent_operations"][0]["operation_id"] == "op_live_wal"
+    finally:
+        writer.close()

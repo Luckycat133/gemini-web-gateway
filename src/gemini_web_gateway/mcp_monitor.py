@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import suppress
 import os
 from pathlib import Path
 import sqlite3
@@ -59,12 +60,44 @@ def _resolve_existing_paths(paths: Iterable[str | Path] | None, fallback: list[P
 
 
 def _open_readonly(path: Path) -> sqlite3.Connection | None:
+    """Open a SQLite database read-only, handling idle and active WAL databases safely."""
     uri = f"{path.as_uri()}?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=_SQLITE_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         return conn
     except sqlite3.Error:
+        with suppress(Exception):
+            conn.close()  # type: ignore[possibly-undefined]
+
+    wal_path = Path(f"{path}-wal")
+    has_nonempty_wal = False
+    try:
+        has_nonempty_wal = wal_path.is_file() and wal_path.stat().st_size > 0
+    except OSError:
+        has_nonempty_wal = False
+
+    if not has_nonempty_wal:
+        imm_uri = f"{path.as_uri()}?mode=ro&immutable=1"
+        try:
+            conn = sqlite3.connect(imm_uri, uri=True, timeout=_SQLITE_TIMEOUT_SECONDS)
+            conn.row_factory = sqlite3.Row
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            return conn
+        except sqlite3.Error:
+            with suppress(Exception):
+                conn.close()
+
+    try:
+        conn = sqlite3.connect(str(path), timeout=_SQLITE_TIMEOUT_SECONDS)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.Error:
+        with suppress(Exception):
+            conn.close()
         return None
 
 
@@ -187,11 +220,11 @@ def read_mcp_monitor_snapshot(
             if _table_exists(conn, "operation_artifacts"):
                 art_cols = _table_columns(conn, "operation_artifacts")
                 has_op_id = "operation_id" in art_cols
-                has_path = "path" in art_cols
+                path_col = "local_path" if "local_path" in art_cols else ("path" if "path" in art_cols else None)
                 has_mime = "mime_type" in art_cols
                 if has_op_id:
                     proj = ["operation_id"]
-                    proj.append("path" if has_path else "NULL AS path")
+                    proj.append(f"{path_col} AS path" if path_col else "NULL AS path")
                     proj.append("mime_type" if has_mime else "NULL AS mime_type")
                     art_rows = conn.execute(f"SELECT {', '.join(proj)} FROM operation_artifacts").fetchall()
                     for r in art_rows:
@@ -200,7 +233,7 @@ def read_mcp_monitor_snapshot(
                         if not op_id:
                             continue
                         artifact_counts[op_id] = artifact_counts.get(op_id, 0) + 1
-                        raw_p = str(r["path"] or "").strip() if has_path else ""
+                        raw_p = str(r["path"] or "").strip() if path_col else ""
                         raw_m = str(r["mime_type"] or "").strip() if has_mime else ""
                         if op_id not in artifact_first_meta and (raw_p or raw_m):
                             artifact_first_meta[op_id] = (raw_p or None, raw_m or None)
