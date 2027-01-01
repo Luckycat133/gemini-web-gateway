@@ -1,8 +1,13 @@
 # Changelog
 
-## 0.1.43 (2026-12-31)
+## 0.1.43 (2027-01-01)
 
-- **State-Root MCP Ledger Precedence (`mcp_monitor.py`):** Reordered `_candidate_db_paths` so the MCP product line's canonical ledger at `~/.local/state/gemini-web-mcp/{operations,cleanup}.sqlite3` is checked before the legacy `~/.local/state/gemini-web-mcp/dsh/*.sqlite3` copy that earlier deployments wrote while nested under a DeepSeek Harness state dir; both are kept as fallback candidates in priority order (never deduplicated away, since the two paths only ever resolve to themselves) and covered by a new regression test asserting ordered resolution when both locations exist.
+- **State-Root MCP Monitor Precedence, WAL & Artifact Path Fixes (`mcp_monitor.py`):** Reordered `_candidate_db_paths` so the canonical MCP ledger at `~/.local/state/gemini-web-mcp/{operations,cleanup}.sqlite3` is checked before legacy `dsh/` copies (keeping both as ordered fallbacks), handled idle and active WAL-mode SQLite databases cleanly, read `operation_artifacts.local_path`, queried cleanup state via SQL aggregation, and isolated MCP DB env overrides.
+- **Low-Quota Reserve Guard (`quota_reserve.py`, `routes_gateway.py`, `stream_runner.py`):** Added a configurable 5h low-quota reserve guard (default 10%) scoped by active account and cache TTL to protect native Gemini.app from over-quota model downgrades.
+- **Atomic Multi-`<tool_call>` Batches, Fenced-Tag Guard & Mid-Stream Flush (`stream_filter_scanner.py`, `stream_filter_blocks.py`, `stream_runner_consume.py`, `stream_runner_attempt.py`):** Reject malformed multi-`<tool_call>` batches atomically, prevent `<tool_call>`/`[tool_call]` tags inside markdown code fences from emitting tool calls, and flush valid buffered tool batches on mid-stream upstream errors.
+- **Tightened `tool_amnesia` Detection, Telemetry & Responses Custom Tools (`refusal_detector.py`, `refusal_patterns.py`, `stream_outcome.py`, `responses_protocol.py`):** Tightened `tool_amnesia` refusal matching with false-positive regression guards, logged `matched=` pattern diagnostics on fresh retries, expanded multilingual refusal/amnesia coverage, and added `custom_tool_call` + namespace unwrapping support for `/v1/responses`.
+- **Stream State Sync, Health Classification & Logging (`stream_runner_events.py`, `stream_runner_consume.py`, `routes_gateway.py`, `cli.py`):** Fixed in-place `provisional_events` reset on pre-emission rewrites and synchronized stream emission/failure flags across `consume_upstream_stream`, reported `rate_limited` separately from `auth_expired` on `/health`, removed dead helpers, and added timestamped stderr logging.
+- **Fine-Grained Modularization (`src/gemini_web_gateway/`):** Modularized all `> 450L` source files (`stream_runner`, `routes_gateway`, `sticky_store`, `stream_execution`, `stream_runner_events`, `stream_outcome`, `stream_filter_scanner`, `concurrency_limiter`, `refusal_detector`, `routes_images`, `routes_anthropic`) into cohesive single-responsibility modules (`<= 450L` across all 53 `.py` files, max `437L`, zero circular imports, 100% preserved public and monkeypatch contracts).
 
 ## 0.1.42 (2026-12-26)
 
