@@ -9,6 +9,8 @@ from .stream_filter_blocks import (
     _ORPHAN_NAME_PREFIX_RE as _ORPHAN_NAME_PREFIX_RE,
     _ORPHAN_NAME_VALUE_RE as _ORPHAN_NAME_VALUE_RE,
     _StreamBlockConsumersMixin,
+    find_internal_guc_url_pos,
+    internal_guc_trailing_hold_len,
 )
 from .stream_filter_tools import _ToolCallParserMixin
 from .stream_filter_widgets import (
@@ -163,19 +165,23 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
             native_pos = (
                 self._buf.find("call:default_api:") if (self._allowed_tools and not self._in_code_fence) else -1
             )
-            candidates = [pos for pos in (lt, lb, lbrace, fence_pos, native_pos) if pos >= 0]
+            guc_pos = find_internal_guc_url_pos(self._buf.lower()) if not self._in_code_fence else -1
+            candidates = [pos for pos in (lt, lb, lbrace, fence_pos, native_pos, guc_pos) if pos >= 0]
             if not candidates:
-                if not final and self._allowed_tools and not self._in_code_fence:
+                if not final and not self._in_code_fence:
                     hold = 0
-                    if self._buf.endswith("``"):
-                        hold = 2
-                    elif self._buf.endswith("`"):
-                        hold = 1
-                    else:
-                        for prefix_len in range(min(16, len(self._buf)), 3, -1):
-                            if "call:default_api:".startswith(self._buf[-prefix_len:]):
-                                hold = prefix_len
-                                break
+                    if self._allowed_tools:
+                        if self._buf.endswith("``"):
+                            hold = 2
+                        elif self._buf.endswith("`"):
+                            hold = 1
+                        else:
+                            for prefix_len in range(min(16, len(self._buf)), 3, -1):
+                                if "call:default_api:".startswith(self._buf[-prefix_len:]):
+                                    hold = prefix_len
+                                    break
+                    if hold == 0:
+                        hold = internal_guc_trailing_hold_len(self._buf, at_line_start=self._is_at_line_start())
                     if hold > 0:
                         if len(self._buf) > hold:
                             self._emit_text_events(self._buf[:-hold], out)
@@ -192,6 +198,7 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
                     self._buf.startswith("{")
                     or self._buf.startswith("```")
                     or self._buf.startswith("call:default_api:")
+                    or self._buf.lower().startswith(("http://googleusercontent.com/", "https://googleusercontent.com/"))
                 ):
                     self._emit_text_events(self._buf[0], out)
                     self._buf = self._buf[1:]
@@ -220,6 +227,19 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
                     self._buf = self._buf[consumed:]
                     continue
             if not self._in_code_fence:
+                if self._is_at_line_start() and lower.startswith(
+                    ("http://googleusercontent.com/", "https://googleusercontent.com/")
+                ):
+                    guc_consumed = self._consume_internal_guc_url_line(final=final)
+                    if guc_consumed is None:
+                        break
+                    if guc_consumed > 0:
+                        self._line_buf = ""
+                        if not self._has_emitted_text:
+                            self._pending_ws = ""
+                        self._last_was_stripped_tag = True
+                        self._buf = self._buf[guc_consumed:]
+                        continue
                 ui_consumed = self._try_consume_ui_widget(lower, final=final)
                 if ui_consumed is None:
                     break

@@ -10,6 +10,51 @@ import uuid
 _ORPHAN_NAME_VALUE_RE = re.compile(r'\A\{\s*"name"\s*:\s*"([^"\\]+)"')
 _ORPHAN_NAME_PREFIX_RE = re.compile(r'\A\{\s*(?:"(?:n(?:a(?:m(?:e(?:"(?:\s*:\s*(?:"[^"\\]*")?)?)?)?)?)?)?)?\Z')
 _NATIVE_CALL_PREFIX_RE = re.compile(r"\Acall:default_api:([A-Za-z0-9_.:-]+)\s*(?=\{)")
+_INTERNAL_GUC_URL_LINE_RE = re.compile(
+    r"^https?://googleusercontent\.com/(?:(?!action_card_content\b)[a-z][a-z0-9_]*_content|immersive_entry_chip)/\d+[ \t]*(?:\r?\n|$)",
+    re.IGNORECASE,
+)
+_INTERNAL_GUC_PREFIX_HOSTS = (
+    "http://googleusercontent.com/",
+    "https://googleusercontent.com/",
+)
+_INTERNAL_GUC_PARTIAL_LINE_RE = re.compile(
+    r"^https?://googleusercontent\.com/(?!action_card_content\b)[a-z0-9_/]*[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def find_internal_guc_url_pos(lower_buf: str) -> int:
+    """Return earliest index of http(s)://googleusercontent.com/ in lower_buf, or -1."""
+    pos = 0
+    while True:
+        idx = lower_buf.find("googleusercontent.com/", pos)
+        if idx < 0:
+            return -1
+        if idx >= 7 and lower_buf[idx - 7 : idx] == "http://":
+            return idx - 7
+        if idx >= 8 and lower_buf[idx - 8 : idx] == "https://":
+            return idx - 8
+        pos = idx + 22
+
+
+def internal_guc_trailing_hold_len(buf: str, *, at_line_start: bool) -> int:
+    """Return trailing char count to hold if buf ends with a line-start internal googleusercontent.com prefix."""
+    nl = buf.rfind("\n")
+    if nl >= 0:
+        tail = buf[nl + 1 :]
+    elif at_line_start:
+        tail = buf
+    else:
+        return 0
+    if not tail:
+        return 0
+    low = tail.lower()
+    if any(host.startswith(low) for host in _INTERNAL_GUC_PREFIX_HOSTS):
+        return len(tail)
+    if len(low) < 128 and _INTERNAL_GUC_PARTIAL_LINE_RE.fullmatch(low):
+        return len(tail)
+    return 0
 
 
 class _StreamBlockConsumersMixin:
@@ -181,6 +226,20 @@ class _StreamBlockConsumersMixin:
 
     def _consume_followup(self, *, final: bool) -> int | None:
         return self._consume_ui_widget_tag("followup", final=final)
+
+    def _consume_internal_guc_url_line(self, *, final: bool) -> int | None:
+        """Strip standalone dead Google internal placeholder URLs outside code fences."""
+        low = self._buf.lower()
+        if not low.startswith(_INTERNAL_GUC_PREFIX_HOSTS):
+            return 0
+        if "\n" not in self._buf and "\r" not in self._buf and not final:
+            if len(self._buf) < 128 and _INTERNAL_GUC_PARTIAL_LINE_RE.fullmatch(low):
+                return None
+            return 0
+        match = _INTERNAL_GUC_URL_LINE_RE.match(self._buf)
+        if match is None:
+            return 0
+        return self._skip_surrounding_blank_lines(match.end())
 
     @staticmethod
     def _find_next_tool_call_open(lower_buf: str, start: int) -> int:

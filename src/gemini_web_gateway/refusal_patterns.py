@@ -25,6 +25,22 @@ _NATIVE_NOTEBOOK_URL_RE = re.compile(
     r"https?://gemini\.google\.com/notebook/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
     re.IGNORECASE,
 )
+_GEMINI_ACTIVITY_URL_RE = re.compile(
+    r"https?://myactivity\.google\.com/product/gemini\b",
+    re.IGNORECASE,
+)
+_GEMINI_ACTIVITY_OFF_CONTEXT_RE = re.compile(
+    r"(?:"
+    r"Gemini\s+Apps?\s+Activity"
+    r"|Gemini\s*应用活动记录"
+    r"|Gemini\s*應用程式活動"
+    r"|Gemini\s*アプリ\s*アクティビティ"
+    r"|Gemini\s*앱\s*활동"
+    r"|\b(?:is\s+(?:turned\s+)?off|disabled|paused|not\s+enabled|unavailable|cannot\s+access)\b"
+    r"|处于关闭状态|已关闭|未开启|无法访问"
+    r")",
+    re.IGNORECASE,
+)
 
 # Unconditional Gemini native-runtime leak signals (scoped to refusal/availability/tool-call context).
 _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
@@ -45,7 +61,7 @@ _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"|\bclient[- ]side\s+tools?\s+(?:not|were\s+not|cannot\s+be)\s+executed\s+in\s+this\s+(?:runtime|environment|session|turn)\b"
     r"|\bno\s+client\s+\[tool_result\][^\n.!?)）]{0,40}\bwere\s+executed\b"
     r"|\bclient[- ]side\s+(?:[A-Za-z0-9_.-]+(?:\s+|[/-])){0,4}tools?\s*\([^)\n]{1,120}\)\s+(?:aren['’]t|isn['’]t|(?:are|is|were|was)\s+(?:not|never)|never)\s+(?:registered|available|exposed|loaded|enabled)\b"
-    r"|\bI\s+(?:cannot|can['’]t|am\s+unable\s+to)\s+(?:execute|run|invoke|call)\s+client[- ]side\s+tools?\b"
+    r"|\bI\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+(?:directly\s+)?(?:execute|run|invoke|call)\s+(?:(?:the|a|an)\s+)?client[- ]?side\s+(?:[A-Za-z0-9_.-]+\s+)?tools?\b"
     r"|\b(?:tool|function)\s+calls?\s+in\s+the\s+conversation\s+history\s+(?:were|are)\s+(?:simulated|replayed|mocked)\b"
     r"|\bclient[- ]side\s+[A-Za-z0-9_.-]+(?:\s*/\s*[A-Za-z0-9_.-]+)+\s+tools?\s+(?:were|are)\s+(?:not\s+available|unavailable|not\s+registered|missing|disabled)\b"
     r")",

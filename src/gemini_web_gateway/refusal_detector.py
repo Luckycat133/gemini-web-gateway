@@ -20,6 +20,8 @@ from .refusal_patterns import (
     _CAP_SHELL_RE as _CAP_SHELL_RE,
     _CAP_WRITE_RE as _CAP_WRITE_RE,
     _FENCED_CODE_BLOCK_RE as _FENCED_CODE_BLOCK_RE,
+    _GEMINI_ACTIVITY_OFF_CONTEXT_RE as _GEMINI_ACTIVITY_OFF_CONTEXT_RE,
+    _GEMINI_ACTIVITY_URL_RE as _GEMINI_ACTIVITY_URL_RE,
     _INLINE_CODE_TOKEN_RE as _INLINE_CODE_TOKEN_RE,
     _LEADING_BOILERPLATE_RE as _LEADING_BOILERPLATE_RE,
     _NATIVE_ACTION_CARD_URL_RE as _NATIVE_ACTION_CARD_URL_RE,
@@ -137,6 +139,20 @@ def _has_unquoted_native_notebook_url(text: str) -> bool:
     return False
 
 
+def _has_unquoted_gemini_activity_leak(text: str) -> str | None:
+    """Detect unquoted myactivity.google.com/product/gemini native Workspace-off leaks."""
+    if not text or "myactivity.google.com/product/gemini" not in text.lower():
+        return None
+    stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
+    stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
+    if not _GEMINI_ACTIVITY_OFF_CONTEXT_RE.search(stripped):
+        return None
+    for match in _GEMINI_ACTIVITY_URL_RE.finditer(stripped):
+        if not _is_quoted_match(stripped, match.start()):
+            return match.group(0)[:100]
+    return None
+
+
 @lru_cache(maxsize=64)
 def _compile_declared_tool_amnesia_re(names: tuple[str, ...]) -> re.Pattern[str] | None:
     if not names:
@@ -144,9 +160,11 @@ def _compile_declared_tool_amnesia_re(names: tuple[str, ...]) -> re.Pattern[str]
     escaped_names = "|".join(re.escape(name) for name in names)
     return re.compile(
         rf"\b(?:I\s+(?:currently\s+|still\s+)?(?:(?:do\s+not|don['’]t)\s+have|have\s+no)\s+"
-        rf"(?:direct\s+)?(?:access\s+to\s+)?(?:a|an|the)\s+(?:{escaped_names})\s+tool"
+        rf"(?:direct\s+)?(?:access\s+to\s+)?(?:(?:a|an|the)\s+)?(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})\s+tool"
         rf"|I\s+(?:cannot|can['’]t|am\s+(?:not\s+able|unable)\s+to)\s+"
-        rf"(?:call|invoke|use|run|execute|emit\s+a\s+call\s+for)\s+(?:the\s+|a\s+|an\s+)?(?:{escaped_names})(?:\s+tool)?)\b",
+        rf"(?:directly\s+)?(?:call|invoke|use|run|execute|emit\s+a\s+call\s+for)\s+"
+        rf"(?:(?:the|a|an)\s+)?(?:(?:client[- ]?side|local)\s+)?(?:{escaped_names})(?:\s+tool)?"
+        rf"(?:\s+(?:directly|here)){{0,2}})\b",
         re.IGNORECASE,
     )
 
@@ -162,6 +180,10 @@ def _detect_tool_amnesia_match(
         return None
     if _is_native_action_card_reply(text):
         return ("native_action_card", "action_card_content")
+    if allowed_tools:
+        activity_leak = _has_unquoted_gemini_activity_leak(text)
+        if activity_leak is not None:
+            return ("native_activity_leak", activity_leak)
     cleaned = _strip_amnesia_scan_copy(text)
     for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(cleaned):
         if not _is_quoted_match(cleaned, match.start()):
