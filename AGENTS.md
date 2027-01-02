@@ -13,6 +13,7 @@ Local Anthropic (`/v1/messages`), OpenAI Chat (`/v1/chat/completions`), and Open
 
 ## Rules
 - Reuse canonical `tool_protocol._parse_message` and `_compact_schema` across all API protocols so sticky-session prefix fingerprints stay consistent with `stream_outcome.py`.
+- **System injection gate**: Keep injected system prompts concise, idiomatic, and English-only; design for both agentic IDEs and plain 1-on-1 chat across all user/UI languages without single-scenario overfitting or brittle ad-hoc patches, and verify with live multi-scenario tests before reporting done.
 - Keep Codex catalog compatibility on `GET /v1/models?client_version=...` (`web_search_tool_type: "text"`, `apply_patch_tool_type: "function"`, lowest `priority` on default model) and keep Responses SSE `item_id`/`call_id` 1:1 with `response.completed`.
 - Cache any dynamic regexes in `refusal_detector.py` (`@lru_cache`) — it runs on every streamed chunk during provisional buffering.
 - Before restarting `com.gemini-web-mcp.gateway`, check `GET /v1/gateway/queue` so live subagent/user turns are not aborted mid-stream; after deploying, verify `~/.local/share/gemini-web-mcp/current` package versions and `GET /health`.
