@@ -74,6 +74,8 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:18090 ANTHROPIC_API_KEY=local claude
 - [**gemini-web-mcp**](https://github.com/Luckycat133/gemini-web-mcp) — 官方 MCP Python SDK v2 服务器（8 个统一工具）与账号 CLI
 - [**gemini-web-core**](https://github.com/Luckycat133/gemini-web-core) — 共享 Gemini Web 协议、认证与传输核心
 - [**gemini-auto-approver**](https://github.com/Luckycat133/gemini-auto-approver) — `Gemini.app` macOS 辅助功能确认卡片自动批准器
+- [**flow-music-mcp**](https://github.com/Luckycat133/flow-music-mcp) — 独立 Google Flow Music MCP 服务器与 CLI（Lyria 4 完整歌曲、Producer Chat、分轨、音频上传、项目/歌单、AI 音乐视频，支持 Studio 零感 Chrome Cookie 自动同步）
+- [**google-flow-mcp**](https://github.com/Luckycat133/google-flow-mcp) — 独立 Google Flow MCP 服务器与 CLI（`flow.google.com` 额度、221 模型目录、项目/场景/合集管理、媒体检索下载、状态轮询与 Applets）
 
 ## 贡献与安全
 

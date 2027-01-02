@@ -36,3 +36,5 @@ Run one host gateway holding the Gemini Web session and share over LAN with Bear
 - Core: https://github.com/Luckycat133/gemini-web-core
 - Studio: https://github.com/Luckycat133/gemini-web-app
 - MCP: https://github.com/Luckycat133/gemini-web-mcp
+- Flow Music MCP: https://github.com/Luckycat133/flow-music-mcp
+- Google Flow MCP: https://github.com/Luckycat133/google-flow-mcp

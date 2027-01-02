@@ -66,6 +66,8 @@ A running watcher can still be waiting for authentication or a readable Mac wind
 - [**gemini-web-mcp**](https://github.com/Luckycat133/gemini-web-mcp) — Official MCP Python SDK v2 server (8 tools) + account CLI
 - [**gemini-web-core**](https://github.com/Luckycat133/gemini-web-core) — Shared Gemini Web protocol, auth, and transport core
 - [**gemini-auto-approver**](https://github.com/Luckycat133/gemini-auto-approver) — macOS Accessibility auto-approver for Gemini.app confirmation cards
+- [**flow-music-mcp**](https://github.com/Luckycat133/flow-music-mcp) — Standalone MCP server & CLI for Google Flow Music (Lyria 4 full songs, Producer Chat, stems, uploads, projects/playlists, AI music videos, zero-touch Studio Chrome cookie auto-sync)
+- [**google-flow-mcp**](https://github.com/Luckycat133/google-flow-mcp) — Standalone MCP server & CLI for Google Flow (`flow.google.com` credits, 221-model catalog, projects/scenes/collections, media search/download, status polling & applets)
 
 ## Contributing & Security
 
