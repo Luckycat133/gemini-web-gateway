@@ -17,6 +17,7 @@ from gemini_web_core.services.process_session_transport import (
 )
 from gemini_web_core.services.web_context_transport import delete_task_metadata
 
+from .bard_errors import classify_gateway_bard_error
 from .concurrency_errors import _AccountAbusePausedError as _AccountAbusePausedErrorAlias
 from .concurrency import (
     _SERIALIZED_PROCESS_SESSION_MODELS,
@@ -26,9 +27,11 @@ from .concurrency import (
     _is_retryable_upstream_error,
 )
 from .protocol import _PreparedMessage, _materialize_attachments
+from .redaction import redact_gateway_text
 from .stream_filter import (
     _FieldDeltaAccumulator,
 )
+from .stream_retry import classify_stream_error
 from .stream_policy import (
     _CODE_1095_BACKOFF_SECONDS,
     _COMPLETED_FAILURE_BACKOFF_SECONDS,
@@ -183,13 +186,20 @@ async def handle_attempt_exception(
         return {"action": "raise_scope_changed", "error": error}
     if isinstance(error, (ProcessSessionAttachmentError, _ChatUpstreamError, _AccountAbusePausedErrorAlias)):
         raise error
+    bard_info = classify_gateway_bard_error(error)
+    is_recoverable_bard = bard_info is not None and bard_info.bucket in {
+        "throttle_overload",
+        "transient_service",
+        "session_evict",
+        "auth_expired",
+    }
     if isinstance(error, ProcessSessionAuthError):
         if getattr(error, "status_code", None) == 403:
             limiter.note_upstream_block(status_code=403, reason=str(error))
     elif type(error).__name__ == "TemporarilyBlockedError" or "Status: 429" in str(error):
         limiter.note_upstream_block(status_code=429, reason=str(error))
         raise _ChatUpstreamError(str(error), original_error=error) from error
-    elif use_ps:
+    elif use_ps and not is_recoverable_bard:
         is_empty_output = (
             type(error).__name__ == "ProcessSessionEmptyOutputError" or "completed without output" in str(error).lower()
         )
@@ -220,12 +230,14 @@ async def handle_attempt_exception(
         raise _ChatUpstreamError(str(error), original_error=error) from error
 
     classified = classify_exception_fn(error)
+    is_auth_err = (bard_info is not None and bard_info.bucket == "auth_expired") or (
+        classified.error is not None and classified.error.code in domain_error_codes
+    )
     if (
         not auth_refreshed
         and not downstream_emitted
         and final_response is None
-        and classified.error is not None
-        and classified.error.code in domain_error_codes
+        and is_auth_err
         and await try_auto_refresh_fn(error)
     ):
         client = await init_client_fn()
@@ -237,74 +249,64 @@ async def handle_attempt_exception(
             "retry_fresh": False,
             "retry_delay": 0.0,
         }
-    if not downstream_emitted and (
-        ("code: 1095" in str(error) and code_1095_retries < len(code_1095_schedule))
-        or (
-            "code: 1095" not in str(error)
-            and not stability_retried
-            and _is_retryable_upstream_error(
-                error,
-                has_sticky_meta=existing_meta is not None,
-                client_closed=not getattr(client, "_running", True),
-            )
-        )
-    ):
-        err_text = str(error)
-        is_code_1095 = "code: 1095" in err_text
-        preserve_sticky = False
-        if is_code_1095:
-            delay = 0.0 if os.environ.get("PYTEST_CURRENT_TEST") else code_1095_schedule[code_1095_retries]
-            next_1095 = code_1095_retries + 1
-            reason = "code_1095"
-            preserve_sticky = existing_meta is not None and next_1095 == 1
-            if not os.environ.get("PYTEST_CURRENT_TEST"):
-                limiter.note_stream_generate_pace()
-            next_stab = stability_retried
-        else:
-            delay = 0.0
-            next_1095 = code_1095_retries
-            next_stab = True
-            reason = "upstream_stability"
+    decision = classify_stream_error(
+        error,
+        downstream_emitted=downstream_emitted,
+        existing_meta=existing_meta,
+        prev_cid=prev_cid,
+        client_running=bool(getattr(client, "_running", True)),
+        code_1095_retries=code_1095_retries,
+        code_1095_schedule=code_1095_schedule,
+        stability_retried=stability_retried,
+        is_retryable_upstream_error_fn=_is_retryable_upstream_error,
+    )
+    err_text = redact_gateway_text(str(error))
+    if decision.retry_requested:
+        next_1095 = code_1095_retries + (1 if decision.increment_code_1095 else 0)
+        next_stab = True if decision.set_stability_retried else stability_retried
+        if decision.mark_sg_pace:
+            limiter.note_stream_generate_pace()
         logger.warning(
-            "Retrying Gemini Web request before emission reason=%s slot=%d attempt_1095=%d backoff=%.1fs endpoint=%s model=%s detail=%s",
+            "Retrying Gemini Web request before emission reason=%s retry_reason=%s slot=%d attempt_1095=%d backoff=%.1fs endpoint=%s model=%s detail=%s",
             type(error).__name__,
+            decision.retry_reason,
             slot_id,
             next_1095,
-            delay,
+            decision.retry_delay,
             endpoint,
             model,
             err_text[:160],
         )
-        if not is_code_1095:
-            if not getattr(client, "_running", True):
-                client = await limiter.acquire_slot_client(slot_id, reset=False)
-            elif any(t in err_text for t in ("curl: (", "SSL_connect", "Connection closed", "Status: 0")):
-                client = await limiter.acquire_slot_client(slot_id, reset=True)
-        if not preserve_sticky:
+        if decision.client_reset_mode == "reset_false":
+            client = await limiter.acquire_slot_client(slot_id, reset=False)
+        elif decision.client_reset_mode == "reset_true":
+            client = await limiter.acquire_slot_client(slot_id, reset=True)
+        if not decision.preserve_sticky:
             await discard_chat_fn(active_chat, final_response)
         return {
             "action": "retry",
             "client": client,
             "code_1095_retries": next_1095,
             "stability_retried": next_stab,
-            "last_retry_reason": reason,
-            "retry_delay": delay,
+            "last_retry_reason": decision.retry_reason,
+            "retry_delay": decision.retry_delay,
             "clear_chat_and_resp": True,
-            "retry_fresh": not preserve_sticky,
+            "retry_fresh": decision.retry_fresh,
         }
 
-    err_text = str(error)
-    if "code: 1095" not in err_text and not getattr(client, "_running", True):
+    if decision.client_reset_mode == "reset_false":
         try:
             client = await limiter.acquire_slot_client(slot_id, reset=False)
         except Exception:
             pass
-    if prev_cid:
+    if decision.should_evict_prev_cid and prev_cid:
         await store.evict_chat(prev_cid)
-    if "code: 1095" in err_text:
-        if not os.environ.get("PYTEST_CURRENT_TEST"):
-            limiter.note_stream_generate_1095()
+    if decision.mark_sg_1095:
+        limiter.note_stream_generate_1095()
+    if decision.wrap_rate_limited:
         raise stream_rate_limited_cls(err_text) from error
+    if use_ps:
+        raise _ChatUpstreamError(str(error), original_error=error) from error
     raise error
 
 

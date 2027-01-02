@@ -18,7 +18,10 @@ _LEADING_BOILERPLATE_RE = re.compile(
     re.IGNORECASE,
 )
 _NATIVE_ACTION_CARD_URL_RE = re.compile(
-    r"https?://googleusercontent\.com/action_card_content/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    r"(?:"
+    r"https?://googleusercontent\.com/action_card_content/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
+    r"|(?<![A-Za-z0-9_:/.-])elicit:(?:remote:[A-Za-z0-9][A-Za-z0-9_-]{3,127}|(?=[A-Za-z0-9_-]*[0-9_-])[A-Za-z0-9][A-Za-z0-9_-]{7,127})\b"
+    r")",
     re.IGNORECASE,
 )
 _NATIVE_NOTEBOOK_URL_RE = re.compile(
@@ -42,11 +45,20 @@ _GEMINI_ACTIVITY_OFF_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_NATIVE_SERVER_TOOL_NS = (
+    r"(?:"
+    r"(?:google|notebooklm|retriever|default_api|remote_chrome_agent|calling_agent|duplex_phone_call_agent|agent_skills):[A-Za-z0-9_*.-]+"
+    r"|custom_mcp__[A-Za-z0-9_.-]+"
+    r"|\b[A-Za-z][A-Za-z0-9_]*_mcp_agent\b"
+    r"|\b(?:vm_shell|data_analysis_tool)\b"
+    r")"
+)
+
 # Unconditional Gemini native-runtime leak signals (scoped to refusal/availability/tool-call context).
 _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"(?:"
-    r"\bonly\s+(?:(?:google:[A-Za-z0-9_*]+|notebooklm:[A-Za-z0-9_*]+|retriever:[A-Za-z0-9_*]+|default_api:[A-Za-z0-9_*]+)(?:\s*,\s*(?:and\s+)?|\s+and\s+)?){1,5}\s+(?:is|are)\s+(?:callable|available|exposed)\b"
-    r"|\bdefault_api:[A-Za-z0-9_*]+(?:(?:\s*/\s*|\s*,\s*|\s+(?:and|or)\s+)(?:default_api:[A-Za-z0-9_*]+|ToolSearch)){0,4}[^.!?\n]{0,40}\b(?:(?:is|are)\s+(?:not\s+available|unavailable|not\s+exposed|not\s+registered|not\s+callable|not\s+usable|disabled)|(?:returned|failed\s+with)\s+(?:INVALID_ARGUMENT|agent_error))\b"
+    rf"\bonly\s+(?:{_NATIVE_SERVER_TOOL_NS}(?:\s*,\s*(?:and\s+)?|\s+and\s+)?){{1,5}}\s+(?:is|are)\s+(?:callable|available|exposed|registered|enabled)\b"
+    rf"|{_NATIVE_SERVER_TOOL_NS}(?:(?:\s*/\s*|\s*,\s*|\s+(?:and|or)\s+)(?:{_NATIVE_SERVER_TOOL_NS}|ToolSearch)){{0,4}}[^.!?\n]{{0,40}}\b(?:(?:is|are)\s+(?:not\s+available|unavailable|not\s+exposed|not\s+registered|not\s+callable|not\s+usable|disabled)|(?:returned|failed\s+with)\s+(?:INVALID_ARGUMENT|agent_error))\b"
     r"|\b(?:not\s+exposed|not\s+available|unavailable)\s+as\s+callable\s+(?:native\s+)?(?:tools?|declarations?)\b"
     r"|\b(?:(?:client\s+)?tool\s+dispatcher|dispatcher|runtime)\b[^.!?\n]{0,60}\brejected\b[^.!?\n]{0,80}\binvalid\s+declarations?\b"
     r"|\b(?:calling\s+[A-Za-z0-9_.:-]+|(?:the\s+)?(?:initial\s+)?(?:read|status|bash|edit|write|tool|function)(?:\s*/\s*(?:read|status|bash|edit|write|tool|function))*\s+calls?|ToolSearch|tool\s+declarations?)\b[^.!?\n]{0,45}\b(?:returned|failed\s+with)\b[^.!?\n]{0,30}\b(?:INVALID_ARGUMENT|agent_error)\b"
@@ -56,7 +68,7 @@ _TOOL_AMNESIA_NATIVE_LEAK_RE = re.compile(
     r"|\bfunction\s+call(?:\(s\)|s)?\s+(?:is|are)\s+invalid\s+and\s+(?:do|does)\s+not\s+exist\b"
     r"|(?:工具|函数|运行时|调用|Bash|Read|Edit|Write)[^。\n]{0,30}(?:返回|报错|错误)[^。\n]{0,30}\bINVALID_ARGUMENT\b"
     r"|\bINVALID_ARGUMENT\b[^。\n]{0,20}(?:未注册|不可调用|不存在)"
-    r"|仅(?:提供|可用|暴露|加载)[^。\n]{0,30}(?:NotebookLM|retriever|google:|default_api)"
+    r"|仅(?:提供|可用|暴露|加载)[^。！？\n]{0,30}(?:NotebookLM|retriever|google:|default_api|remote_chrome_agent|calling_agent|duplex_phone_call_agent|agent_skills:|custom_mcp__|[A-Za-z]+_mcp_agent|vm_shell|data_analysis_tool)"
     r"|(?:底层执行器|运行时|当前会话)[^。\n]{0,30}(?:未注册|未加载|未暴露)[^。\n]{0,25}(?:可用的|本地)?(?:函数声明|文件|读写|终端|Shell|Bash|执行工具)"
     r"|\bclient[- ]side\s+tools?\s+(?:not|were\s+not|cannot\s+be)\s+executed\s+in\s+this\s+(?:runtime|environment|session|turn)\b"
     r"|\bno\s+client\s+\[tool_result\][^\n.!?)）]{0,40}\bwere\s+executed\b"

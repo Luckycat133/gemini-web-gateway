@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import os
 from typing import Any
 
+from .bard_errors import classify_gateway_bard_error
+
 
 @dataclass(frozen=True)
 class RetryDecision:
@@ -43,33 +45,56 @@ def classify_stream_error(
         is_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
 
     err_text = str(error)
-    is_code_1095 = "code: 1095" in err_text
-    can_retry = not downstream_emitted and (
-        (is_code_1095 and code_1095_retries < len(code_1095_schedule))
-        or (
-            not is_code_1095
-            and not stability_retried
-            and is_retryable_upstream_error_fn(
-                error,
-                has_sticky_meta=existing_meta is not None,
-                client_closed=not client_running,
-            )
+    bard_info = classify_gateway_bard_error(error)
+    is_throttle = (bard_info is not None and bard_info.bucket == "throttle_overload") or ("code: 1095" in err_text)
+    is_transient_code = bard_info is not None and bard_info.bucket == "transient_service"
+    is_backoff_code = is_throttle or is_transient_code
+    is_session_evict = bard_info is not None and bard_info.bucket == "session_evict"
+    is_non_retryable_bard = bard_info is not None and bard_info.bucket in {
+        "quota_exhausted",
+        "auth_expired",
+        "activity_required",
+        "account_gate",
+    }
+
+    if not downstream_emitted and is_backoff_code and code_1095_retries < len(code_1095_schedule):
+        retry_delay = 0.0 if is_pytest else code_1095_schedule[code_1095_retries]
+        preserve_sticky = existing_meta is not None and (code_1095_retries + 1) == 1
+        code_num = bard_info.code if bard_info is not None else 1095
+        return RetryDecision(
+            retry_requested=True,
+            retry_fresh=not preserve_sticky,
+            retry_delay=retry_delay,
+            retry_reason=f"code_{code_num}",
+            increment_code_1095=True,
+            preserve_sticky=preserve_sticky,
+            mark_sg_pace=is_throttle and not is_pytest,
+        )
+
+    if not downstream_emitted and is_session_evict and not stability_retried and bard_info is not None:
+        return RetryDecision(
+            retry_requested=True,
+            retry_fresh=True,
+            retry_delay=0.0,
+            retry_reason=f"session_evict_{bard_info.code}",
+            set_stability_retried=True,
+            preserve_sticky=False,
+            should_evict_prev_cid=bool(prev_cid),
+        )
+
+    can_retry_stability = (
+        not downstream_emitted
+        and not is_backoff_code
+        and not is_session_evict
+        and not is_non_retryable_bard
+        and not stability_retried
+        and is_retryable_upstream_error_fn(
+            error,
+            has_sticky_meta=existing_meta is not None,
+            client_closed=not client_running,
         )
     )
-    if can_retry:
-        if is_code_1095:
-            retry_delay = 0.0 if is_pytest else code_1095_schedule[code_1095_retries]
-            preserve_sticky = existing_meta is not None and (code_1095_retries + 1) == 1
-            return RetryDecision(
-                retry_requested=True,
-                retry_fresh=not preserve_sticky,
-                retry_delay=retry_delay,
-                retry_reason="code_1095",
-                increment_code_1095=True,
-                preserve_sticky=preserve_sticky,
-                mark_sg_pace=not is_pytest,
-            )
-
+    if can_retry_stability:
         reset_mode: str | None = None
         if not client_running:
             reset_mode = "reset_false"
@@ -84,14 +109,15 @@ def classify_stream_error(
             client_reset_mode=reset_mode,
         )
 
-    client_reset_mode = "reset_false" if (not is_code_1095 and not client_running) else None
+    client_reset_mode = "reset_false" if (not is_backoff_code and not client_running) else None
+    should_evict = bool(prev_cid) and (bard_info is None or bard_info.evict_sticky or is_throttle)
     return RetryDecision(
         retry_requested=False,
         retry_fresh=False,
         retry_delay=0.0,
         retry_reason=None,
         client_reset_mode=client_reset_mode,
-        should_evict_prev_cid=bool(prev_cid),
-        mark_sg_1095=is_code_1095 and not is_pytest,
-        wrap_rate_limited=is_code_1095,
+        should_evict_prev_cid=should_evict,
+        mark_sg_1095=is_throttle and not is_pytest,
+        wrap_rate_limited=is_throttle,
     )

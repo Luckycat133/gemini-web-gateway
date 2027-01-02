@@ -100,10 +100,14 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
     mentions_shell = bool(_CAP_SHELL_RE.search(snippet))
     mentions_write = bool(_CAP_WRITE_RE.search(snippet))
     mentions_read_or_fs = bool(_CAP_READ_OR_FS_RE.search(snippet))
-    if mentions_shell and mentions_read_or_fs and not re.search(
-        r"(?:\b(?:file[- ]?system|filesystem|files?|read(?:ing)?|open|view|inspect|any\s+tools?)\b|文件|路径|图片|读取|查看|代码|目录|仓库)",
-        snippet,
-        re.IGNORECASE,
+    if (
+        mentions_shell
+        and mentions_read_or_fs
+        and not re.search(
+            r"(?:\b(?:file[- ]?system|filesystem|files?|read(?:ing)?|open|view|inspect|any\s+tools?)\b|文件|路径|图片|读取|查看|代码|目录|仓库)",
+            snippet,
+            re.IGNORECASE,
+        )
     ):
         mentions_read_or_fs = False
     if mentions_read_or_fs and not mentions_web:
@@ -118,9 +122,7 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
     )
     has_write = any(k in t for t in lower_tools for k in ("edit", "write", "patch", "replace", "create"))
     has_web = has_shell or any(
-        k in t
-        for t in lower_tools
-        for k in ("webfetch", "websearch", "search", "fetch", "curl", "browser", "http")
+        k in t for t in lower_tools for k in ("webfetch", "websearch", "search", "fetch", "curl", "browser", "http")
     )
     has_read = has_shell or any(
         k in t
@@ -141,7 +143,10 @@ def _match_permitted_for_allowed_tools(match: re.Match[str], allowed_tools: set[
 
 def _is_native_action_card_reply(text: str) -> bool:
     """Detect Gemini native confirmation/action-card replies from server-side extensions."""
-    if not text or "action_card_content/" not in text.lower():
+    if not text:
+        return False
+    lower = text.lower()
+    if "action_card_content/" not in lower and "elicit:" not in lower:
         return False
     stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
     stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
