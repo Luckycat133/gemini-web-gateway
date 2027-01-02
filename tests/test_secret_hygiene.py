@@ -123,3 +123,13 @@ def test_gateway_redaction_scrubs_cookies_tokens_and_telemetry_errors(caplog: ob
     logged = "\n".join(rec.getMessage() for rec in caplog.records)  # type: ignore[union-attr]
     for secret in (psid, psidts, snlm0e, bearer, "SECRET_QUERY_AT_999999"):
         assert secret not in logged
+
+    # Spaced/tabbed JSON secret keys & bare at=/NID= pairs must never bypass redaction
+    for sample, leaked in (
+        ('{"password"  : "supersecret123"}', "supersecret123"),
+        ('{"secret"\t:\t"mysecretvalue999"}', "mysecretvalue999"),
+        ("at=my_xsrf_secret_value", "my_xsrf_secret_value"),
+        ("NID = my_nid_secret_123456", "my_nid_secret_123456"),
+    ):
+        for fn in (redact_gateway_text, _fallback_redact_text):
+            assert leaked not in fn(sample)
