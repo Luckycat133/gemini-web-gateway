@@ -32,6 +32,64 @@ _QUERY_SECRET_RE = re.compile(
 _JSON_SECRET_FIELD_RE = re.compile(
     r"""(?i)("(?:__Secure-1PSID(?:TS|CC)?|SNlM0e|authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)"\s*:\s*")([^"\\\r\n]{6,4096})(")"""
 )
+# Exact C-speed literal pre-filter triggers covering both local and gemini-web-core redaction rules.
+_SENSITIVE_LOWER_HINTS: tuple[str, ...] = (
+    "-----begin ",
+    "eyj",
+    "akia",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "xox",
+    "aiza",
+    "sk-",
+    "bearer",
+    "basic",
+    "digest",
+    "authorization",
+    "cookie",
+    "psid",
+    "nid=",
+    "nid:",
+    "nid%3d",
+    "sidcc",
+    "snlm0e",
+    "f.sid",
+    "sapisid",
+    "apisid",
+    "lsid",
+    "osid",
+    "__secure-",
+    "__host-",
+    "sb-sb-auth-token",
+    "/users/",
+    "/home/",
+    "\\users\\",
+    "key=",
+    "token=",
+    "secret=",
+    "password=",
+    "passwd=",
+    "session_id=",
+    "session-id=",
+    "&at=",
+    "?at=",
+    ";at=",
+    "#at=",
+    "at%3d",
+    '":',
+    '" :',
+)
+_UNSET = object()
+_CACHED_CORE_REDACT: Any = _UNSET
+
+
+def _may_contain_sensitive(text: str) -> bool:
+    low = text.lower()
+    return any(hint in low for hint in _SENSITIVE_LOWER_HINTS)
 
 
 def _redact_cookie_pairs(raw_cookie: str) -> str:
@@ -70,16 +128,22 @@ def _fallback_redact_text(text: str) -> str:
 
 
 def _core_redact_fn() -> Any:
+    global _CACHED_CORE_REDACT
+    if _CACHED_CORE_REDACT is not _UNSET:
+        return _CACHED_CORE_REDACT
     try:
         mod = importlib.import_module("gemini_web_core.infrastructure.redaction")
-        return getattr(mod, "redact_text", None)
+        _CACHED_CORE_REDACT = getattr(mod, "redact_text", None)
     except Exception:
-        return None
+        _CACHED_CORE_REDACT = None
+    return _CACHED_CORE_REDACT
 
 
 def redact_gateway_text(text: str, *, known_secrets: tuple[str, ...] = ()) -> str:
     """Redact credentials, cookies, and tokens from log details and error responses."""
     if not text:
+        return text
+    if not known_secrets and not _may_contain_sensitive(text):
         return text
     core_fn = _core_redact_fn()
     if callable(core_fn):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .stream_filter_blocks import (
@@ -9,7 +10,6 @@ from .stream_filter_blocks import (
     _ORPHAN_NAME_PREFIX_RE as _ORPHAN_NAME_PREFIX_RE,
     _ORPHAN_NAME_VALUE_RE as _ORPHAN_NAME_VALUE_RE,
     _StreamBlockConsumersMixin,
-    find_internal_guc_url_pos,
     internal_guc_trailing_hold_len,
 )
 from .stream_filter_tools import _ToolCallParserMixin
@@ -17,6 +17,20 @@ from .stream_filter_widgets import (
     _StreamWidgetConsumerMixin,
     is_possible_pascal_widget_prefix,
 )
+
+_DRAIN_TOOLS_RE = re.compile(r"<|\[|\{|```|call:default_api:|https?://googleusercontent\.com/", re.IGNORECASE)
+_DRAIN_FENCE_TOOLS_RE = re.compile(r"<|\[")
+_DRAIN_PLAIN_RE = re.compile(r"<|https?://googleusercontent\.com/", re.IGNORECASE)
+_NON_TICK_RUN_RE = re.compile(r"[^`]+")
+_CALL_PREFIX_TAIL_CHARS = frozenset(":_acdefilpt")
+
+
+def _store_partial_line(line: str) -> str:
+    """Compress non-fence partial line to O(1) while preserving non-whitespace and backtick runs."""
+    stripped = line.lstrip(" ")
+    if stripped and (len(line) - len(stripped) > 3 or stripped[0] not in {"`", "~"}):
+        return "X" if "`" not in line else _NON_TICK_RUN_RE.sub("X", line)
+    return line
 
 
 class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _ToolCallParserMixin):
@@ -36,19 +50,24 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
         self._pending_batch_raw: list[str] = []
 
     def _update_code_fence_state(self, text: str) -> None:
-        """Track markdown fenced code blocks (``` / ~~~) so prose/code examples are never rewritten."""
+        """Track markdown fenced code blocks (``` / ~~~) in O(len(text)) without O(N^2) line growth."""
         if not text:
             return
-        combined = self._line_buf + text
-        lines = combined.splitlines(keepends=True)
+        if "\n" not in text and "\r" not in text:
+            if self._line_buf == "X" and "`" not in text:
+                return
+            self._line_buf = _store_partial_line(self._line_buf + text)
+            return
+
+        lines = (self._line_buf + text).splitlines(keepends=True)
         self._line_buf = ""
         for line in lines:
             if not line.endswith(("\n", "\r")):
-                self._line_buf = line
+                self._line_buf = _store_partial_line(line)
                 continue
-            stripped = line.rstrip("\r\n").lstrip(" ")
-            indent = len(line.rstrip("\r\n")) - len(stripped)
-            if indent <= 3 and stripped:
+            body = line.rstrip("\r\n")
+            stripped = body.lstrip(" ")
+            if len(body) - len(stripped) <= 3 and stripped:
                 if not self._in_code_fence and (stripped.startswith("```") or stripped.startswith("~~~")):
                     marker_ch = stripped[0]
                     marker_len = len(stripped) - len(stripped.lstrip(marker_ch))
@@ -56,8 +75,7 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
                         self._in_code_fence = True
                         self._fence_marker = marker_ch * marker_len
                 elif self._in_code_fence and self._fence_marker and stripped.startswith(self._fence_marker):
-                    rest = stripped.lstrip(self._fence_marker[0]).strip()
-                    if not rest:
+                    if not stripped.lstrip(self._fence_marker[0]).strip():
                         self._in_code_fence = False
                         self._fence_marker = ""
 
@@ -158,29 +176,27 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
     def _drain(self, *, final: bool) -> list[tuple[str, Any]]:
         out: list[tuple[str, Any]] = []
         while self._buf:
-            lt = self._buf.find("<")
-            lb = self._buf.find("[") if self._allowed_tools else -1
-            lbrace = self._buf.find("{") if (self._allowed_tools and not self._in_code_fence) else -1
-            fence_pos = self._buf.find("```") if (self._allowed_tools and not self._in_code_fence) else -1
-            native_pos = (
-                self._buf.find("call:default_api:") if (self._allowed_tools and not self._in_code_fence) else -1
-            )
-            guc_pos = find_internal_guc_url_pos(self._buf.lower()) if not self._in_code_fence else -1
-            candidates = [pos for pos in (lt, lb, lbrace, fence_pos, native_pos, guc_pos) if pos >= 0]
-            if not candidates:
+            if self._allowed_tools:
+                match = (_DRAIN_FENCE_TOOLS_RE if self._in_code_fence else _DRAIN_TOOLS_RE).search(self._buf)
+                marker_pos = match.start() if match is not None else -1
+            elif self._in_code_fence:
+                marker_pos = self._buf.find("<")
+            else:
+                match = _DRAIN_PLAIN_RE.search(self._buf)
+                marker_pos = match.start() if match is not None else -1
+            if marker_pos < 0:
                 if not final and not self._in_code_fence:
                     hold = 0
+                    last_ch = self._buf[-1]
                     if self._allowed_tools:
-                        if self._buf.endswith("``"):
-                            hold = 2
-                        elif self._buf.endswith("`"):
-                            hold = 1
-                        else:
-                            for prefix_len in range(min(16, len(self._buf)), 3, -1):
-                                if "call:default_api:".startswith(self._buf[-prefix_len:]):
-                                    hold = prefix_len
+                        if last_ch == "`":
+                            hold = 2 if self._buf.endswith("``") else 1
+                        elif last_ch in _CALL_PREFIX_TAIL_CHARS:
+                            for plen in range(min(16, len(self._buf)), 3, -1):
+                                if "call:default_api:".startswith(self._buf[-plen:]):
+                                    hold = plen
                                     break
-                    if hold == 0:
+                    if hold == 0 and ("h" in self._buf or "H" in self._buf):
                         hold = internal_guc_trailing_hold_len(self._buf, at_line_start=self._is_at_line_start())
                     if hold > 0:
                         if len(self._buf) > hold:
@@ -190,14 +206,11 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
                 self._emit_text_events(self._buf, out)
                 self._buf = ""
                 break
-            marker_pos = min(candidates)
             if marker_pos > 0:
                 self._emit_text_events(self._buf[:marker_pos], out)
                 self._buf = self._buf[marker_pos:]
                 if self._in_code_fence and (
-                    self._buf.startswith("{")
-                    or self._buf.startswith("```")
-                    or self._buf.startswith("call:default_api:")
+                    self._buf.startswith(("{", "```", "call:default_api:"))
                     or self._buf.lower().startswith(("http://googleusercontent.com/", "https://googleusercontent.com/"))
                 ):
                     self._emit_text_events(self._buf[0], out)
@@ -303,7 +316,12 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
                     self._buf = self._buf[max(1, consumed) :]
                     continue
 
-            if self._allowed_tools and not self._in_code_fence and not self._is_in_inline_code() and self._buf.startswith("{"):
+            if (
+                self._allowed_tools
+                and not self._in_code_fence
+                and not self._is_in_inline_code()
+                and self._buf.startswith("{")
+            ):
                 consumed, parsed_events = self._consume_orphan_tool_call(final=final)
                 if consumed is None:
                     break
@@ -419,11 +437,7 @@ class _StreamTagFilter(_StreamBlockConsumersMixin, _StreamWidgetConsumerMixin, _
         return open_ticks > 0
 
     def _is_possible_tag_prefix(self, lower: str) -> bool:
-        ui_prefixes = (
-            []
-            if self._in_code_fence
-            else ["<followup", "<elicitationsgroup", "<templatewidget", "<image"]
-        )
+        ui_prefixes = [] if self._in_code_fence else ["<followup", "<elicitationsgroup", "<templatewidget", "<image"]
         prefixes = (
             [*ui_prefixes, "<tool_call", "[tool_call", "</tool_call>", "[/tool_call]", "<stop_after_tool_use>"]
             if self._allowed_tools and not self._is_in_inline_code()

@@ -18,12 +18,16 @@ from .refusal_patterns import (
     _CAP_SHELL_RE as _CAP_SHELL_RE,
     _CAP_WEB_RE as _CAP_WEB_RE,
     _CAP_WRITE_RE as _CAP_WRITE_RE,
+    _EN_AMNESIA_HINTS,
     _FENCED_CODE_BLOCK_RE as _FENCED_CODE_BLOCK_RE,
     _GEMINI_ACTIVITY_OFF_CONTEXT_RE as _GEMINI_ACTIVITY_OFF_CONTEXT_RE,
     _GEMINI_ACTIVITY_URL_RE as _GEMINI_ACTIVITY_URL_RE,
     _INLINE_CODE_TOKEN_RE as _INLINE_CODE_TOKEN_RE,
     _LEADING_BOILERPLATE_RE as _LEADING_BOILERPLATE_RE,
+    _MULTI_ASCII_HINTS,
     _NATIVE_ACTION_CARD_URL_RE as _NATIVE_ACTION_CARD_URL_RE,
+    _NATIVE_LEAK_ASCII_HINTS,
+    _NATIVE_LEAK_ZH_HINTS,
     _NATIVE_NOTEBOOK_URL_RE as _NATIVE_NOTEBOOK_URL_RE,
     _ORPHAN_CLOSE_TAG_PREFIX_RE as _ORPHAN_CLOSE_TAG_PREFIX_RE,
     _ORPHAN_CLOSE_TAG_SUFFIX_RE as _ORPHAN_CLOSE_TAG_SUFFIX_RE,
@@ -77,10 +81,16 @@ def _has_transient_failure_keyword(text: str) -> bool:
 
 
 def _strip_amnesia_scan_copy(text: str) -> str:
-    stripped = _FENCED_CODE_BLOCK_RE.sub(" ", text)
-    stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
-    stripped = _LEADING_BOILERPLATE_RE.sub("", stripped)
-    stripped = _INLINE_CODE_TOKEN_RE.sub(r"\1", stripped)
+    stripped = text
+    if "```" in stripped:
+        stripped = _FENCED_CODE_BLOCK_RE.sub(" ", stripped)
+        if "```" in stripped:
+            stripped = _UNCLOSED_FENCE_RE.sub(" ", stripped)
+    lead_ch = stripped.lstrip()[:1]
+    if lead_ch in {"#", "`", "c", "C"}:
+        stripped = _LEADING_BOILERPLATE_RE.sub("", stripped)
+    if "`" in stripped:
+        stripped = _INLINE_CODE_TOKEN_RE.sub(r"\1", stripped)
     return _normalize_ws(stripped)
 
 
@@ -216,21 +226,31 @@ def _detect_tool_amnesia_match(
         if activity_leak is not None:
             return ("native_activity_leak", activity_leak)
     cleaned = _strip_amnesia_scan_copy(text)
-    for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(cleaned):
-        if not _is_quoted_match(cleaned, match.start()):
-            return ("native_leak", match.group(0)[:100])
+    cleaned_lower = cleaned.lower()
+    is_cleaned_ascii = cleaned.isascii()
+    if any(h in cleaned_lower for h in _NATIVE_LEAK_ASCII_HINTS) or (
+        not is_cleaned_ascii and any(h in cleaned for h in _NATIVE_LEAK_ZH_HINTS)
+    ):
+        for match in _TOOL_AMNESIA_NATIVE_LEAK_RE.finditer(cleaned):
+            if not _is_quoted_match(cleaned, match.start()):
+                return ("native_leak", match.group(0)[:100])
     lead = cleaned if scan_full else cleaned[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
     if not lead:
         return None
-    for category, pattern in (
-        ("en", _TOOL_AMNESIA_EN_RE),
-        ("zh", _TOOL_AMNESIA_ZH_RE),
-        ("multilingual", _TOOL_AMNESIA_MULTILINGUAL_RE),
-    ):
-        for match in pattern.finditer(lead):
+    lead_lower = cleaned_lower if scan_full else cleaned_lower[:_TOOL_AMNESIA_LEAD_WINDOW_CHARS]
+    is_ascii = is_cleaned_ascii or lead.isascii()
+    if any(h in lead_lower for h in _EN_AMNESIA_HINTS):
+        for match in _TOOL_AMNESIA_EN_RE.finditer(lead):
             if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
-                return (category, match.group(0)[:100])
-    lead_lower = lead.lower()
+                return ("en", match.group(0)[:100])
+    if not is_ascii:
+        for match in _TOOL_AMNESIA_ZH_RE.finditer(lead):
+            if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
+                return ("zh", match.group(0)[:100])
+    if not is_ascii or any(h in lead_lower for h in _MULTI_ASCII_HINTS):
+        for match in _TOOL_AMNESIA_MULTILINGUAL_RE.finditer(lead):
+            if not _is_quoted_match(lead, match.start()) and _match_permitted_for_allowed_tools(match, allowed_tools):
+                return ("multilingual", match.group(0)[:100])
     if allowed_tools and any(n.lower() in lead_lower for n in allowed_tools if n):
         cache_key = tuple(sorted((n for n in allowed_tools if n), key=lambda s: (-len(s), s)))
         declared_re = _compile_declared_tool_amnesia_re(cache_key)

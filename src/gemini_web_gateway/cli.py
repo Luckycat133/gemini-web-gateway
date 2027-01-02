@@ -14,14 +14,32 @@ import shutil
 import stat
 import sys
 import time
-
-import uvicorn
-from gemini_web_core.client_wrapper import init_startup_infrastructure
+from typing import Any
 
 from . import __version__
-from .http_api import create_app, gateway_runtime_summary
 
 logger = logging.getLogger(__name__)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "uvicorn":
+        import uvicorn as _uvicorn
+
+        globals()["uvicorn"] = _uvicorn
+        return _uvicorn
+    if name in ("create_app", "gateway_runtime_summary"):
+        from . import http_api
+
+        val = getattr(http_api, name)
+        globals()[name] = val
+        return val
+    if name == "init_startup_infrastructure":
+        from gemini_web_core.client_wrapper import init_startup_infrastructure as _init
+
+        globals()["init_startup_infrastructure"] = _init
+        return _init
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024
 _DEFAULT_LOG_BACKUPS = 2
@@ -229,8 +247,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     os.environ.setdefault("GEMINI_API_FRESH_INIT", "1")
     if args.api_key:
         os.environ["GEMINI_GATEWAY_API_KEY"] = args.api_key
-    init_startup_infrastructure()
-    summary = gateway_runtime_summary()
+    init_fn = globals().get("init_startup_infrastructure") or __getattr__("init_startup_infrastructure")
+    summary_fn = globals().get("gateway_runtime_summary") or __getattr__("gateway_runtime_summary")
+    create_app_fn = globals().get("create_app") or __getattr__("create_app")
+    uvicorn_mod = globals().get("uvicorn") or __getattr__("uvicorn")
+    init_fn()
+    summary = summary_fn()
     allow_remote_unauth = args.allow_unauthenticated_remote or (
         os.environ.get("GEMINI_GATEWAY_ALLOW_UNAUTHENTICATED_REMOTE", "").strip().lower() in {"1", "true", "yes", "on"}
     )
@@ -254,7 +276,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"  Gateway auth       : {'required' if summary['auth_required'] else 'open (localhost)'}",
     ]
     print("\n".join(lines), file=sys.stderr, flush=True)
-    uvicorn.run(create_app(), host=args.host, port=args.port, log_level=args.log_level)
+    uvicorn_mod.run(create_app_fn(), host=args.host, port=args.port, log_level=args.log_level)
 
 
 if __name__ == "__main__":
