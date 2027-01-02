@@ -54,8 +54,17 @@ class _ToolCallParserMixin:
         if isinstance(value, str):
             prev = value
             while True:
-                updated = cls._SELF_LINK_RE.sub(lambda m, s=prev: cls._unwrap_link_match(s, m, 1), prev)
-                updated = cls._URL_LABEL_LINK_RE.sub(lambda m, s=updated: cls._unwrap_link_match(s, m, 2), updated)
+                current_prev = prev
+
+                def _replace_self(match: re.Match[str], text: str = current_prev) -> str:
+                    return cls._unwrap_link_match(text, match, 1)
+
+                updated = cls._SELF_LINK_RE.sub(_replace_self, prev)
+
+                def _replace_labeled(match: re.Match[str], text: str = updated) -> str:
+                    return cls._unwrap_link_match(text, match, 2)
+
+                updated = cls._URL_LABEL_LINK_RE.sub(_replace_labeled, updated)
                 if updated == prev:
                     return updated
                 prev = updated
