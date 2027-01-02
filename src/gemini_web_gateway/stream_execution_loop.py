@@ -14,6 +14,7 @@ from gemini_web_core.services.process_session_transport import (
     extract_process_session_continuation,
 )
 
+from .bard_errors import extract_stream_abort_ids, schedule_abort_generation
 from .concurrency import (
     _ChatRetriesPaused,
     _ChatUpstreamError,
@@ -224,15 +225,12 @@ async def consume_execution_chunks(
     stream_ctx = (
         nullcontext()
         if use_ps
-        else (
-            client.no_hang_scope(enabled=False)
-            if hasattr(client, "no_hang_scope")
-            else nullcontext()
-        )
+        else (client.no_hang_scope(enabled=False) if hasattr(client, "no_hang_scope") else nullcontext())
     )
     with stream_ctx, observe_cleanup_frames(on_observed_identity):
         ps_last_text = ""
         ps_suppress_failures = False
+        cancelled_mid_stream = False
         try:
             async for chunk in upstream_iter:
                 final_response = chunk
@@ -263,7 +261,9 @@ async def consume_execution_chunks(
                     )
                 text_piece = attempt_state.text_acc.consume(chunk)
                 if text_piece:
-                    for ev in handle_tag_events(attempt_state, attempt_state.tag_filter.feed(text_piece), check_hold=True):
+                    for ev in handle_tag_events(
+                        attempt_state, attempt_state.tag_filter.feed(text_piece), check_hold=True
+                    ):
                         yield ev
                 if (
                     attempt_state.provisional_mode
@@ -274,13 +274,18 @@ async def consume_execution_chunks(
                     and not attempt_state.tag_filter.has_pending_tool_call()
                 ):
                     provisional_text = "".join(attempt_state.visible_text_parts)
-                    if (
-                        not _has_unquoted_tool_call_marker(attempt_state.text_acc.text)
-                        and _is_tool_amnesia_refusal(provisional_text, allowed_tools=allowed_tools)
+                    if not _has_unquoted_tool_call_marker(attempt_state.text_acc.text) and _is_tool_amnesia_refusal(
+                        provisional_text, allowed_tools=allowed_tools
                     ):
                         early_aborted_tool_amnesia = True
                         break
+        except asyncio.CancelledError:
+            cancelled_mid_stream = True
+            raise
         finally:
+            if early_aborted_tool_amnesia or cancelled_mid_stream:
+                abort_cid, abort_rid = extract_stream_abort_ids(final_response)
+                schedule_abort_generation(client, chat_id=abort_cid, response_id=abort_rid)
             if early_aborted_tool_amnesia:
                 close_fn = getattr(upstream_iter, "aclose", None)
                 if callable(close_fn):

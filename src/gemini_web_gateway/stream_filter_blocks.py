@@ -11,7 +11,11 @@ _ORPHAN_NAME_VALUE_RE = re.compile(r'\A\{\s*"name"\s*:\s*"([^"\\]+)"')
 _ORPHAN_NAME_PREFIX_RE = re.compile(r'\A\{\s*(?:"(?:n(?:a(?:m(?:e(?:"(?:\s*:\s*(?:"[^"\\]*")?)?)?)?)?)?)?)?\Z')
 _NATIVE_CALL_PREFIX_RE = re.compile(r"\Acall:default_api:([A-Za-z0-9_.:-]+)\s*(?=\{)")
 _INTERNAL_GUC_URL_LINE_RE = re.compile(
-    r"^https?://googleusercontent\.com/(?:(?!action_card_content\b)[a-z][a-z0-9_]*_content|immersive_entry_chip)/\d+[ \t]*(?:\r?\n|$)",
+    r"^https?://googleusercontent\.com/"
+    r"(?:"
+    r"(?:(?!action_card_content\b)[a-z][a-z0-9_]*_content|immersive_entry_chip|conversation_summary_card)/\d+"
+    r"|(?:domain_pill|vega_lite_chart)/[a-z0-9_-]+"
+    r")[ \t]*(?:\r?\n|$)",
     re.IGNORECASE,
 )
 _INTERNAL_GUC_PREFIX_HOSTS = (
@@ -19,7 +23,7 @@ _INTERNAL_GUC_PREFIX_HOSTS = (
     "https://googleusercontent.com/",
 )
 _INTERNAL_GUC_PARTIAL_LINE_RE = re.compile(
-    r"^https?://googleusercontent\.com/(?!action_card_content\b)[a-z0-9_/]*[ \t]*$",
+    r"^https?://googleusercontent\.com/(?!action_card_content\b)[a-z0-9_/-]*[ \t]*$",
     re.IGNORECASE,
 )
 
@@ -168,9 +172,13 @@ class _StreamBlockConsumersMixin:
             return 0, []
         name_match = self._ORPHAN_NAME_VALUE_RE.match(self._buf)
         if name_match is None:
-            if not final and len(self._buf) < 96 and (
-                self._ORPHAN_NAME_PREFIX_RE.match(self._buf)
-                or re.match(r'\A\{\s*"name"\s*:\s*"[^"\\]*\Z', self._buf)
+            if (
+                not final
+                and len(self._buf) < 96
+                and (
+                    self._ORPHAN_NAME_PREFIX_RE.match(self._buf)
+                    or re.match(r'\A\{\s*"name"\s*:\s*"[^"\\]*\Z', self._buf)
+                )
             ):
                 return None, []
             return 0, []

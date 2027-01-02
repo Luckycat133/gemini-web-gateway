@@ -27,7 +27,9 @@ from gemini_web_core.services.process_session_transport import (
     ProcessSessionUncertainError,
 )
 
+from .bard_errors import classify_gateway_bard_error
 from .quota_reserve import QuotaReserveExceededError
+from .redaction import redact_gateway_text
 
 _DISCONNECT_POLL_SECONDS = 1.0
 _CODE_1095_PACE_SECONDS = 4.0
@@ -285,6 +287,12 @@ def _is_retryable_upstream_error(
         (SDKUsageLimitExceededError, SDKTemporarilyBlockedError, SDKModelInvalidError, SDKAuthError),
     ):
         return False
+    bard_info = classify_gateway_bard_error(error)
+    if bard_info is not None:
+        if bard_info.bucket in {"quota_exhausted", "auth_expired", "activity_required", "account_gate"}:
+            return False
+        if bard_info.bucket in {"throttle_overload", "transient_service", "session_evict"}:
+            return True
     if isinstance(error, (SDKTimeoutError, asyncio.TimeoutError, TimeoutError, ConnectionError)):
         return True
     msg = str(error)
@@ -322,24 +330,76 @@ def _api_error_response_parts(err: Exception, *, anthropic: bool) -> tuple[int, 
         return (
             503,
             "overloaded_error" if anthropic else "server_error",
-            str(err),
+            redact_gateway_text(str(err)),
             {"Retry-After": str(err.retry_after_seconds), "x-should-retry": "false"},
         )
     if isinstance(err, _GatewayOverloadedError):
         status = 529 if anthropic else 429
         err_type = "overloaded_error" if anthropic else "rate_limit_error"
-        return status, err_type, str(err), {"Retry-After": str(max(1, err.retry_after_seconds))}
+        return status, err_type, redact_gateway_text(str(err)), {"Retry-After": str(max(1, err.retry_after_seconds))}
     if isinstance(err, _StreamGenerateRateLimitedError):
-        return 429, "rate_limit_error", str(err), {"Retry-After": str(max(1, err.retry_after_seconds))}
+        return (
+            429,
+            "rate_limit_error",
+            redact_gateway_text(str(err)),
+            {"Retry-After": str(max(1, err.retry_after_seconds))},
+        )
     if isinstance(err, QuotaReserveExceededError):
-        return 429, "rate_limit_error", str(err), {"Retry-After": str(max(1, err.retry_after_seconds))}
+        return (
+            429,
+            "rate_limit_error",
+            redact_gateway_text(str(err)),
+            {"Retry-After": str(max(1, err.retry_after_seconds))},
+        )
     if isinstance(err, _ChatUpstreamError) and err.completed_failure:
-        return 502, "api_error", str(err), {"x-should-retry": "false"}
+        return 502, "api_error", redact_gateway_text(str(err)), {"x-should-retry": "false"}
     gen_fail_fn = _http_api_attr("is_generation_failure_reply", is_generation_failure_reply)
     if gen_fail_fn(str(err)):
-        return 502, "api_error", str(err), retry_headers
+        return 502, "api_error", redact_gateway_text(str(err)), retry_headers
     raw_upstream = isinstance(err, (_ChatUpstreamError, ProcessSessionUncertainError, ProcessSessionAttachmentError))
     original_error = err.original_error if isinstance(err, _ChatUpstreamError) else None
+    bard_info = classify_gateway_bard_error(original_error or err)
+    if bard_info is not None:
+        if bard_info.bucket == "auth_expired":
+            msg = str(err) if raw_upstream else (bard_info.action_hint or str(err))
+            return 401, "authentication_error", redact_gateway_text(msg), retry_headers
+        if bard_info.bucket == "activity_required":
+            msg = bard_info.action_hint or (
+                "Gemini Apps Activity must be enabled at https://myactivity.google.com/product/gemini to use this feature."
+            )
+            return (
+                403,
+                "permission_error" if anthropic else "permission_denied",
+                redact_gateway_text(msg),
+                {**retry_headers, "x-should-retry": "false"},
+            )
+        if bard_info.bucket == "quota_exhausted":
+            msg = (
+                f"Gemini Web quota exhausted ({bard_info.name}, code {bard_info.code}). {bard_info.action_hint}".strip()
+            )
+            return 429, "rate_limit_error", redact_gateway_text(msg), {**retry_headers, "Retry-After": "60"}
+        if bard_info.bucket == "throttle_overload":
+            return (
+                429,
+                "rate_limit_error",
+                redact_gateway_text(str(err)),
+                {**retry_headers, "Retry-After": str(int(_CODE_1095_COOLDOWN_SECONDS))},
+            )
+        if bard_info.bucket == "transient_service":
+            return (
+                503,
+                "overloaded_error" if anthropic else "server_error",
+                redact_gateway_text(str(err)),
+                {**retry_headers, "Retry-After": "5"},
+            )
+        if bard_info.bucket == "account_gate":
+            msg = bard_info.action_hint or str(err)
+            return (
+                403,
+                "permission_error" if anthropic else "permission_denied",
+                redact_gateway_text(msg),
+                {**retry_headers, "x-should-retry": "false"},
+            )
     classified = classify_exception(original_error or err)
     if classified.error and classified.error.code in {DomainErrorCode.AUTH_EXPIRED, DomainErrorCode.AUTH_REQUIRED}:
         msg = str(err) if raw_upstream else classified.error.message
@@ -351,18 +411,18 @@ def _api_error_response_parts(err: Exception, *, anthropic: bool) -> tuple[int, 
                 "Gemini Web cookies expired and this background gateway cannot read Chrome directly "
                 "(macOS TCC/Keychain). Run 'gemini-web-cli refresh-cookies'; authorized browser integrations can use 'refresh-cookies --stdin'."
             )
-        return 401, "authentication_error", msg, retry_headers
+        return 401, "authentication_error", redact_gateway_text(msg), retry_headers
     if classified.error and classified.error.code == DomainErrorCode.RATE_LIMITED:
         retry_after = getattr(original_error or err, "retry_after_seconds", None)
         wait = int(retry_after) if isinstance(retry_after, (int, float)) and retry_after > 0 else 30
         return (
             429,
             "rate_limit_error",
-            str(err) if raw_upstream else classified.error.message,
+            redact_gateway_text(str(err) if raw_upstream else classified.error.message),
             {**retry_headers, "Retry-After": str(wait)},
         )
     msg = str(err) if raw_upstream else (classified.error.message if classified.error else str(err))
-    return 502, "api_error", msg, retry_headers
+    return 502, "api_error", redact_gateway_text(msg), retry_headers
 
 
 def _api_error_status_and_message(err: Exception) -> tuple[int, str]:

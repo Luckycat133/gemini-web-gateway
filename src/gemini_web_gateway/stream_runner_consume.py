@@ -13,6 +13,7 @@ from typing import Any
 
 from gemini_web_core.services.cleanup_scope import observe_cleanup_frames
 
+from .bard_errors import extract_stream_abort_ids, schedule_abort_generation
 from .protocol import _normalize_chat_metadata
 from .stream_filter import (
     _FieldDeltaAccumulator,
@@ -119,17 +120,15 @@ async def consume_upstream_stream(
     stream_ctx = (
         nullcontext()
         if use_ps
-        else (
-            client.no_hang_scope(enabled=False)
-            if hasattr(client, "no_hang_scope")
-            else nullcontext()
-        )
+        else (client.no_hang_scope(enabled=False) if hasattr(client, "no_hang_scope") else nullcontext())
     )
     with stream_ctx, observe_cleanup_frames(on_observed_identity):
         ps_last_text = ""
         ps_suppress_failures = False
         early_aborted_tool_amnesia = False
+        cancelled_mid_stream = False
         try:
+
             def _reset_acc_and_filter() -> None:
                 nonlocal text_acc, tag_filter
                 text_acc = _FieldDeltaAccumulator("text_delta", "text")
@@ -207,16 +206,19 @@ async def consume_upstream_stream(
                     and not tag_filter.has_pending_tool_call()
                 ):
                     provisional_text = "".join(visible_text_parts)
-                    if (
-                        not _has_unquoted_tool_call_marker(text_acc.text)
-                        and is_tool_amnesia_refusal_fn(
-                            provisional_text,
-                            allowed_tools=allowed_tools,
-                        )
+                    if not _has_unquoted_tool_call_marker(text_acc.text) and is_tool_amnesia_refusal_fn(
+                        provisional_text,
+                        allowed_tools=allowed_tools,
                     ):
                         early_aborted_tool_amnesia = True
                         break
+        except asyncio.CancelledError:
+            cancelled_mid_stream = True
+            raise
         finally:
+            if early_aborted_tool_amnesia or cancelled_mid_stream:
+                abort_cid, abort_rid = extract_stream_abort_ids(state.get("final_response"))
+                schedule_abort_generation(client, chat_id=abort_cid, response_id=abort_rid)
             if early_aborted_tool_amnesia:
                 close_fn = getattr(upstream_iter, "aclose", None)
                 if callable(close_fn):

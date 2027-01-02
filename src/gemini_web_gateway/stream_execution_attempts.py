@@ -18,6 +18,7 @@ from gemini_web_core.services.process_session_transport import (
     ProcessSessionUncertainError,
 )
 
+from .bard_errors import classify_gateway_bard_error
 from .concurrency import (
     _AccountAbusePausedError,
     _ChatUpstreamError,
@@ -25,6 +26,7 @@ from .concurrency import (
     _is_retryable_upstream_error,
 )
 from .protocol import _extract_chat_cid
+from .redaction import redact_gateway_text
 from .sticky_store import StickyChatStore
 
 from .stream_execution_helpers import (
@@ -254,6 +256,13 @@ async def handle_attempt_exception(
         raise error
     if isinstance(error, (ProcessSessionAttachmentError, _ChatUpstreamError, _AccountAbusePausedError)):
         raise error
+    bard_info = classify_gateway_bard_error(error)
+    is_recoverable_bard = bard_info is not None and bard_info.bucket in {
+        "throttle_overload",
+        "transient_service",
+        "session_evict",
+        "auth_expired",
+    }
     if isinstance(error, ProcessSessionAuthError):
         if getattr(error, "status_code", None) == 403 and hasattr(limiter, "note_upstream_block"):
             limiter.note_upstream_block(status_code=403, reason=str(error))
@@ -261,7 +270,7 @@ async def handle_attempt_exception(
         if hasattr(limiter, "note_upstream_block"):
             limiter.note_upstream_block(status_code=429, reason=str(error))
         raise _ChatUpstreamError(str(error), original_error=error) from error
-    elif use_ps:
+    elif use_ps and not is_recoverable_bard:
         is_empty_output = (
             type(error).__name__ == "ProcessSessionEmptyOutputError" or "completed without output" in str(error).lower()
         )
@@ -307,12 +316,15 @@ async def handle_attempt_exception(
         raise _ChatUpstreamError(str(error), original_error=error) from error
 
     classified = classify_exception(error)
+    is_auth_err = (bard_info is not None and bard_info.bucket == "auth_expired") or (
+        classified.error is not None
+        and classified.error.code in {DomainErrorCode.AUTH_EXPIRED, DomainErrorCode.AUTH_REQUIRED}
+    )
     if (
         not state.auth_refreshed
         and not attempt.downstream_emitted
         and final_response is None
-        and classified.error is not None
-        and classified.error.code in {DomainErrorCode.AUTH_EXPIRED, DomainErrorCode.AUTH_REQUIRED}
+        and is_auth_err
         and await try_auto_refresh_auth_fn(error)
     ):
         client = await initialize_client_fn()
@@ -340,7 +352,7 @@ async def handle_attempt_exception(
         stability_retried=state.stability_retried,
         is_retryable_upstream_error_fn=_is_retryable_upstream_error,
     )
-    err_text = str(error)
+    err_text = redact_gateway_text(str(error))
     if decision.retry_requested:
         if decision.increment_code_1095:
             state.code_1095_retries += 1
@@ -396,4 +408,6 @@ async def handle_attempt_exception(
         limiter.note_stream_generate_1095()
     if decision.wrap_rate_limited:
         raise _StreamGenerateRateLimitedError(err_text) from error
+    if use_ps:
+        raise _ChatUpstreamError(str(error), original_error=error) from error
     raise error

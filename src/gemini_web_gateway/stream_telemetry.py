@@ -10,6 +10,7 @@ from typing import Any, Protocol, TypedDict
 
 from .concurrency import _api_error_response_parts
 from .protocol import _estimate_tokens
+from .redaction import redact_gateway_text
 from .telemetry import GatewayTelemetry, RequestRecord
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,7 @@ def log_request_outcome(
         err_exc = error if isinstance(error, Exception) else Exception(str(error))
         status_code, err_type, _msg, _hdrs = _api_error_response_parts(err_exc, anthropic=(endpoint == "/v1/messages"))
         err_name = err_type or type(error).__name__
-        detail = " ".join(str(error).split())[:240]
+        detail = redact_gateway_text(" ".join(str(error).split()))[:240]
         logger.warning(
             "gateway_request_error status=%s err=%s endpoint=%s model=%s wait_ms=%d elapsed_ms=%d detail=%s",
             status_code,
