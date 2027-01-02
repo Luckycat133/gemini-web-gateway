@@ -35,17 +35,23 @@ def _setup_stub_client(monkeypatch: Any, *, use_ps: bool = True) -> SimpleNamesp
 
 
 def test_tool_prompts_explicitly_forbid_native_gemini_declarations() -> None:
+    from gemini_web_gateway.stream_outcome import format_tool_amnesia_retry_anchor
+
     tools = [{"name": "Bash", "description": "Run shell command", "parameters": {"type": "object"}}]
     full_inst = _format_tools_instructions(tools, None)
     sticky_rem = _format_sticky_tool_reminder({"Bash", "Read"})
+    retry_anchor = format_tool_amnesia_retry_anchor({"Bash", "Read"})
 
-    assert "default_api:*" in full_inst
-    assert "google:*" in full_inst
-    assert "notebooklm:*" in full_inst
-    assert "retriever:*" in full_inst
+    assert "Action Routing Protocol:" in full_inst
+    assert "decision engine of an API router" in full_inst
+    assert "built-in extensions or web search" in full_inst
     assert "<tool_call>" in full_inst
     assert "<tool_call>" in sticky_rem
-    assert "built-in Gemini tools/extensions" in sticky_rem
+    assert "no built-in extensions" in sticky_rem
+    assert "default_api:*" in retry_anchor
+    assert "google:*" in retry_anchor
+    assert "notebooklm:*" in retry_anchor
+    assert "retriever:*" in retry_anchor
 
 
 def test_all_six_production_tool_amnesia_transcripts_detected_including_long_rambling() -> None:

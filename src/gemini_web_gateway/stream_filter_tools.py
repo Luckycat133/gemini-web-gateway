@@ -18,8 +18,10 @@ _XML_PARAM_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _CITE_MARKER_RE = re.compile(r"\[cite:\s*[0-9,\s]+\]")
-_SELF_LINK_RE = re.compile(r"\[?((?:https?://)[^\]\s\"']+?)\]\(\1\)")
-_URL_LABEL_LINK_RE = re.compile(r"\[?((?:https?://)[^\]\s\"']+?)\]\(((?:https?://)[^\)\s\"']+?)\)")
+_SELF_LINK_RE = re.compile(r"(?:https?(?::/?/?)?(?=\[https?://))?\[?((?:https?://)[^\]\s\"']+?)\]\(\1\)")
+_URL_LABEL_LINK_RE = re.compile(
+    r"(?:https?(?::/?/?)?(?=\[https?://))?\[?((?:https?://)[^\]\s\"']+?)\]\(((?:https?://)[^\)\s\"']+?)\)"
+)
 _VALID_SIMPLE_JSON_ESCAPES = frozenset({'"', "\\", "/", "b", "f", "n", "r", "t"})
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
@@ -39,7 +41,8 @@ class _ToolCallParserMixin:
     @classmethod
     def _unwrap_link_match(cls, text: str, match: re.Match[str], url_group: int) -> str:
         raw = match.group(0)
-        if not raw.startswith("["):
+        has_own_open_bracket = match.start(1) > match.start(0) and text[match.start(1) - 1] == "["
+        if not has_own_open_bracket:
             prefix = text[: match.start()]
             if prefix.rfind("[") > prefix.rfind("]"):
                 return raw

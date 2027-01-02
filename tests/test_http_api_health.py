@@ -183,7 +183,7 @@ def test_spill_large_prompt_preserves_tools_bridge_and_user_goal(monkeypatch):
     )
     try:
         assert ctx_path is not None and ctx_path.is_file()
-        assert "Output Protocol (Client-Side Tool Execution):" in wrapper
+        assert "Action Routing Protocol:" in wrapper
         assert "Current user request:\n请更新所有 provider 配置并全程使用中文" in wrapper
         assert "[tool_result:...]" in wrapper
         assert "language" not in wrapper.lower()
@@ -557,7 +557,8 @@ def test_tool_bridge_instructions_avoid_prompt_injection_triggers():
         ],
     )
     assert "[System Instructions]" not in fresh
-    assert "Output Protocol (Client-Side Tool Execution):" in fresh
+    assert fresh.startswith("Action Routing Protocol:")
+    assert fresh.index("Action Routing Protocol:") < fresh.index("Session Context:\nYou are Claude Code.")
     assert "Latest user request:\ncheck ffmpeg" in fresh
 
 

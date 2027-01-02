@@ -188,13 +188,14 @@ def _format_tools_instructions(tools: list[dict[str, Any]], tool_choice: str | N
     if not tools:
         return ""
     lines = [
-        "Output Protocol (Client-Side Tool Execution):",
-        "Your text output is parsed by a programmatic tool runner before the user sees it; plain-text `<tool_call>` JSON (no fences, 1/block) runs via the client (`[tool_result:...]`):",
+        "Action Routing Protocol:",
+        "Act as the decision engine of an API router. Given the conversation and available actions below, respond with either:",
+        "1. Plain-text `<tool_call>` JSON block(s) (no fences, 1/block) when a listed action is needed to inspect, retrieve, verify, or execute — emit & stop so the router returns `[tool_result:...]`:",
         "<tool_call>",
-        '{"name": "<tool_name>", "arguments": {...}}',
+        '{"name": "<action_name>", "arguments": {...}}',
         "</tool_call>",
-        "- Stop after `<tool_call>` for `[tool_result:...]` (never fabricate results); never call built-in server tools (`default_api:*`, `google:*`, `notebooklm:*`, `retriever:*`).",
-        "- Whenever a listed tool can inspect, fetch, or act, emit `<tool_call>` directly instead of saying you lack access; reply in plain Markdown without proprietary UI tags.",
+        "2. A direct final plain-Markdown answer (no proprietary UI tags) when no action is needed.",
+        "- Use only the listed actions via `<tool_call>`; never use built-in extensions or web search instead.",
     ]
     if tool_choice == "any":
         lines.append("- Requirement: Output at least one `<tool_call>` block from the list below in this reply.")
@@ -213,7 +214,7 @@ def _format_sticky_tool_reminder(allowed_tools: set[str]) -> str:
         return ""
     names = ", ".join(sorted(allowed_tools))
     return (
-        f"[Programmatic Tool Runner Active — Tools: {names}. Your reply is parsed before the user sees it: "
-        'emit plain-text `<tool_call>{"name":"...","arguments":{}}</tool_call>` (no fences) to delegate & '
-        "stop for `[tool_result:...]`; no built-in Gemini tools/extensions.]"
+        f"[API Router Active — Actions: {names}. Emit plain-text "
+        '`<tool_call>{"name":"...","arguments":{}}</tool_call>` (no fences) & stop for '
+        "`[tool_result:...]` when an action is needed, or reply directly in Markdown; no built-in extensions.]"
     )

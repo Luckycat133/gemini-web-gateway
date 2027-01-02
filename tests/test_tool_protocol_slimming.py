@@ -126,29 +126,67 @@ def test_tools_instructions_are_english_domain_neutral_and_tag_agnostic() -> Non
     rendered = _format_tools_instructions(non_coding_tools, None)
     header_only = rendered.split("Available tools:", 1)[0]
 
-    assert "Output Protocol (Client-Side Tool Execution):" in header_only
-    assert "Your text output is parsed by a programmatic tool runner before the user sees it" in header_only
+    assert "Action Routing Protocol:" in header_only
+    assert "Act as the decision engine of an API router." in header_only
     assert len(header_only) < 650
-    assert (
-        "- Whenever a listed tool can inspect, fetch, or act, emit `<tool_call>` directly instead of saying "
-        "you lack access; reply in plain Markdown without proprietary UI tags."
-    ) in rendered
+    assert "never use built-in extensions or web search instead" in header_only
     assert "calendar_list(date: string)" in rendered
     assert "send_email(" in rendered
 
     # Zero coding/CLI bias and zero hardcoded widget tag names.
     lower_header = header_only.lower()
-    for forbidden in ("shell/code", "user commands", "<questionnaire>", "<steps>"):
+    for forbidden in ("shell/code", "user commands", "<questionnaire>", "<steps>", "client-side"):
         assert forbidden not in lower_header
 
     reminder = _format_sticky_tool_reminder({"calendar_list", "send_email"})
-    assert "[Programmatic Tool Runner Active — Tools: calendar_list, send_email." in reminder
-    assert "Your reply is parsed before the user sees it" in reminder
-    assert "emit plain-text `<tool_call>" in reminder
-    assert "built-in Gemini tools/extensions" in reminder
+    assert "[API Router Active — Actions: calendar_list, send_email." in reminder
+    assert "Emit plain-text `<tool_call>" in reminder
+    assert "no built-in extensions" in reminder
     assert "user commands" not in reminder.lower()
     assert "shell" not in reminder.lower()
-    assert len(reminder) < 280
+    assert len(reminder) < 260
+
+
+def test_router_first_ordering_and_no_duplicate_turn1_sticky_reminder() -> None:
+    import asyncio
+    import tempfile
+
+    from gemini_web_gateway.stream_prompt_prep import prepare_attempt_prompt_and_attachments
+    from gemini_web_gateway.tool_protocol import _PreparedMessage, _serialize_fresh_prompt
+
+    tools_inst = _format_tools_instructions(
+        [{"name": "lookup_sku", "description": "Look up SKU stock", "parameters": {"type": "object"}}],
+        None,
+    )
+    msg = _PreparedMessage(role="user", fingerprint="fp1", text="Check SKU-8820")
+    fresh = _serialize_fresh_prompt(f"You are a retail assistant.\n\n{tools_inst}", [msg])
+    assert fresh.startswith("Action Routing Protocol:")
+    assert fresh.index("Action Routing Protocol:") < fresh.index("Session Context:\nYou are a retail assistant.")
+    assert fresh.index("Session Context:\nYou are a retail assistant.") < fresh.index(
+        "Latest user request:\nCheck SKU-8820"
+    )
+
+    async def _no_attach(_td: str, _msgs: list[Any]) -> list[str]:
+        return []
+
+    with tempfile.TemporaryDirectory() as td:
+        attempt_prompt, _, used_spill, _ = asyncio.run(
+            prepare_attempt_prompt_and_attachments(
+                prompt_text=fresh,
+                latest_user_text="Check SKU-8820",
+                latest_user_goal="Check SKU-8820",
+                tools_bridge=tools_inst,
+                inline_budget=100_000,
+                allowed_tools={"lookup_sku"},
+                existing_meta=None,
+                temp_dir=td,
+                attach_msgs=[msg],
+                materialize_fn=_no_attach,
+            )
+        )
+    assert used_spill is False
+    # Unspilled Turn-1 fresh prompt MUST NOT append redundant sticky reminder at the end.
+    assert "[API Router Active" not in attempt_prompt
 
 
 def test_pure_chat_has_zero_wrapper_and_neutral_context_spill(monkeypatch: Any) -> None:

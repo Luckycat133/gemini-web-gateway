@@ -51,10 +51,11 @@ def test_tool_prompts_stay_compact_and_forbid_native_extensions() -> None:
     # Keep gateway prompts lean so we never bloat upstream Gemini Web context.
     header_only = full_inst.split("Available tools:", 1)[0]
     assert len(header_only) < 650
-    assert len(sticky_rem) < 280
+    assert len(sticky_rem) < 260
     assert len(retry_anchor) < 400
-    assert "notebooklm:*" in full_inst
-    assert "built-in Gemini tools/extensions" in sticky_rem
+    assert "Action Routing Protocol:" in header_only
+    assert "built-in extensions or web search" in header_only
+    assert "no built-in extensions" in sticky_rem
     assert "notebooklm:*" in retry_anchor
     assert _is_truncated_unclosed_tool_call("I cannot execute client-side `<tool_call>` blocks directly.") is False
 

@@ -111,9 +111,7 @@ async def prepare_attempt_prompt_and_attachments(
         tools_bridge=tools_bridge,
     )
     used_spilled_file = ctx_file_path is not None
-    if allowed_tools and (
-        (not used_spilled_file and existing_meta is None) or (used_spilled_file and not tools_bridge)
-    ):
+    if allowed_tools and used_spilled_file and not tools_bridge:
         reminder = _format_sticky_tool_reminder(allowed_tools)
         if reminder and reminder not in attempt_prompt:
             attempt_prompt = f"{attempt_prompt}\n\n{reminder}"

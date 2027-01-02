@@ -106,7 +106,7 @@ def test_sticky_tool_result_continuation_includes_tool_reminder(monkeypatch, tmp
         assert r2.status_code == 200
         assert r2.headers.get("X-Gemini-Sticky-Session") == "hit"
         assert len(captured_prompts) == 2
-        assert "[Programmatic Tool Runner Active — Tools: Edit, Read." in captured_prompts[1]
+        assert "[API Router Active — Actions: Edit, Read." in captured_prompts[1]
         assert "<tool_call>" in captured_prompts[1]
 
 
@@ -347,11 +347,11 @@ def test_long_tool_amnesia_refusal_after_large_read_batch_retries_fresh_and_reco
         assert len(calls) == 3
         # Attempt 1 on turn 2 was sticky and anchored both tool reminder & Current user request.
         assert calls[1]["continuation"] is not None
-        assert "[Programmatic Tool Runner Active — Tools: Edit, Read." in calls[1]["prompt"]
+        assert "[API Router Active — Actions: Edit, Read." in calls[1]["prompt"]
         assert "Current user request:\nAudit a.py and change x = 1 to x = 2" in calls[1]["prompt"]
         # Attempt 2 on turn 2 discarded the poisoned sticky chat and retried fresh with full tool protocol.
         assert calls[2]["continuation"] is None
-        assert "Output Protocol (Client-Side Tool Execution):" in calls[2]["prompt"]
+        assert "Action Routing Protocol:" in calls[2]["prompt"]
         assert "c_amnesia_sticky_1" in deleted_cids
 
 

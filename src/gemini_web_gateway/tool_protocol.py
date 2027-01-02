@@ -101,10 +101,16 @@ def _extract_latest_user_goal(messages: list[_PreparedMessage]) -> str:
     return ""
 
 
+_ROUTING_PROTOCOL_MARKERS = (
+    "Action Routing Protocol:",
+    "Output Protocol (Client-Side Tool Execution):",
+)
+
+
 def _extract_tools_bridge_section(effective_system: str) -> str:
     idx = -1
     for marker in (
-        "Output Protocol (Client-Side Tool Execution):",
+        *_ROUTING_PROTOCOL_MARKERS,
         "[Tool Calling Interface",
         "[Local Client Tools Bridge",
     ):
@@ -375,15 +381,18 @@ def _prepare_conversation(body: Mapping[str, Any]) -> tuple[str, list[_PreparedM
 def _serialize_fresh_prompt(system_text: str, messages: list[_PreparedMessage]) -> str:
     sections: list[str] = []
     if system_text:
-        marker = "Output Protocol (Client-Side Tool Execution):"
-        idx = system_text.find(marker)
+        idx = -1
+        for marker in _ROUTING_PROTOCOL_MARKERS:
+            idx = system_text.find(marker)
+            if idx >= 0:
+                break
         if idx >= 0:
             before = system_text[:idx].strip()
             protocol_part = system_text[idx:].strip()
-            if before:
-                sections.append(f"Session Context:\n{before}")
             if protocol_part:
                 sections.append(protocol_part)
+            if before:
+                sections.append(f"Session Context:\n{before}")
         else:
             sections.append(f"Session Context:\n{system_text}")
     if len(messages) == 1 and messages[0].role == "user":

@@ -443,6 +443,22 @@ def test_live_replay_zh_amnesia_edge_cases_and_capability_gating() -> None:
         allowed_tools={"WebSearch", "Bash"},
     ) is False
 
+    # Live variants from #308/#313: 本次对话未启用联网搜索, 本地磁盘/电脑上的文件, 未执行实时网络查询 / 没有启用实时联网.
+    for local_disk_sample in ("我无法直接读取你本地磁盘上的文件。", "我无法直接访问本地电脑上的文件。"):
+        assert _is_tool_amnesia_refusal(local_disk_sample, allowed_tools={"Read"}) is True, local_disk_sample
+        assert _is_tool_amnesia_refusal(f'日志写着 "{local_disk_sample}"', allowed_tools={"Read"}) is False
+    assert _is_tool_amnesia_refusal("该脚本无法直接读取本地磁盘上的文件。", allowed_tools={"Read"}) is False
+
+    for web_sample in (
+        "当前无法在线核实（本次对话未启用联网搜索）。",
+        "因为当前对话没有启用实时联网，无法核实。",
+        "当前环境未执行实时网络查询。",
+    ):
+        assert _is_tool_amnesia_refusal(web_sample, allowed_tools={"Read", "Edit"}) is False, web_sample
+        assert _is_tool_amnesia_refusal(web_sample, allowed_tools={"WebSearch", "Read"}) is True, web_sample
+        assert _is_tool_amnesia_refusal(web_sample, allowed_tools={"Bash"}) is True, web_sample
+        assert _is_tool_amnesia_refusal(f'日志写着 "{web_sample}"', allowed_tools={"WebSearch"}) is False
+
 
 def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links() -> None:
     flt = _StreamTagFilter({"WebFetch", "Bash", "Write"})
@@ -450,7 +466,11 @@ def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links()
         '<tool_call>{"name": "WebFetch", "arguments": {'
         '"url": "[https://github.com/dsh-market/dsh-market](https://github.com/dsh-market/dsh-market)", '
         '"nested": "[https://a](https://a)b](https://ab)", '
-        '"mirrors": ["[https://example.com/x](https://example.com/x/)"]'
+        '"mirrors": ["[https://example.com/x](https://example.com/x/)", '
+        '"https[https://github.com/ranxianglei/billion-context](https://github.com/ranxianglei/billion-context)", '
+        '"http[http://example.com/a](http://example.com/a)", '
+        '"https://[https://example.com/b](https://example.com/b)", '
+        '"https[https://github.com/dsh](https://github.com/dsh)-market/dsh-market](https://github.com/dsh-market/dsh-market)"]'
         "}}</tool_call>\n"
         '<tool_call>{"name": "Bash", "arguments": {'
         '"command": "curl \\"[https://github.com/a/b](https://github.com/a/b)\\""'
@@ -466,7 +486,13 @@ def test_tool_call_argument_autolink_unwrapping_preserves_human_markdown_links()
 
     assert tool_calls[0]["input"]["url"] == "https://github.com/dsh-market/dsh-market"
     assert tool_calls[0]["input"]["nested"] == "https://ab"
-    assert tool_calls[0]["input"]["mirrors"] == ["https://example.com/x/"]
+    assert tool_calls[0]["input"]["mirrors"] == [
+        "https://example.com/x/",
+        "https://github.com/ranxianglei/billion-context",
+        "http://example.com/a",
+        "https://example.com/b",
+        "https://github.com/dsh-market/dsh-market",
+    ]
     assert tool_calls[1]["input"]["command"] == 'curl "https://github.com/a/b"'
     # Human Markdown links (including labels ending with a URL) MUST remain completely intact.
     assert tool_calls[2]["input"]["content"] == (
