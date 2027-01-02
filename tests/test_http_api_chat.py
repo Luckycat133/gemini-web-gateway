@@ -14,15 +14,11 @@ from starlette.testclient import TestClient
 from gemini_web_gateway import http_api
 
 
-from tests._http_api_helpers import _make_fake_client  # noqa: F401
+from tests._http_api_helpers import FakeChat, _make_fake_client  # noqa: F401
 
 
 def test_generation_failure_reply_rejected_and_not_cached_in_sticky_store(monkeypatch, tmp_path):
     deleted: list[str] = []
-
-    class FakeChat:
-        def __init__(self, metadata=None, model=None):
-            self.metadata = list(metadata) if metadata else []
 
     class CannedFailureClient:
         client = object()
@@ -376,10 +372,6 @@ def test_sdk_timeout_retry_does_not_retry_a_completed_canned_failure(monkeypatch
     calls: list[dict] = []
     seen_files_during_call: list[bool] = []
 
-    class FakeChat:
-        def __init__(self, metadata=None, model=None):
-            self.metadata = list(metadata) if metadata else []
-
     class FlakyThenGoodClient:
         client = object()
 
@@ -474,10 +466,6 @@ def test_early_frame_observer_and_one_shot_cleanup(monkeypatch, tmp_path):
 
     deleted: list[str] = []
     scheduled: list[tuple[str, dict]] = []
-
-    class FakeChat:
-        def __init__(self, metadata=None, model=None):
-            self.metadata = list(metadata) if metadata else []
 
     class ObserverTestClient:
         client = object()

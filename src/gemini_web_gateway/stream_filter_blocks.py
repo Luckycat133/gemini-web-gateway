@@ -232,9 +232,6 @@ class _StreamBlockConsumersMixin:
             return len(self._buf) if final else None
         return self._skip_surrounding_blank_lines(close_idx + len(close_tag))
 
-    def _consume_followup(self, *, final: bool) -> int | None:
-        return self._consume_ui_widget_tag("followup", final=final)
-
     def _consume_internal_guc_url_line(self, *, final: bool) -> int | None:
         """Strip standalone dead Google internal placeholder URLs outside code fences."""
         low = self._buf.lower()

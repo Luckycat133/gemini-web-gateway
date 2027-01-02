@@ -1,28 +1,86 @@
-"""Unit tests for the lightweight Gemini Web HTTP API with sticky sessions."""
+"""Shared lightweight test fakes for Gemini Web HTTP API tests."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
-import pytest
+
+class FakeChat:
+    """Minimal chat stub supporting metadata and model attributes."""
+
+    def __init__(self, metadata: Any = None, model: Any = None) -> None:
+        self.metadata = list(metadata) if metadata else []
+        self.model = model
 
 
-@pytest.mark.parametrize("init_fails", [False, True])
+class FakeImage:
+    """Minimal generated image stub writing deterministic bytes to disk."""
+
+    def __init__(self, *, title: str = "Render", payload: bytes = b"PNGDATA") -> None:
+        self.title = title
+        self._payload = payload
+
+    async def save(
+        self,
+        path: str = "temp",
+        filename: str | None = None,
+        verbose: bool = False,
+        client: Any = None,
+    ) -> str:
+        target = Path(path) / (filename or "gen.png")
+        target.write_bytes(self._payload)
+        return str(target)
+
+
+class FakeImageScopeClient:
+    """Minimal image generation/edit client stub recording scope and prompt calls."""
+
+    _running = True
+    client = None
+
+    def __init__(self, captured: dict[str, object], *, image: FakeImage, check_files_bytes: bytes | None = None):
+        self._captured = captured
+        self._image = image
+        self._check_files_bytes = check_files_bytes
+
+    def start_chat(self, model: Any = None) -> SimpleNamespace:
+        return SimpleNamespace(model=model)
+
+    @contextmanager
+    def image_generation_scope(
+        self,
+        *,
+        aspect_ratio: str | None = None,
+        resolution: str | None = None,
+        output_format: str | None = None,
+    ):
+        self._captured["aspect_ratio"] = aspect_ratio
+        self._captured["resolution"] = resolution
+        self._captured["output_format"] = output_format
+        yield
+
+    async def generate_content(
+        self,
+        *,
+        prompt: str,
+        files: list[str] | None = None,
+        model: Any = None,
+        chat: Any = None,
+        temporary: bool = False,
+        timeout: Any = None,
+    ) -> SimpleNamespace:
+        self._captured["prompt"] = prompt
+        self._captured["model"] = model
+        if self._check_files_bytes is not None:
+            self._captured["files_count"] = len(files or [])
+            self._captured["files_exist"] = [Path(f).read_bytes() == self._check_files_bytes for f in (files or [])]
+        return SimpleNamespace(images=[self._image], metadata=["c_0123456789abcdef"], text="")
+
+
 def _make_fake_client(calls: list[dict], *, images_on_turn: bool = False):
-    class FakeChat:
-        def __init__(self, metadata=None, model=None):
-            self.metadata = list(metadata) if metadata else []
-            self.model = model
-
-    class FakeImage:
-        title = "Render"
-
-        async def save(self, path="temp", filename=None, verbose=False, client=None):
-            target = Path(path) / (filename or "gen.png")
-            target.write_bytes(b"PNGDATA")
-            return str(target)
-
     class FakeClient:
         client = object()
 

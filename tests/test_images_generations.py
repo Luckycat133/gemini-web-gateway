@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 from starlette.testclient import TestClient
 
+from tests._http_api_helpers import FakeImage, FakeImageScopeClient
 from gemini_web_gateway import http_api
 from gemini_web_gateway.routes_inference import _parse_image_generation_options
 
@@ -29,38 +28,11 @@ def test_parse_image_generation_options_maps_size_resolution_and_gif_constraints
 
 def test_images_generations_enters_image_generation_scope_and_saves_gif(monkeypatch, tmp_path: Path):
     captured: dict[str, object] = {}
-
-    class _FakeImage:
-        title = "Animated"
-
-        async def save(self, *, path: str, filename: str, verbose: bool = False, client=None):
-            out = Path(path) / filename
-            out.write_bytes(
-                b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
-            )
-            return str(out)
-
-    class _FakeClient:
-        _running = True
-        client = None
-
-        def start_chat(self, model=None):
-            return SimpleNamespace(model=model)
-
-        @contextmanager
-        def image_generation_scope(self, *, aspect_ratio=None, resolution=None, output_format=None):
-            captured["aspect_ratio"] = aspect_ratio
-            captured["resolution"] = resolution
-            captured["output_format"] = output_format
-            yield
-
-        async def generate_content(self, *, prompt, model, chat, temporary, timeout):
-            captured["prompt"] = prompt
-            captured["model"] = model
-            return SimpleNamespace(images=[_FakeImage()], metadata=["c_0123456789abcdef"], text="")
+    gif_bytes = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+    fake_client = FakeImageScopeClient(captured, image=FakeImage(title="Animated", payload=gif_bytes))
 
     async def _fake_init():
-        return _FakeClient()
+        return fake_client
 
     async def _fake_cleanup(cids, retry_delay=1.5):
         captured["cleaned"] = list(cids)
@@ -122,36 +94,12 @@ def test_images_edits_supports_multipart_and_json_base64(monkeypatch, tmp_path: 
         b"\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
     )
 
-    class _FakeImage:
-        title = "Edited"
-
-        async def save(self, *, path: str, filename: str, verbose: bool = False, client=None):
-            out = Path(path) / filename
-            out.write_bytes(png_bytes)
-            return str(out)
-
-    class _FakeClient:
-        _running = True
-        client = None
-
-        def start_chat(self, model=None):
-            return SimpleNamespace(model=model)
-
-        @contextmanager
-        def image_generation_scope(self, *, aspect_ratio=None, resolution=None, output_format=None):
-            captured["aspect_ratio"] = aspect_ratio
-            captured["resolution"] = resolution
-            captured["output_format"] = output_format
-            yield
-
-        async def generate_content(self, *, prompt, files=None, model=None, chat=None, temporary=False, timeout=None):
-            captured["prompt"] = prompt
-            captured["files_count"] = len(files or [])
-            captured["files_exist"] = [Path(f).read_bytes() == png_bytes for f in (files or [])]
-            return SimpleNamespace(images=[_FakeImage()], metadata=["c_0123456789abcdef"], text="")
+    fake_client = FakeImageScopeClient(
+        captured, image=FakeImage(title="Edited", payload=png_bytes), check_files_bytes=png_bytes
+    )
 
     async def _fake_init():
-        return _FakeClient()
+        return fake_client
 
     async def _fake_cleanup(cids, retry_delay=1.5):
         captured["cleaned"] = list(cids)

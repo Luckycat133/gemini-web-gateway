@@ -8,8 +8,6 @@ from contextlib import aclosing, suppress
 import math
 import os
 import random
-import sys
-import time
 from typing import Any
 
 from gemini_webapi.exceptions import (  # type: ignore[import-untyped]
@@ -27,6 +25,7 @@ from gemini_web_core.services.process_session_transport import (
     ProcessSessionUncertainError,
 )
 
+from ._hooks import _http_api_attr, _time_mod
 from .bard_errors import classify_gateway_bard_error
 from .quota_reserve import QuotaReserveExceededError
 from .redaction import redact_gateway_text
@@ -38,17 +37,6 @@ _PS_HEAVY_PACE_SECONDS = 2.0
 _ABUSE_PAUSE_SECONDS = 1800.0
 _DEFAULT_JITTER_MIN_MS = 150
 _DEFAULT_JITTER_MAX_MS = 650
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
-def _time_mod() -> Any:
-    return _http_api_attr("time", time)
 
 
 def _disconnect_poll_seconds() -> float:

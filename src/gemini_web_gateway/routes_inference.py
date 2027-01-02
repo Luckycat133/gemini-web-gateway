@@ -6,14 +6,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 import json
 from pathlib import Path
 import re
-import sys
-import time
 from typing import Any
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from ._hooks import _http_api_attr, _time_mod
 from .concurrency import _ChatRetriesPaused, _ConcurrencyLimiter, _api_error_response_parts
 from .routes_anthropic import build_anthropic_routes
 from .routes_gateway import _temporary_chat_enabled
@@ -168,17 +167,6 @@ async def _read_json_body_with_limit(
             "Request JSON contains invalid lone UTF-16 surrogate code points",
         )
     return body, None, None, None
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
-def _time_mod() -> Any:
-    return _http_api_attr("time", time)
 
 
 def _header_truthy(request: Request, *names: str) -> bool:

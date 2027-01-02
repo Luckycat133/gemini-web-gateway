@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 import re
-import sys
-from typing import Any
 
 from gemini_web_core.constants import (
     GEMINI_GENERIC_FAILURE_REPLY as GEMINI_GENERIC_FAILURE_REPLY,
@@ -42,13 +40,7 @@ from .refusal_patterns import (
     _TRANSIENT_FAILURE_SUFFIX_RE as _TRANSIENT_FAILURE_SUFFIX_RE,
     _UNCLOSED_FENCE_RE as _UNCLOSED_FENCE_RE,
 )
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
+from ._hooks import _http_api_attr
 
 
 def _is_quoted_match(text: str, start: int) -> bool:

@@ -14,7 +14,7 @@ from starlette.testclient import TestClient
 from gemini_web_gateway import http_api
 
 
-from tests._http_api_helpers import _make_fake_client  # noqa: F401
+from tests._http_api_helpers import FakeChat, _make_fake_client  # noqa: F401
 
 
 def test_is_retryable_canned_refusal_matches_common_short_cn_en_refusals():
@@ -39,10 +39,6 @@ def test_is_retryable_canned_refusal_matches_common_short_cn_en_refusals():
 
 def test_canned_refusal_after_thinking_returns_original_error_without_retry(monkeypatch, tmp_path):
     attempts: list[int] = []
-
-    class FakeChat:
-        def __init__(self, metadata=None, model=None):
-            self.metadata = list(metadata) if metadata else []
 
     class ThinkThenRefuseClient:
         client = object()
@@ -204,10 +200,6 @@ def test_canned_refusal_process_session_retries_twice_and_no_cooldown_on_exhaust
 
 
 def test_cloud_api_prompt_cache_10m_ttl_and_usage_reporting(monkeypatch, tmp_path):
-    class FakeChat:
-        def __init__(self, metadata=None, model=None):
-            self.metadata = list(metadata) if metadata else []
-
     class EchoClient:
         client = object()
 
@@ -401,10 +393,6 @@ def test_recovery_timeout_is_retried_and_concurrent_retry_does_not_reset_shared_
 
     recover_calls: list[bool] = []
     attempts = 0
-
-    class FakeChat:
-        def __init__(self, metadata=None, model=None):
-            self.metadata = list(metadata) if metadata else []
 
     class RecoveryTimeoutClient:
         client = object()

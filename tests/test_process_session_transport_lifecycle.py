@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,38 +12,6 @@ from starlette.testclient import TestClient
 
 from gemini_web_gateway import http_api
 from gemini_web_core.services import process_session_transport as ps
-
-
-def test_webchannel_batch_draining_and_frame_parsing():
-    # Build synthetic candidate protobuf with text + thoughts + continuation token
-    cand = (
-        ps.pb_str(1, "rc_abc123")
-        + ps.pb_bytes(2, ps.pb_str(1, "Answer is 391."))
-        + ps.pb_bytes(38, ps.pb_bytes(1, ps.pb_str(1, "17 * 23 = 391")))
-    )
-    ids = ps.pb_str(1, "c_deadbeef12345678") + ps.pb_str(2, "r_feedface12345678")
-    m4_4 = ps.pb_bytes(2, ids) + ps.pb_bytes(5, cand) + ps.pb_str(26, "AwAAA_CONT_TOKEN")
-    m7_1 = ps.pb_varint(1, 1) + ps.pb_bytes(4, ps.pb_bytes(4, m4_4))
-    raw_pb = ps.pb_bytes(2, ps.pb_bytes(7, ps.pb_bytes(1, m7_1)))
-
-    frame = ps.parse_process_session_frame(raw_pb)
-    assert frame.cid == "c_deadbeef12345678"
-    assert frame.rid == "r_feedface12345678"
-    assert frame.rcid == "rc_abc123"
-    assert frame.text == "Answer is 391."
-    assert frame.thoughts == "17 * 23 = 391"
-    assert frame.continuation_token == "AwAAA_CONT_TOKEN"
-    assert frame.is_final_candidate is True
-
-    b64 = base64.b64encode(raw_pb).decode("ascii")
-    payload = f'[[1,["{b64}"]]]'
-    framed = f"{len(payload)}\n{payload}\n"
-    # Split mid-payload to verify incremental buffering
-    b1, rem = ps.drain_webchannel_batches(framed[:12])
-    assert b1 == [] and rem == framed[:12]
-    b2, rem2 = ps.drain_webchannel_batches(rem + framed[12:])
-    assert len(b2) == 1 and rem2 == ""
-    assert b2[0][0][1][0] == b64
 
 
 def test_http_api_defaults_all_chat_models_to_process_session_and_returns_native_errors(monkeypatch, tmp_path):

@@ -10,11 +10,12 @@ import mimetypes
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
 import time
 from typing import Any
 import uuid
+
+from ._hooks import _http_api_attr
 
 logger = logging.getLogger(__name__)
 
@@ -26,13 +27,6 @@ _TOOLS_BRIDGE_INLINE_MAX_BYTES = 64000
 _MAX_BASE64_ATTACHMENT_BYTES = 50 * 1024 * 1024
 _SAFE_MEDIA_NAME = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL)
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
 
 
 def _media_dir() -> Path:

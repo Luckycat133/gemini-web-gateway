@@ -448,16 +448,14 @@ def test_stream_execution_helper_contracts() -> None:
 
 def test_per_attempt_observed_cids_reset_and_uncertain_retains_sticky() -> None:
     import inspect
-    from gemini_web_gateway import stream_execution, stream_execution_attempts
+    from gemini_web_gateway import stream_runner_events, stream_runner_helpers
 
-    exec_src = inspect.getsource(stream_execution.run_locked_stream_execution)
-    assert "exec_state.observed_cids.clear()" in exec_src
-    assert "observed_cids.clear()" in exec_src
+    discard_src = inspect.getsource(stream_runner_events.discard_attempt_chat_state)
+    assert "observed_cids.clear()" in discard_src
 
-    attempts_src = inspect.getsource(stream_execution_attempts.handle_attempt_exception)
+    attempts_src = inspect.getsource(stream_runner_helpers.handle_attempt_exception)
     uncertain_branch = attempts_src.split("if isinstance(error, ProcessSessionUncertainError):", 1)[1]
-    uncertain_return = uncertain_branch.split("return RetryDirective(", 1)[1].split(")", 1)[0]
-    assert "suppress_error=True" in uncertain_return
+    assert "await retain_uncertain_fn(error)" in uncertain_branch
     assert (
         "store.evict_chat"
         not in uncertain_branch.split("elif isinstance(error, ProcessSessionAttachmentScopeChanged):", 1)[0]
@@ -466,16 +464,13 @@ def test_per_attempt_observed_cids_reset_and_uncertain_retains_sticky() -> None:
 
 def test_refusal_retry_budget_combines_canned_and_tool_amnesia() -> None:
     import inspect
-    import re
-    from gemini_web_gateway import stream_execution
+    from gemini_web_gateway import stream_runner_consume, stream_runner_state
 
-    src = inspect.getsource(stream_execution.run_locked_stream_execution)
-    compact = re.sub(r"\s+", "", src)
-    assert "(exec_state.canned_refusal_retries+exec_state.tool_amnesia_retry_count)<3" in compact
-    assert (
-        "canned_refusal_retries=exec_state.canned_refusal_retries+exec_state.tool_amnesia_retry_count,"
-        in compact
-    )
+    consume_src = inspect.getsource(stream_runner_consume.consume_upstream_stream)
+    assert "canned_refusal_retries < 3" in consume_src
+    state_src = inspect.getsource(stream_runner_state.apply_failure_decision_to_run)
+    assert "run.canned_refusal_retries += 1" in state_src
+    assert "run.tool_amnesia_retry_count += 1" in state_src
 
 
 def test_concurrency_limiter_reserve_duplicate_ticket_raises() -> None:

@@ -12,6 +12,8 @@ import sys
 import time
 from typing import Any
 
+from ._hooks import _to_finite_float as _to_float
+
 _DEFAULT_RESERVE_PERCENT = 10.0
 _MIN_RESERVE_PERCENT = 0.0
 _MAX_RESERVE_PERCENT = 50.0
@@ -69,18 +71,6 @@ def quota_reserve_percent_config() -> tuple[bool, float]:
     if clamped <= 0.0:
         return False, 0.0
     return True, clamped
-
-
-def _to_float(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        f = float(value)
-        return f if math.isfinite(f) else None
-    with suppress(TypeError, ValueError):
-        f = float(str(value).strip())
-        return f if math.isfinite(f) else None
-    return None
 
 
 def _parse_reset_timestamp(value: Any) -> float | None:
@@ -148,16 +138,12 @@ def _extract_window_remaining_percent(window: Any) -> tuple[float | None, float 
     remaining_credits = _to_float(
         _extract_mapping_or_attr(window, "remaining_credits", "remaining", "credits_remaining")
     )
-    total_credits = _to_float(
-        _extract_mapping_or_attr(window, "total_credits", "total", "limit", "credits_total")
-    )
+    total_credits = _to_float(_extract_mapping_or_attr(window, "total_credits", "total", "limit", "credits_total"))
     if remaining_credits is not None and total_credits is not None and total_credits > 0:
         pct = max(0.0, min(100.0, (remaining_credits / total_credits) * 100.0))
         return pct, reset_ts
 
-    usage_pct = _to_float(
-        _extract_mapping_or_attr(window, "usage_percentage", "used_percentage", "usage_percent")
-    )
+    usage_pct = _to_float(_extract_mapping_or_attr(window, "usage_percentage", "used_percentage", "usage_percent"))
     if usage_pct is not None:
         pct = max(0.0, min(100.0, 100.0 - usage_pct))
         return pct, reset_ts
@@ -282,8 +268,7 @@ def evaluate_quota_reserve(
                                 current_account = val.strip()
             recorded_account_clean = recorded_account.strip() if isinstance(recorded_account, str) else ""
             account_mismatch = bool(
-                recorded_account_clean
-                and (current_account is None or recorded_account_clean != current_account)
+                recorded_account_clean and (current_account is None or recorded_account_clean != current_account)
             )
             captured_at = getattr(routes_mod, "_latest_quota_captured_at", None) if routes_mod else None
             ttl_seconds = 60.0

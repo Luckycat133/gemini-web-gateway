@@ -6,8 +6,6 @@ import asyncio
 from contextlib import suppress
 import math
 import os
-import sys
-import time
 from typing import Any
 
 from gemini_web_core.client_wrapper import (
@@ -20,22 +18,13 @@ from gemini_web_core.infrastructure.account_identity import current_account_key
 from gemini_web_core.remote_chat_cleanup_manager import default_cleanup_guard
 from gemini_web_core.services.web_context_transport import delete_task_metadata
 
+from ._hooks import _http_api_attr, _time_mod
+
 _STICKY_MAX_SESSIONS = 256
 _STICKY_IDLE_TTL_SECONDS = 3600.0
 _STICKY_MAX_CHECKPOINTS_PER_CHAT = 8
 _SWEEP_INTERVAL_SECONDS = 30.0
 _UNCERTAIN_REQUEST_TTL_SECONDS = 60.0
-
-
-def _http_api_attr(name: str, default: Any) -> Any:
-    mod = sys.modules.get("gemini_web_gateway.http_api")
-    if mod is not None and hasattr(mod, name):
-        return getattr(mod, name)
-    return default
-
-
-def _time_mod() -> Any:
-    return _http_api_attr("time", time)
 
 
 def _uncertain_fence_ttl_seconds() -> float:

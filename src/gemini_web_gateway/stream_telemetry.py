@@ -6,7 +6,7 @@ from collections.abc import Callable
 import json
 import logging
 import time
-from typing import Any, Protocol, TypedDict
+from typing import Any, Protocol
 
 from .concurrency import _api_error_response_parts
 from .protocol import _estimate_tokens
@@ -14,42 +14,6 @@ from .redaction import redact_gateway_text
 from .telemetry import GatewayTelemetry, RequestRecord
 
 logger = logging.getLogger(__name__)
-
-
-class StreamTelemetryState(TypedDict):
-    """Mutable single-shot telemetry guard shared across stream lifecycle paths."""
-
-    recorded: bool
-
-
-class RequestRecordFactory(Protocol):
-    """Constructor protocol for building sanitized stream telemetry records."""
-
-    def __call__(
-        self,
-        *,
-        id: str,
-        timestamp: float,
-        endpoint: str,
-        model: str,
-        thinking_level: str,
-        transport: str,
-        temporary: bool,
-        sticky_hit: bool,
-        tools_count: int,
-        tool_calls_count: int,
-        input_tokens_est: int,
-        output_tokens_est: int,
-        cached_tokens_est: int,
-        wait_ms: int,
-        elapsed_ms: int,
-        status: str,
-        ttft_ms: int | None = None,
-        error_type: str | None = None,
-        error_code: str | None = None,
-        retry_count: int = 0,
-        retry_reason: str | None = None,
-    ) -> RequestRecord: ...
 
 
 class TelemetryRecorder(Protocol):

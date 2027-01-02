@@ -121,13 +121,10 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
 
 
 def _to_float(value: Any, default: float = 0.0) -> float:
-    if value is None or isinstance(value, bool):
-        return default
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return default
-    return num if num == num and num not in (float("inf"), float("-inf")) else default
+    from ._hooks import _to_finite_float
+
+    parsed = _to_finite_float(value)
+    return default if parsed is None else parsed
 
 
 def _normalize_state(raw_state: Any) -> str:
